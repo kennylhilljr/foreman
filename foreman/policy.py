@@ -125,6 +125,7 @@ def facts(repo, paths, lines=0, protected=(), planned_risk="normal", claimed=())
     return {
         "repo": repo,
         "paths": sorted(paths)[:200],
+        "cut": len(paths) > 200,
         "lines": lines,
         "categories": sorted(cats),
         "risk": risk,
@@ -132,11 +133,8 @@ def facts(repo, paths, lines=0, protected=(), planned_risk="normal", claimed=())
 
 
 def skip_review(f):
-    return (
-        bool(f["paths"])
-        and f["risk"] != "high"
-        and all(DOCS.search(p) for p in f["paths"])
-    )
+    # The risk comes from every path; the stored list may be cut short.
+    return bool(f["paths"]) and f["risk"] == "low"
 
 
 def is_manifest(path):
@@ -172,6 +170,9 @@ def matches(rule, category, f, repo_id):
         return False
     m = json.loads(rule["match_json"])
     paths = f.get("paths", [])
+    if m.get("paths") and f.get("cut"):
+        # Some paths are unknown, so a rule about paths can only make Foreman ask.
+        return rule["action"] == "ask"
     if m.get("paths") and not (
         paths and all(any(fnmatch.fnmatch(p, g) for g in m["paths"]) for p in paths)
     ):

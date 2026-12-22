@@ -113,6 +113,8 @@ class GitHub:
                 }
                 for i in n["issues"]["nodes"]
             ]
+            if n["issues"]["totalCount"] > len(issues):
+                issues = self.open_issues(n["nameWithOwner"])
             out.append(
                 {
                     "full_name": n["nameWithOwner"],
@@ -205,6 +207,42 @@ class GitHub:
             if len(rows) < 100:
                 return out
         raise GitHubError(f"PR #{number} touches too many files to check", 422)
+
+    def find_issue(self, repo, title, mark):
+        """The number of an issue this App filed with exactly this title and last line, open or closed."""
+        for i in self.read(
+            f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100"
+        ):
+            if (
+                i["user"]["login"] == BOT
+                and i["title"] == title
+                and (i["body"] or "").rstrip().splitlines()[-1:] == [mark]
+            ):
+                return i["number"]
+        return None
+
+    def open_issues(self, repo):
+        """Every open issue, for a repository with more than the snapshot query returns."""
+        out = []
+        for page in range(1, 31):
+            rows = self.read(
+                f"repos/{repo}/issues?state=open&sort=created&direction=asc&per_page=100&page={page}"
+            )
+            out += [
+                {
+                    "number": i["number"],
+                    "title": i["title"],
+                    "body": i["body"] or "",
+                    "created": i["created_at"],
+                    "author": i["user"]["login"],
+                    "labels": [x["name"] for x in i["labels"]],
+                }
+                for i in rows
+                if "pull_request" not in i
+            ]
+            if len(rows) < 100:
+                break
+        return out
 
     def comments(self, repo, number):
         out = []

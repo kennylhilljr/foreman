@@ -231,6 +231,12 @@ class FakeGitHub:
         self.boom("create_issue_after")
         return n
 
+    def find_issue(self, repo, title, mark):
+        for (r, n), i in self.issues.items():
+            if r == repo and i["title"] == title and i["body"].endswith("\n" + mark):
+                return n
+        return None
+
     def close_issue(self, repo, number):
         self.issues.pop((repo, number), None)
 

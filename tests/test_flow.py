@@ -6,6 +6,9 @@ import unittest
 from .harness import BUILD, REPO, Case
 
 
+BOTH = {"src/a.txt": "both\n"}
+
+
 class Flow(Case):
     def test_issue_to_merge(self):
         n = self.gh.issue(REPO, "Change one to two")
@@ -108,15 +111,34 @@ class Flow(Case):
             len(self.calls("reviewer")), 1, "the same change is not reviewed twice"
         )
 
-    def test_conflict_goes_to_the_builder(self):
+    def conflict(self, *resolutions):
         n = self.gh.issue(REPO, "Conflict")
         self.enable()
-        fix = "git merge --no-commit $(git log --all --format=%H -1 --grep=rival) ; printf 'both\\n' > src/a.txt"
-        self.plan("builder", BUILD, {"shell": [fix], "files": {"src/a.txt": "both\n"}})
+        self.plan("builder", BUILD, *resolutions)
         self.until(self.state_is(n, "reviewing"))
-        self.gh.commit(REPO, {"src/a.txt": "three\n"}, "rival")
-        self.until(self.state_is(n, "done"))
+        rival = {"src/a.txt": "three\n", "src/other.txt": "theirs\n"}
+        self.gh.commit(REPO, rival, "rival")
+        self.until(self.state_is(n, "done", "parked"))
+        self.assertEqual(self.job(n)["state"], "done")
         self.assertEqual(self.gh.show(REPO, "src/a.txt"), "both")
+        self.assertEqual(self.gh.show(REPO, "src/other.txt"), "theirs")
+
+    def test_conflict_goes_to_the_builder(self):
+        seen = self.tmp / "seen"
+        # The builder gets main already merged and runs no git.
+        resolve = f"cat src/a.txt src/other.txt > {seen}; echo both > src/a.txt"
+        self.conflict({"shell": [resolve]})
+        self.assertIn("<<<<<<<", seen.read_text())
+        self.assertIn("theirs", seen.read_text())
+        self.assertNotIn("git merge", self.calls("builder")[1]["prompt"])
+
+    def test_a_merge_that_drops_mains_changes_is_not_accepted(self):
+        self.conflict({"shell": ["rm src/other.txt"], "files": BOTH}, {"files": BOTH})
+        self.assertIn("src/other.txt", self.calls("builder")[2]["prompt"])
+
+    def test_leftover_conflict_markers_are_not_accepted(self):
+        self.conflict({}, {"files": BOTH})
+        self.assertIn("conflict markers", self.calls("builder")[2]["prompt"])
 
     def test_ci_failure_is_fixed(self):
         n = self.gh.issue(REPO, "CI")
@@ -143,7 +165,9 @@ class Flow(Case):
         self.enable()
         same = {"result": {"files": ["src/a.txt"]}}
         self.plan("triage", same, same)
-        self.plan("builder", BUILD, {"files": {"src/a.txt": "three\n"}})
+        third = {"files": {"src/a.txt": "three\n"}}
+        # The second job's branch predates the first merge, so it has a conflict to resolve.
+        self.plan("builder", BUILD, third, third)
         seen = []
 
         def done():

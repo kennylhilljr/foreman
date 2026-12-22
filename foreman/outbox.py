@@ -15,24 +15,28 @@ def slack(e, text):
     ch = e.cfg["slack_channel"]
     if not ch:
         return False
-    r = subprocess.run(
-        [
-            e.cfg["bin"]["openclaw"],
-            "message",
-            "send",
-            "--channel",
-            "slack",
-            "--target",
-            f"channel:{ch}",
-            "--message",
-            text,
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=workers.clean_env(e.cfg),
-    )
+    try:
+        r = subprocess.run(
+            [
+                e.cfg["bin"]["openclaw"],
+                "message",
+                "send",
+                "--channel",
+                "slack",
+                "--target",
+                f"channel:{ch}",
+                "--message",
+                text,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=workers.clean_env(e.cfg),
+        )
+    except (OSError, subprocess.SubprocessError) as x:
+        print(f"Slack: {type(x).__name__}", file=sys.stderr, flush=True)
+        return False
     return r.returncode == 0 and "messageId" in r.stdout
 
 
@@ -68,15 +72,18 @@ def notice(text):
     """A plain Mac notification, for when Slack is down."""
     if sys.platform == "darwin":
         safe = text[:200].replace("\\", "").replace('"', "'")
-        r = subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                f'display notification "{safe}" with title "Foreman"',
-            ],
-            capture_output=True,
-            timeout=20,
-        )
+        try:
+            r = subprocess.run(
+                [
+                    "/usr/bin/osascript",
+                    "-e",
+                    f'display notification "{safe}" with title "Foreman"',
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
         return r.returncode == 0
     return False
 
@@ -109,13 +116,15 @@ def hopeless(x, tries):
 
 def deliver(e, limit=6):
     s = e.s
+    # While GitHub asks for a pause, its messages must not use up the places in this batch.
+    paused = "" if e.gh_ok() else f"AND target NOT IN {GITHUB}"
     for m in s.all(
-        "SELECT * FROM outbox WHERE confirmed_at IS NULL AND next_try_at<=? ORDER BY id LIMIT ?",
+        f"SELECT * FROM outbox WHERE confirmed_at IS NULL AND next_try_at<=? {paused} ORDER BY id LIMIT ?",
         s.now(),
         limit,
     ):
         if m["target"] in GITHUB and not e.gh_ok():
-            continue  # GitHub asked for a pause
+            continue  # the pause began during this batch
         try:
             p = json.loads(m["payload_json"])
             ok = send(e, m, p)

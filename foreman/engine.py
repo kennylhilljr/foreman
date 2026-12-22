@@ -128,6 +128,9 @@ class Engine:
             self.repos[name] = Repo(self.cfg, self.gh, name, job["default_branch"])
         return self.repos[name]
 
+    def high_risk(self, name):
+        return self.repo_cfg(name).get("risk") == "high"
+
     def repo_cfg(self, name):
         return self.cfg["repos"].get(name, {})
 
@@ -474,9 +477,19 @@ class Engine:
             return None
         s.update("attempt", aid, pid=p.pid, log_path=str(rd))
         s.meta(f"cap:{aid}", cap or self.cfg["token_cap"].get(role, 0))
-        if job and session and role == "builder":
-            s.set_ctx(job["id"], session=session, provider=provider)
+        if job and role == "builder":
+            # The session is saved once the worker reports it; one named here may never come to exist.
+            if job["ctx"].get("provider") != provider:
+                s.set_ctx(job["id"], session=None)
+            s.set_ctx(job["id"], provider=provider)
         return aid
+
+    def save_session(self, a, st):
+        if a["role"] != "builder" or not a["job_id"] or not st.session:
+            return
+        ctx = self.s.job(a["job_id"])["ctx"]
+        if ctx.get("provider") == a["provider"] and ctx.get("session") != st.session:
+            self.s.set_ctx(a["job_id"], session=st.session)
 
     def read_stream(self, a):
         """Feed only new, complete lines from the run's event file."""
@@ -521,6 +534,7 @@ class Engine:
                     "cached_tokens": st.cached,
                     "output_tokens": st.output,
                 }
+            self.save_session(a, st)
             if st.events and a["state"] == "starting":
                 changes.update(state="running", first_event_at=now)
             if changes:
@@ -561,6 +575,7 @@ class Engine:
     def finished(self, a, st, rd):
         code_file = rd / "exit"
         s = self.s
+        self.save_session(a, st)
         s.update(
             "attempt",
             a["id"],
@@ -753,12 +768,31 @@ class Engine:
         )
         message = f"{job['title']}\n\n{policy.neutral(r['summary'][:1500])}\n\nBuilt by {a['model']}."
         try:
+            merge = ctx.get("merge_parent")
+            prepared, conflicts, _ = (
+                repo.conflicted(parents[0], merge) if merge else (None, [], "")
+            )
             # Dated by the attempt, so applying the same result again makes the same commit.
             sha = repo.collect(
-                self.work_dir(job["id"]), parents, message, date=a["ended_at"]
+                self.work_dir(job["id"]),
+                parents,
+                message,
+                date=a["ended_at"],
+                base=prepared,
             )
+            lost = self.lost_merge(repo, parents[0], prepared, conflicts, sha)
         except GitError as e:
             self.fix(job, f"The controller could not accept the files: {e}")
+            return
+        if lost:
+            # The folder is made again, with the default branch's changes back in it.
+            s.set_ctx(job["id"], checkout=None)
+            self.fix(
+                job,
+                "The merge of the default branch is not complete. These files still hold conflict markers or lost "
+                "what the default branch changed:\n"
+                + prompts.fence("files", "\n".join(lost)),
+            )
             return
         if not sha:
             self.doctor(
@@ -774,7 +808,7 @@ class Engine:
             paths,
             sum(n for _, n in rows),
             self.repo_cfg(job["full_name"]).get("protected", ()),
-            job["risk"],
+            "high" if self.high_risk(job["full_name"]) else job["risk"],
             r["claimed_categories"],
         )
         said = [r["summary"], *(f"{c['choice']} {c['why']}" for c in r["choices"])]
@@ -853,6 +887,19 @@ class Engine:
             s.update("job", job["id"], pr_number=n)
             s.event("pr_open", job["id"], pr=n)
         s.move(job["id"], "verifying", "pushed")
+
+    def lost_merge(self, repo, head, prepared, conflicts, sha):
+        """Files where a merge commit of this result would claim more of the default branch than it holds."""
+        if not prepared:
+            return []
+        # Changed by the default branch, yet the same as before the merge.
+        lost = repo.paths_between(head, prepared) - set(conflicts)
+        lost -= repo.paths_between(head, sha)
+        for path in conflicts:
+            text = repo.m("show", f"{sha}:{path}", check=False).stdout
+            if re.search(r"^<{7} ", text, re.M):
+                lost.add(path)
+        return sorted(lost)[:20]
 
     def new_secret(self, repo, sha, paths, said):
         """What kind of secret a change adds: in an added line, a whole changed file or the text posted with it."""
@@ -1227,7 +1274,14 @@ class Engine:
                 self.gh.close_issue(job["full_name"], job["issue_number"])
             s.move(job["id"], "done", "closed: " + label)
         elif act == "merge":
-            s.set_ctx(job["id"], approved=job["ctx"].get("head"))
+            head = job["ctx"].get("head")
+            repo = self.repo(job)
+            s.set_ctx(
+                job["id"],
+                approved=head,
+                # The change itself, so bringing in the default branch does not ask again.
+                approved_patch=head and repo.patch_id(repo.default, head),
+            )
             if job["state"] == "needs_decision":
                 s.move(job["id"], "merging", "approved")
         else:
@@ -1268,6 +1322,20 @@ class Engine:
             # Only the commit the question was about.
             if pr["state"] == "open" and pr["head"]["sha"] == sha:
                 self.gh.merge(repo["full_name"], int(n), sha, pr["title"])
+                return
+            if pr["state"] == "open":
+                # Forget that it was asked, so the new commit gets its own question.
+                s.db.execute(
+                    "DELETE FROM meta WHERE k=?", (f"dep:{repo['full_name']}#{n}",)
+                )
+                why = "it changed after I asked. I will ask again"
+            else:
+                why = "it is already closed"
+            s.send(
+                f"dep-stale-{d['id']}",
+                "notify",
+                text=f"I did not merge {repo['full_name']} PR #{n}: {why}.",
+            )
         elif act.startswith("revert:"):
             sha = act.split(":")[1]
             jid = s.insert(
@@ -1418,7 +1486,8 @@ class Engine:
         if not repo.contains(main, ctx["head"]):
             try:
                 new = repo.merge_main(ctx["head"])
-            except Conflict as e:
+            except Conflict:
+                _, files, notes = repo.conflicted(ctx["head"], main)
                 n = ctx.get("conflicts", 0) + 1
                 s.set_ctx(job["id"], conflicts=n, merge_parent=main)
                 if n > 3:
@@ -1426,10 +1495,10 @@ class Engine:
                 else:
                     self.fix(
                         job,
-                        f"The default branch changed and conflicts with this work in:\n{prompts.fence('files', str(e))}\n"
-                        "The folder holds your branch. "
-                        f"Run: git merge --no-commit {main}\nThen resolve every conflict, keep both sides' behavior, and "
-                        "run the tests.",
+                        "The default branch changed and conflicts with this work. The controller has already merged it "
+                        "into your folder, so do not run git to merge. Resolve every conflict in these files, keep both "
+                        "sides' behavior, remove all conflict markers, and run the tests.\n"
+                        + prompts.fence("files", "\n".join(files) + "\n\n" + notes),
                         count=False,
                     )
                 return
@@ -1444,7 +1513,11 @@ class Engine:
             and not ctx.get("approved_patch") == repo.patch_id(main, ctx["head"])
         ):
             cats = [c for c in f.get("categories", []) if c in policy.ASK] or ["other"]
-            what = ", ".join(policy.CATEGORIES[c] for c in cats)
+            what = (
+                "work marked high risk"
+                if cats == ["other"]
+                else ", ".join(policy.CATEGORIES[c] for c in cats)
+            )
             self.ask(
                 job,
                 f"Merge {short(job)} (PR #{job['pr_number']})? It includes {what}. Tests, CI and review passed.",
@@ -1526,34 +1599,40 @@ class Engine:
             if state == "success":
                 s.set_ctx(job["id"], watch_until=None)
             elif state == "failure":
-                s.set_ctx(job["id"], watch_until=None)
+                # Read everything first: a failed read must leave the job watched.
                 before = self.gh.ci(
                     job["full_name"],
                     self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
                 )[1]
-                if {n for n, _ in bad} <= {n for n, _ in before}:
-                    continue
-                sha = job["ctx"]["merge_sha"]
-                s.update("repo", job["repo_id"], paused=BROKE)
-                if job["ctx"].get("rule_id"):
-                    policy.suspend_for(
-                        s,
-                        job["ctx"]["rule_id"],
-                        f"{job['full_name']} PR #{job['pr_number']} broke the default branch",
-                    )
-                did = s.ask(
-                    f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the default "
-                    "branch. I paused merges there.",
-                    [
-                        {"label": "Revert it", "action": f"revert:{sha}"},
-                        {"label": "Keep it and resume", "action": "resume_repo"},
-                    ],
-                    "Revert it",
-                    "main_broken",
-                    {"repo": job["full_name"], "paths": []},
-                    repo_id=job["repo_id"],
+                self.broke_main(job, bad, before)
+
+    def broke_main(self, job, bad, before):
+        s = self.s
+        with s.tx():
+            s.set_ctx(job["id"], watch_until=None)
+            if {n for n, _ in bad} <= {n for n, _ in before}:
+                return
+            sha = job["ctx"]["merge_sha"]
+            s.update("repo", job["repo_id"], paused=BROKE)
+            if job["ctx"].get("rule_id"):
+                policy.suspend_for(
+                    s,
+                    job["ctx"]["rule_id"],
+                    f"{job['full_name']} PR #{job['pr_number']} broke the default branch",
                 )
-                s.send(f"question-{did}", "question", decision=did)
+            did = s.ask(
+                f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the default "
+                "branch. I paused merges there.",
+                [
+                    {"label": "Revert it", "action": f"revert:{sha}"},
+                    {"label": "Keep it and resume", "action": "resume_repo"},
+                ],
+                "Revert it",
+                "main_broken",
+                {"repo": job["full_name"], "paths": []},
+                repo_id=job["repo_id"],
+            )
+            s.send(f"question-{did}", "question", decision=did)
 
     def watch_reverts(self):
         """Someone undoing a merge that a rule allowed means the rule was wrong."""
@@ -1637,8 +1716,14 @@ class Engine:
         m = re.search(r"from v?(\d+)[\w.]* to v?(\d+)", p["title"])
         rule = policy.find_rule(s, "dependency", f, repo["id"])
         major = (not m or m[1] != m[2]) and not (rule and rule["action"] == "decide")
-        if workflows or major:
-            what = "workflow update" if workflows else "major update"
+        if workflows or major or self.high_risk(name):
+            what = (
+                "workflow update"
+                if workflows
+                else "major update"
+                if major
+                else "update in a high risk repository"
+            )
             with s.tx():
                 s.meta(key, s.now())
                 did = s.ask(
@@ -1770,6 +1855,7 @@ class Engine:
                 why = self.try_start(job, busy)
                 s.db.execute("DELETE FROM meta WHERE k=?", (f"broken:{job['id']}",))
             except (
+                GitHubError,
                 GitError,
                 OSError,
                 subprocess.SubprocessError,
@@ -1777,12 +1863,18 @@ class Engine:
                 KeyError,
                 BadMove,
             ) as e:
+                outage = isinstance(e, OSError)
+                if isinstance(e, GitHubError):
+                    if e.retry_at:
+                        raise  # GitHub asked everyone to pause
+                    self.gh_error("start_work", e)
+                    outage = not 400 <= e.status < 500
                 # One broken job must not stop the others from starting.
                 why = f"could not start: {type(e).__name__}: {e}"[:500]
                 s.event("step_error", job["id"], step="start_work", error=why)
                 first = int(s.meta(f"broken:{job['id']}") or s.now())
                 s.meta(f"broken:{job['id']}", first)
-                if s.now() - first > 3600 and not isinstance(e, OSError):
+                if s.now() - first > 3600 and not outage:
                     self.park(s.job(job["id"]), why)
                     continue
             if why:
@@ -1928,6 +2020,8 @@ class Engine:
             )
             s.update("job", job["id"], base_sha=main, branch=branch)
             job["branch"], job["base_sha"], at = branch, main, ctx.get("head") or main
+        if ctx.get("merge_parent") and ctx.get("head"):
+            at = repo.conflicted(at, ctx["merge_parent"])[0]
         if not work.exists() or (
             ctx.get("checkout") != at and not ctx.get("keep_files")
         ):

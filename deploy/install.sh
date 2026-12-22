@@ -7,6 +7,7 @@ home="${FOREMAN_HOME:-$HOME/.foreman}"
 python="${FOREMAN_PYTHON:-$(command -v python3)}"
 agents="$HOME/Library/LaunchAgents"
 domain="gui/$(id -u)"
+quote() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 command="$HOME/.local/bin/foreman"
 
 if [ "${1:-}" != remove ]; then
@@ -19,7 +20,8 @@ if [ "${1:-}" != remove ]; then
 	mkdir -p "$home/app"
 	rsync -a --delete "$new/" "$home/app/"
 	mkdir -p "$HOME/.local/bin"
-	printf '#!/bin/sh\nexec sh "%s/app/bin/foreman" "$@"\n' "$home" >"$command"
+	printf '#!/bin/sh\nexport FOREMAN_HOME=%s FOREMAN_PYTHON=%s\nexec sh "$FOREMAN_HOME/app/bin/foreman" "$@"\n' \
+		"$(quote "$home")" "$(quote "$python")" >"$command"
 	chmod 755 "$command"
 else
 	rm -f "$command"

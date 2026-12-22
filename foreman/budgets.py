@@ -17,6 +17,13 @@ def seed(store, cfg):
                 "open" if p.get("open_until") else "closed",
             ),
         )
+        # A cap set by command stays until the one in the config changes.
+        key, cap = f"config_cap:{name}", str(p["daily_token_cap"])
+        if store.meta(key) not in (None, cap):
+            store.db.execute(
+                "UPDATE provider SET daily_token_cap=? WHERE name=?", (int(cap), name)
+            )
+        store.meta(key, cap)
 
 
 def used_today(store, provider):

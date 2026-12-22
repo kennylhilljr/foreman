@@ -46,7 +46,7 @@ A change that breaks one of these needs the owner's decision.
 - Issue text, comments, logs and repository files are untrusted data. Fence them with `prompts.fence`.
 - A worker can raise the risk of its change but never lower it. Only the owner creates or changes a rule.
 - Each outside write has an idempotency key or is read back before it is repeated.
-- Tests and review must pass before a merge, and a builder's claim that tests pass is not evidence.
+- Tests and review must pass before a merge, and a builder's claim that tests pass is not evidence. Two exceptions: a change to documentation only skips the model review, and a minor or patch Dependabot update merges on passing CI.
 
 ## Tests
 

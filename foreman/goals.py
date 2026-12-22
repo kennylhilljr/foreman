@@ -4,7 +4,7 @@ import json
 import re
 
 from . import budgets, policy, prompts
-from .git import Repo
+from .git import GitError, Repo
 from .github import GitHubError
 
 
@@ -82,44 +82,56 @@ def start(e, busy):
         "SELECT id FROM goal WHERE state IN ('specifying','testing','active') ORDER BY id"
     ):
         g = goal_row(s, row["id"])
-        if e.working(goal_id=g["id"]):
-            continue
-        if g["ctx"].get("to_file"):
-            file_issues(e, g)
-            continue
-        if g["state"] == "active":
-            finish_check(e, g)
-            continue
-        if (
-            busy
-            or not g["enabled"]
-            or e.live() >= e.cfg["max_workers"]
-            or g["ctx"].get("wake", 0) > s.now()
-        ):
-            continue
-        role = "planner" if g["state"] == "specifying" else "tester"
-        provider, _ = budgets.pick(s, e.cfg, role)
-        if not provider:
-            continue
-        repo = Repo(e.cfg, e.gh, g["full_name"], g["default_branch"])
-        work = e.home / "work" / f"goal-{g['id']}"
-        repo.checkout(work, repo.fetch(), "foreman/goal")
-        request = prompts.fence("owner request", g["prompt"])
-        if role == "planner":
-            text = prompts.render(
-                "planner",
-                repo=g["full_name"],
-                request=request,
-                history=open_issues(e, g["full_name"]),
-            )
-        else:
-            text = prompts.render(
-                "tester",
-                repo=g["full_name"],
-                request=request,
-                acceptance="\n".join(f"- {a}" for a in g["ctx"].get("acceptance", [])),
-            )
-        e.launch(role, provider, text, work, goal=g)
+        try:
+            start_one(e, g, busy)
+        except GitHubError as x:
+            if x.retry_at:
+                raise  # GitHub asked everyone to pause
+            e.gh_error("goals", x)
+        except GitError as x:
+            s.event("step_error", goal=g["id"], step="goals", error=str(x)[:400])
+
+
+def start_one(e, g, busy):
+    s = e.s
+    if e.working(goal_id=g["id"]):
+        return
+    if g["ctx"].get("to_file"):
+        file_issues(e, g)
+        return
+    if g["state"] == "active":
+        finish_check(e, g)
+        return
+    if (
+        busy
+        or not g["enabled"]
+        or e.live() >= e.cfg["max_workers"]
+        or g["ctx"].get("wake", 0) > s.now()
+    ):
+        return
+    role = "planner" if g["state"] == "specifying" else "tester"
+    provider, _ = budgets.pick(s, e.cfg, role)
+    if not provider:
+        return
+    repo = Repo(e.cfg, e.gh, g["full_name"], g["default_branch"])
+    work = e.home / "work" / f"goal-{g['id']}"
+    repo.checkout(work, repo.fetch(), "foreman/goal")
+    request = prompts.fence("owner request", g["prompt"])
+    if role == "planner":
+        text = prompts.render(
+            "planner",
+            repo=g["full_name"],
+            request=request,
+            history=open_issues(e, g["full_name"]),
+        )
+    else:
+        text = prompts.render(
+            "tester",
+            repo=g["full_name"],
+            request=request,
+            acceptance="\n".join(f"- {a}" for a in g["ctx"].get("acceptance", [])),
+        )
+    e.launch(role, provider, text, work, goal=g)
 
 
 def result(e, a, r):
@@ -215,15 +227,12 @@ def file_issues(e, g):
 
 
 def file_one(e, repo_name, repo_id, i, mark, goal_id):
-    """File one planned issue. If an earlier try reached GitHub, the sync already saw it: take that one."""
+    """File one planned issue. If the reply to an earlier try was lost, take the issue it made."""
     # Planned text is a model's: it may mention nobody and close nothing.
     i = {**i, "title": policy.neutral(i["title"]), "body": policy.neutral(i["body"])}
     s, body = e.s, body_for(i, mark)
-    n = s.val(
-        "SELECT issue_number FROM job WHERE repo_id=? AND body LIKE ?",
-        repo_id,
-        f"%{mark}%",
-    )
+    # The mark is the last line, compared whole: one key can be the start of another.
+    n = e.gh.find_issue(repo_name, i["title"], mark)
     if not n:
         n = e.gh.create_issue(repo_name, i["title"], body, ["foreman"])
     with s.tx():

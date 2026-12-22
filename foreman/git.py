@@ -134,14 +134,15 @@ class Repo:
         ):
             self.git("-C", str(dest), *args)
 
-    def collect(self, checkout, parents, message, date=None):
-        """Commit the worker's files from outside its .git. Returns None when nothing changed."""
+    def collect(self, checkout, parents, message, date=None, base=None):
+        """Commit the worker's files from outside its .git. Returns None when nothing changed. base is the commit the
+        folder was made from, when that is not the first parent."""
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 "GIT_INDEX_FILE": str(Path(tmp) / "index"),
                 "GIT_WORK_TREE": str(checkout),
             }
-            self.m("read-tree", parents[0], env=env)
+            self.m("read-tree", base or parents[0], env=env)
             self.m("add", "-A", "--", ".", env=env)
             tree = self.m("write-tree", env=env).strip()
         if (
@@ -233,6 +234,28 @@ class Repo:
             "-m",
             f"Merge {self.default}",
         ).strip()
+
+    def conflicted(self, head, main):
+        """(commit, files, notes): main merged into head with the conflict markers left in, for a builder to resolve.
+        The commit is never pushed. The same two commits always give the same one."""
+        r = self.m("merge-tree", "--write-tree", "--name-only", head, main, check=False)
+        if r.returncode not in (0, 1):
+            raise GitError(r.stderr[:300])
+        listing, _, notes = r.stdout.partition("\n\n")
+        tree, *files = listing.splitlines()
+        date = self.m("log", "-1", "--format=%ct", main).strip()
+        when = {
+            "GIT_AUTHOR_DATE": f"@{date} +0000",
+            "GIT_COMMITTER_DATE": f"@{date} +0000",
+        }
+        commit = self.m(
+            "commit-tree", tree, "-p", head, "-m", "Conflicted merge", env=when
+        ).strip()
+        return commit, files, notes.strip()
+
+    def paths_between(self, old, new):
+        out = self.m("diff", "--name-only", "--no-renames", "-z", old, new)
+        return {p for p in out.split("\0") if p}
 
     def push(self, commit, branch):
         if not BRANCH.match(branch) or branch == self.default:

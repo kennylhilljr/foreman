@@ -627,6 +627,101 @@ class Questions(Fault):
         self.assertEqual(self.rule_state(), "active")
 
 
+class Reviewed(Fault):
+    """Faults found in code review."""
+
+    def test_a_failed_read_keeps_the_broken_merge_watched(self):
+        merge, parent, failed = self.gh.merge, self.gh.parent, []
+
+        def breaks_main(*args):
+            sha = merge(*args)
+            self.gh.checks[sha] = "failure"
+            return sha
+
+        def once(*args):
+            if not failed:
+                failed.append(1)
+                raise GitHubError("timeout")
+            return parent(*args)
+
+        self.gh.merge, self.gh.parent = breaks_main, once
+        self.issue()
+        self.plan("builder", BUILD)
+        self.until(lambda: self.question())
+        self.assertTrue(failed and self.s.val("SELECT paused FROM repo"))
+
+    def test_one_repositorys_error_does_not_stop_the_others(self):
+        other = "me/other"
+        self.gh.add_repo(other, {"src/a.txt": "one\n"})
+        bad = self.issue()
+        good = self.gh.issue(other, "Other")
+        self.enable(other)
+        self.plan("builder", BUILD)
+        checkout = self.e.ensure_checkout
+
+        def broken(job):
+            if job["full_name"] == REPO:
+                raise GitHubError("the App is not installed", 404)
+            return checkout(job)
+
+        self.e.ensure_checkout = broken
+        self.until(self.state_is(good, "done"))
+        self.assertIn("not installed", self.job(bad)["wait_reason"])
+        for _ in range(15):
+            self.clock.t += 290
+            self.e.tick()
+        self.assertEqual(self.job(bad)["state"], "parked")
+
+    def test_one_goals_error_does_not_stop_the_next(self):
+        self.gh.add_repo("me/other", {"src/a.txt": "one\n"})
+        self.enable()
+        self.enable("me/other")
+        for repo in ("demo", "other"):
+            self.command("goal", repo=repo, text="x")
+        fetch = Repo.fetch
+
+        def broken(repo):
+            if repo.name == REPO:
+                raise GitHubError("not installed", 404)
+            return fetch(repo)
+
+        with mock.patch.object(Repo, "fetch", broken):
+            self.until(lambda: self.calls("planner"))
+
+    def test_approval_survives_a_moved_main(self):
+        n = self.issue()
+        self.plan("builder", {"files": {"src/auth/x.py": "x\n"}})
+        self.until(self.state_is(n, "needs_decision"))
+        self.gh.commit(REPO, {"src/later.txt": "x\n"})
+        self.answer("Merge it")
+        self.until(self.state_is(n, "done", "needs_decision"))
+        self.assertEqual(self.job(n)["state"], "done")
+
+    def test_a_high_risk_repository_asks_before_merging(self):
+        self.cfg["repos"] = {REPO: {"risk": "high"}}
+        n = self.issue()
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "needs_decision", "done"))
+        self.assertEqual((self.job(n)["state"], self.gh.merges), ("needs_decision", []))
+
+    def test_a_worker_that_died_starting_is_not_resumed(self):
+        n = self.issue()
+        self.plan("builder", {"nothing": True}, BUILD)
+        self.until(self.state_is(n, "done"))
+        first, second = self.calls("builder")
+        self.assertNotIn("--resume", second["argv"])
+
+    def test_a_codex_fix_round_resumes_its_thread(self):
+        self.cfg["prefer"] = ["codex", "claude"]
+        n = self.issue()
+        self.plan("triage", {"result": {"acceptance": ["grep -q two src/a.txt"]}})
+        self.plan("builder", {"files": {"src/a.txt": "wrong\n"}}, BUILD)
+        self.until(self.state_is(n, "done"))
+        first, second = self.calls("builder")
+        self.assertEqual((first["provider"], second["provider"]), ("codex", "codex"))
+        self.assertEqual(second["argv"][-3:], ["resume", "t", "-"])
+
+
 class Commands(Fault):
     def raw(self, name, text):
         box = self.home / "inbox"
@@ -759,6 +854,27 @@ class Dependencies(Fault):
         self.pass_deps()
         self.assertEqual(self.gh.merges, [])
         self.assertEqual(self.question()["category"], "workflow_change")
+
+    def approve_after(self, change):
+        self.pr("Bump x from 1.2 to 2.0", ["go.mod"])
+        self.pass_deps()
+        change(self.gh.prs[(REPO, 7)])
+        self.answer("Merge it")
+        outbox.deliver(self.e)
+        self.assertEqual(self.gh.merges, [])
+
+    def test_a_pull_request_that_changed_is_asked_about_again(self):
+        def change(pr):
+            pr["head"]["sha"] = self.gh.sha(REPO)
+
+        self.approve_after(change)
+        self.assertTrue(any("changed after I asked" in t for t in self.sent))
+        self.pass_deps()
+        self.assertIsNotNone(self.question())
+
+    def test_approving_a_closed_pull_request_says_so(self):
+        self.approve_after(lambda pr: pr.update(state="closed"))
+        self.assertTrue(any("already closed" in t for t in self.sent))
 
     def test_a_paused_foreman_merges_nothing(self):
         self.pr("Bump x from 1.2 to 1.3", ["go.mod"])

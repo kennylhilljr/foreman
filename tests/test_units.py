@@ -4,12 +4,24 @@ import contextlib
 import io
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from foreman import daemon, engine, github, goals, policy, rollout, watch, workers
+from foreman import (
+    budgets,
+    daemon,
+    engine,
+    github,
+    goals,
+    outbox,
+    policy,
+    rollout,
+    watch,
+    workers,
+)
 from foreman.git import GitError, Repo
 from foreman.store import BadMove, Store
 
@@ -22,6 +34,20 @@ KEY = "PRIVATE " + "KEY"
 class Paths(unittest.TestCase):
     def facts(self, *paths, **kw):
         return policy.facts("me/demo", list(paths), **kw)
+
+    def test_code_past_the_stored_paths_still_gets_a_review(self):
+        docs = [f"docs/{n:03}.md" for n in range(200)]
+        f = self.facts(*docs, "src/app.py")
+        self.assertFalse(policy.skip_review(f))
+        rule = {
+            "state": "active",
+            "category": "dependency",
+            "repo_id": None,
+            "match_json": json.dumps({"paths": ["docs/*"]}),
+        }
+        decide, ask = {**rule, "action": "decide"}, {**rule, "action": "ask"}
+        self.assertFalse(policy.matches(decide, "dependency", f, 1))
+        self.assertTrue(policy.matches(ask, "dependency", f, 1))
 
     def test_only_documentation_skips_review(self):
         self.assertTrue(policy.skip_review(self.facts("README.md", "docs/notes.txt")))
@@ -183,6 +209,37 @@ class GitHubClient(unittest.TestCase):
                 self.gh.read("x")
         self.assertIsNotNone(caught.exception.retry_at)
 
+    def test_an_earlier_issue_is_found_by_its_whole_last_line(self):
+        row = lambda n, who, mark: {
+            "number": n,
+            "title": "T",
+            "user": {"login": who},
+            "body": f"text\n\n{mark}",
+        }
+        self.gh.read = lambda path: [
+            row(1, "someone", "part api"),
+            row(2, github.BOT, "part api-tests"),
+            row(3, github.BOT, "part api"),
+        ]
+        self.assertEqual(self.gh.find_issue("me/demo", "T", "part api"), 3)
+        self.assertIsNone(self.gh.find_issue("me/demo", "Other", "part api"))
+
+    def test_every_open_issue_is_read(self):
+        row = lambda n: {
+            "number": n,
+            "title": "T",
+            "user": {"login": "me"},
+            "body": None,
+            "created_at": "",
+            "labels": [{"name": "bug"}],
+        }
+        pages = [
+            [row(n) for n in range(99)] + [{**row(99), "pull_request": {}}],
+            [row(100)],
+        ]
+        self.gh.read = lambda path: pages.pop(0)
+        self.assertEqual(len(self.gh.open_issues("me/demo")), 100)
+
     def test_every_page_of_comments_is_read(self):
         pages = [[{"id": i} for i in range(100)], [{"id": 100}]]
         self.gh.read = lambda path: pages.pop(0)
@@ -232,6 +289,61 @@ class Guards(Case):
         self.e.sync()
         self.assertIn("Add an export command", goals.open_issues(self.e, REPO))
         self.assertIn("none", goals.open_issues(self.e, "me/other"))
+
+    def planned(self, key):
+        return {
+            "key": key,
+            "title": f"Part {key}",
+            "body": "b",
+            "files": ["a"],
+            "depends_on": [],
+            "risk": "normal",
+            "acceptance": ["true"],
+        }
+
+    def test_a_planned_issue_is_filed_once_when_the_reply_is_lost(self):
+        self.e.sync()
+        self.gh.fail["create_issue_after"] = [OSError("reply lost")]
+        part = self.planned("a")
+        with self.assertRaises(OSError):
+            goals.file_one(self.e, REPO, 1, part, "mark a", None)
+        goals.file_one(self.e, REPO, 1, part, "mark a", None)
+        self.assertEqual(len(self.gh.issues), 1)
+
+    def test_a_key_that_starts_another_key_gets_its_own_issue(self):
+        self.e.sync()
+        for key in ("api-tests", "api"):
+            part = {**self.planned(key), "title": "Same"}
+            goals.file_one(self.e, REPO, 1, part, f"part {key}", None)
+        self.assertEqual(self.s.val("SELECT count(*) FROM job"), 2)
+
+    def test_slack_that_hangs_or_is_missing_is_a_failed_send(self):
+        self.cfg["slack_channel"] = "C1"
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired("x", 60)):
+            with (
+                mock.patch.object(outbox.subprocess, "run", side_effect=error),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertFalse(self._slack(self.e, "hello"))
+
+    def test_a_github_pause_does_not_hold_back_questions(self):
+        for i in range(6):
+            self.s.send(f"c{i}", "claim", repo=REPO, number=i)
+        self.s.send("n", "notify", text="hello")
+        with mock.patch.object(self.e, "gh_ok", return_value=False):
+            outbox.deliver(self.e)
+        self.assertIn("hello", self.sent)
+
+    def test_a_cap_follows_the_config_only_when_the_config_changes(self):
+        cap = lambda: self.s.val(
+            "SELECT daily_token_cap FROM provider WHERE name='codex'"
+        )
+        self.s.db.execute("UPDATE provider SET daily_token_cap=5")
+        budgets.seed(self.s, self.cfg)
+        self.assertEqual(cap(), 5)
+        self.cfg["providers"]["codex"]["daily_token_cap"] = 7
+        budgets.seed(self.s, self.cfg)
+        self.assertEqual(cap(), 7)
 
     def test_a_goal_issue_is_claimed_once_its_repository_is_on(self):
         self.gh.issue(REPO, "Build it", labels=["build:goal"])
