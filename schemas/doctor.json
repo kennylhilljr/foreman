@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action",
+    "diagnosis",
+    "advice"
+  ],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "retry",
+        "switch",
+        "fresh",
+        "park"
+      ]
+    },
+    "diagnosis": {
+      "type": "string"
+    },
+    "advice": {
+      "type": "string"
+    }
+  }
+}

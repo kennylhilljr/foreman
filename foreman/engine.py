@@ -1,0 +1,2190 @@
+"""The control loop. Code decides every transition; models only do the work inside an attempt."""
+
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import budgets, goals, policy, prompts, workers
+from .git import Conflict, GitError, Repo, slug
+from .github import GitHubError
+from .store import ACTIVE, WORK, BadMove
+
+BACKOFF = (60, 300, 900)
+BROKE = "the default branch broke after a merge"
+ASKED = "an earlier question to you is still open on this issue"
+BUSY = "another bot may still be working on this"
+# Labels that keep Foreman off an issue. bot:no-code marks steps only the owner can take.
+HANDS_OFF = {"bot:stop", "bot:no-code", "wontfix", "question"}
+OLD_BOT = {
+    "bot:skip",
+    "bot:queued",
+    "bot:planned",
+    "bot:approved",
+    "bot:in-progress",
+}
+MODEL_ROLES = (
+    "triage",
+    "builder",
+    "reviewer",
+    "decider",
+    "doctor",
+    "planner",
+    "tester",
+    "scout",
+    "canary",
+)
+
+
+class Engine:
+    def __init__(self, store, gh, cfg, clock=time.time):
+        self.s, self.gh, self.cfg, self.clock = store, gh, cfg, clock
+        self.home = Path(cfg["home"])
+        self.host = socket.gethostname().split(".")[0]
+        self.streams = {}
+        self.offsets = {}
+        self.poll_at = {}
+        self.repos = {}
+        budgets.seed(store, cfg)
+
+    # ---------- the loop ----------
+
+    def tick(self):
+        s = self.s
+        for step in (
+            self.after_gap,
+            self.commands,
+            self.apply_pending,
+            self.sync,
+            self.watch_attempts,
+            self.wake,
+            self.advance,
+            self.limits,
+            self.start_work,
+        ):
+            try:
+                step()
+            except GitHubError as e:
+                self.gh_error(step.__name__, e)
+            except (
+                GitError,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                KeyError,
+                BadMove,
+            ) as e:
+                s.event(
+                    "step_error",
+                    step=step.__name__,
+                    error=f"{type(e).__name__}: {e}"[:500],
+                )
+        s.meta("last_tick", s.now())
+
+    def gh_error(self, where, e):
+        if getattr(e, "secret", None):
+            self.s.event("security", what=f"outgoing text contains {e.secret}")
+        self.s.event("github_error", where=where, error=str(e)[:300], status=e.status)
+        self.s.meta("github_error", f"{self.s.now()} {e}"[:300])
+        if e.retry_at:
+            self.s.meta("github_pause", int(e.retry_at))
+
+    def gh_ok(self):
+        return self.s.now() >= int(self.s.meta("github_pause") or 0)
+
+    def after_gap(self):
+        """After sleep or downtime, give live work its time back before any limit is checked."""
+        s, now = self.s, self.s.now()
+        gap = now - int(s.meta("last_tick") or now)
+        if gap <= 300:
+            return
+        with s.tx():
+            s.db.execute(
+                "UPDATE attempt SET lease_until=lease_until+?, last_event_at=last_event_at+?, "
+                "started_at=started_at+CASE WHEN state='starting' THEN ? ELSE 0 END WHERE state IN ('starting','running')",
+                (gap, gap, gap),
+            )
+            s.db.execute(
+                f"UPDATE job SET state_since=state_since+? WHERE state IN ({','.join('?' * len(WORK))})",
+                (gap, *WORK),
+            )
+            s.meta("last_tick", now)
+
+    def due(self, key, seconds):
+        if self.clock() < self.poll_at.get(key, 0):
+            return False
+        self.poll_at[key] = self.clock() + seconds
+        return True
+
+    def repo(self, job):
+        name = job["full_name"]
+        if name not in self.repos:
+            self.repos[name] = Repo(self.cfg, self.gh, name, job["default_branch"])
+        return self.repos[name]
+
+    def repo_cfg(self, name):
+        return self.cfg["repos"].get(name, {})
+
+    # ---------- commands from the CLI, web page and chat ----------
+
+    def commands(self):
+        from . import inbox
+
+        inbox.drain(self)
+
+    # ---------- GitHub to jobs ----------
+
+    def sync(self):
+        if not self.gh_ok() or not self.due("sync", self.cfg["sync_seconds"]):
+            return
+        snap = self.gh.snapshot()
+        s = self.s
+        path = self.home / "state" / "snapshot.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        slim = [
+            {
+                **r,
+                "issues": [
+                    {
+                        k: i[k]
+                        for k in ("number", "title", "labels", "created", "author")
+                    }
+                    for i in r["issues"]
+                ],
+                "prs": [
+                    {
+                        k: p[k]
+                        for k in (
+                            "number",
+                            "title",
+                            "labels",
+                            "created",
+                            "updated",
+                            "author",
+                            "ci",
+                            "draft",
+                            "branch",
+                        )
+                    }
+                    for p in r["prs"]
+                ],
+            }
+            for r in snap["repos"]
+        ]
+        tmp.write_text(
+            json.dumps(
+                {"at": s.now(), "remaining": snap.get("remaining"), "repos": slim}
+            )
+        )
+        tmp.replace(path)
+        for r in snap["repos"]:
+            with s.tx():
+                self.sync_repo(r)
+        s.meta("last_sync", s.now())
+        s.meta("github_error", "")
+        self.compare(snap)
+
+    def sync_repo(self, r):
+        s = self.s
+        risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
+        s.db.execute(
+            "INSERT INTO repo(full_name,default_branch,risk,max_active) VALUES(?,?,?,?) ON CONFLICT(full_name) "
+            "DO UPDATE SET default_branch=excluded.default_branch, risk=excluded.risk",
+            (r["full_name"], r["default_branch"], risk, self.cfg["repo_max_active"]),
+        )
+        repo = s.one("SELECT * FROM repo WHERE full_name=?", r["full_name"])
+        s.update(
+            "repo",
+            repo["id"],
+            main_sha=r["main_sha"],
+            main_ci=r["main_ci"],
+            synced_at=s.now(),
+        )
+        # When Foreman first read this repository as its own, for the handoff from the old pipelines.
+        key, owned = f"owned_at:{r['full_name']}", None
+        if repo["enabled"]:
+            owned = int(s.meta(key) or s.now())
+            s.meta(key, owned)
+        else:
+            s.db.execute("DELETE FROM meta WHERE k=?", (key,))
+        seen = set()
+        trusted = {self.cfg["owner"], *self.cfg["trusted_openers"]}
+        for i in r["issues"]:
+            seen.add(i["number"])
+            job = s.one(
+                "SELECT * FROM job WHERE repo_id=? AND issue_number=?",
+                repo["id"],
+                i["number"],
+            )
+            labels = set(i["labels"])
+            if labels & HANDS_OFF:
+                if job:
+                    self.drop(job, labels & HANDS_OFF)
+                continue
+            if i["author"] not in trusted:
+                continue
+            if "build:goal" in labels:
+                goals.from_issue(self, repo, i)
+                # Keeps the old pipeline from building the goal as one issue.
+                if repo["enabled"]:
+                    s.send(
+                        f"claim-goal-{repo['id']}-{i['number']}",
+                        "claim",
+                        repo=repo["full_name"],
+                        number=i["number"],
+                    )
+                continue
+            if job:
+                if job["state"] in ("ready", "waiting", "parked"):
+                    s.update("job", job["id"], title=i["title"], body=i["body"])
+                self.take(job["id"], repo, i, r, owned)
+                continue
+            jid = s.insert(
+                "job",
+                repo_id=repo["id"],
+                issue_number=i["number"],
+                title=i["title"],
+                body=i["body"],
+                risk="normal",
+                state="ready",
+                state_since=s.now(),
+                priority=30
+                if labels & {"security", "high", "severity:high", "P0", "P1"}
+                else repo["priority"],
+            )
+            s.event("job_new", jid, issue=i["number"])
+            self.take(jid, repo, i, r, owned)
+        if r["issue_count"] <= len(r["issues"]):
+            for job in s.all(
+                "SELECT * FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state IN "
+                "('ready','waiting','parked','needs_decision')",
+                repo["id"],
+            ):
+                if job["issue_number"] not in seen:
+                    s.db.execute(
+                        "UPDATE decision SET answer='closed elsewhere', decided_by='github', answered_at=? "
+                        "WHERE job_id=? AND answer IS NULL",
+                        (s.now(), job["id"]),
+                    )
+                    s.move(job["id"], "done", "the issue was closed on GitHub")
+
+    def drop(self, job, labels):
+        """Someone labeled an issue as not for Foreman after its job was made."""
+        s, why = self.s, f"labeled {', '.join(sorted(labels))} on GitHub"
+        if job["state"] in ("parked", "done"):
+            return
+        started = s.val(
+            "SELECT 1 FROM attempt WHERE job_id=? UNION SELECT 1 FROM decision WHERE job_id=? "
+            "UNION SELECT 1 FROM job_dep WHERE ? IN (job_id, needs_job_id)",
+            job["id"],
+            job["id"],
+            job["id"],
+        )
+        if started:
+            goals.kill_job(self, job["id"], why)
+        else:  # taking the label off makes a new job
+            s.db.execute("DELETE FROM job WHERE id=?", (job["id"],))
+            s.event("job_dropped", job["id"], issue=job["issue_number"], why=why)
+
+    def take(self, job_id, repo, issue, r, owned):
+        sql = "SELECT * FROM job WHERE id=?"
+        if owned is not None and self.hand_off(self.s.job(job_id), repo, issue, owned):
+            return
+        self.other_owner(self.s.one(sql, job_id), repo, issue, r)
+
+    def hand_off(self, job, repo, issue, owned):
+        """Claim an issue from the old pipelines. True while it still has to wait for them or for the owner."""
+        s, now, labels = self.s, self.s.now(), set(issue["labels"])
+        if job["state"] == "done":
+            return False
+        hold = None
+        if labels & {"bot:needs-kenny", "bot:needs-info"}:
+            hold = (ASKED, now + 3600)
+        elif (
+            not job["goal_id"]
+            and "foreman" not in labels
+            and labels & OLD_BOT
+            and now < owned + 4 * 3600
+        ):
+            hold = (BUSY, owned + 4 * 3600)
+        waiting = job["state"] == "waiting"
+        if hold:
+            why, wake = hold
+            # Only work that has not started is held. The wake time moves with each sync, so it never flaps.
+            if job["state"] == "ready":
+                s.move(job["id"], "waiting", why, wake_at=wake)
+            elif waiting and job["ctx"].get("resume_state", "ready") == "ready":
+                s.update("job", job["id"], wait_reason=why, wake_at=wake)
+            return True
+        if waiting and job["wait_reason"] in (ASKED, BUSY):
+            s.move(job["id"], "ready", "the reason to wait is gone")
+        s.send(
+            f"claim-{job['id']}",
+            "claim",
+            repo=repo["full_name"],
+            number=issue["number"],
+        )
+        return False
+
+    def other_owner(self, job, repo, issue, r):
+        """Leave work alone that another bot or a person already has in a pull request."""
+        rx = re.compile(
+            rf"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#{issue['number']}\b",
+            re.I,
+        )
+        other = next(
+            (
+                p
+                for p in r["prs"]
+                if not p["branch"].startswith("foreman/")
+                and (
+                    rx.search(p["body"])
+                    or re.match(rf"(?:ops|bot)/{issue['number']}-", p["branch"])
+                )
+            ),
+            None,
+        )
+        s = self.s
+        if other and job["state"] in ("ready", "waiting"):
+            why = f"PR #{other['number']} by {other['author']} already covers this"
+            if job["state"] == "ready":
+                s.move(job["id"], "waiting", why, wake_at=s.now() + 3600)
+            else:
+                s.update("job", job["id"], wake_at=s.now() + 3600, wait_reason=why)
+        elif (
+            job["state"] == "waiting"
+            and "already covers this" in (job["wait_reason"] or "")
+            and not other
+        ):
+            s.move(job["id"], "ready", "the other pull request is gone")
+
+    def compare(self, snap):
+        """Hourly check that the database agrees with GitHub. The shadow gate reads these events."""
+        if not self.due("compare", 3600):
+            return
+        s, bad = self.s, []
+        trusted = {self.cfg["owner"], *self.cfg["trusted_openers"]}
+        skip = HANDS_OFF | {"build:goal"}
+        for r in snap["repos"]:
+            want = {
+                i["number"]
+                for i in r["issues"]
+                if i["author"] in trusted and not skip & set(i["labels"])
+            }
+            have = {
+                j["issue_number"]
+                for j in s.all(
+                    "SELECT issue_number FROM job JOIN repo ON repo.id=repo_id WHERE full_name=? AND state!='done' "
+                    "AND issue_number IS NOT NULL",
+                    r["full_name"],
+                )
+            }
+            done = {
+                j["issue_number"]
+                for j in s.all(
+                    "SELECT issue_number FROM job JOIN repo ON repo.id=repo_id WHERE "
+                    "full_name=? AND state='done'",
+                    r["full_name"],
+                )
+            }
+            missing = want - have - done
+            extra = (
+                have - {i["number"] for i in r["issues"]}
+                if r["issue_count"] <= len(r["issues"])
+                else set()
+            )
+            if missing or extra:
+                bad.append(
+                    {
+                        "repo": r["full_name"],
+                        "missing": sorted(missing),
+                        "extra": sorted(extra),
+                    }
+                )
+        s.event("compare", ok=not bad, repos=len(snap["repos"]), differences=bad[:10])
+
+    # ---------- attempts ----------
+
+    def run_dir(self, attempt_id):
+        return self.home / "runs" / str(attempt_id)
+
+    def work_dir(self, job_id):
+        return self.home / "work" / f"job-{job_id}"
+
+    def launch(
+        self,
+        role,
+        provider,
+        prompt,
+        cwd,
+        job=None,
+        goal=None,
+        session=None,
+        resume=False,
+        risk="normal",
+        fresh=False,
+        cap=None,
+        local=None,
+    ):
+        """Start one attempt. The row exists before the process, so a crash here can't lose a worker."""
+        s = self.s
+        model = (
+            "local"
+            if local
+            else workers.model_for(self.cfg, provider, role, risk, fresh)
+        )
+        aid, fence = s.start_attempt(
+            role,
+            provider,
+            model,
+            self.host,
+            self.cfg["role_timeout"][role],
+            job_id=job["id"] if job else None,
+            goal_id=goal["id"] if goal else None,
+        )
+        rd = self.run_dir(aid)
+        env = workers.clean_env(self.cfg)
+        if local:
+            cmd = local(rd)
+        elif provider == "claude":
+            session = session or workers.new_session()
+            cmd = workers.claude_cmd(self.cfg, role, model, session, resume, cwd)
+        else:
+            cmd = workers.codex_cmd(
+                self.cfg,
+                role,
+                model,
+                rd,
+                session,
+                resume and session,
+                high=risk == "high",
+            )
+        try:
+            p = workers.spawn(cmd, cwd, rd, prompt, env)
+        except OSError as e:
+            if s.finish_attempt(aid, fence, "failed", "start", {"error": str(e)[:300]}):
+                self.failed(s.one("SELECT * FROM attempt WHERE id=?", aid), "start", e)
+            return None
+        s.update("attempt", aid, pid=p.pid, log_path=str(rd))
+        s.meta(f"cap:{aid}", cap or self.cfg["token_cap"].get(role, 0))
+        if job and session and role == "builder":
+            s.set_ctx(job["id"], session=session, provider=provider)
+        return aid
+
+    def read_stream(self, a):
+        """Feed only new, complete lines from the run's event file."""
+        aid = a["id"]
+        st = self.streams.setdefault(
+            aid, workers.Stream(a["provider"] if a["provider"] == "codex" else "claude")
+        )
+        path = self.run_dir(aid) / "events.jsonl"
+        if not path.exists():
+            return st, False
+        with open(path, "rb") as f:
+            f.seek(self.offsets.get(aid, 0))
+            chunk = f.read()
+        cut = chunk.rfind(b"\n") + 1
+        if (self.run_dir(aid) / "exit").exists():
+            cut = len(chunk)
+        if not cut:
+            return st, False
+        self.offsets[aid] = self.offsets.get(aid, 0) + cut
+        text = chunk[:cut].decode(errors="replace")
+        if a["provider"] == "local":
+            for line in text.splitlines():
+                e = workers.parse_json(line) or {}
+                st.events += bool(e.get("type"))
+                if e.get("type") == "verify_result":
+                    st.result = e
+        else:
+            st.feed(text, self.clock())
+        return st, True
+
+    def watch_attempts(self):
+        s, now = self.s, self.s.now()
+        for a in s.all(
+            "SELECT * FROM attempt WHERE state IN ('starting','running') ORDER BY id"
+        ):
+            st, fresh = self.read_stream(a)
+            changes = {}
+            if fresh:
+                changes = {
+                    "last_event_at": now,
+                    "input_tokens": st.input,
+                    "cached_tokens": st.cached,
+                    "output_tokens": st.output,
+                }
+            if st.events and a["state"] == "starting":
+                changes.update(state="running", first_event_at=now)
+            if changes:
+                s.update("attempt", a["id"], **changes)
+                a.update(changes)
+            rd = self.run_dir(a["id"])
+            if not a["pid"] and (rd / "pid").exists():
+                # Foreman stopped between starting this worker and saving its pid.
+                a["pid"] = int((rd / "pid").read_text().strip() or 0) or None
+                s.update("attempt", a["id"], pid=a["pid"])
+            if not workers.alive(a["pid"], rd):
+                self.read_stream(a)
+                self.finished(a, st, rd)
+                continue
+            cap = int(s.meta(f"cap:{a['id']}") or 0)
+            quiet = now - (a["last_event_at"] or a["started_at"])
+            if (
+                a["state"] == "starting"
+                and now - a["started_at"] > self.cfg["start_timeout"]
+            ):
+                self.stop(a, "start", "no event within the start limit")
+            elif a["state"] == "running" and quiet > self.cfg["silence_timeout"]:
+                self.stop(a, "silent", f"no event for {quiet} s")
+            elif now > a["lease_until"]:
+                self.stop(a, "timeout", "ran past its time limit")
+            elif cap and st.input + st.output > cap:
+                self.stop(
+                    a,
+                    "budget",
+                    f"used {st.input + st.output:,} tokens, over its cap of {cap:,}",
+                )
+
+    def stop(self, a, cls, why):
+        workers.kill(a["pid"])
+        if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
+            self.failed(a, cls, why)
+
+    def finished(self, a, st, rd):
+        code_file = rd / "exit"
+        s = self.s
+        s.update(
+            "attempt",
+            a["id"],
+            input_tokens=st.input,
+            cached_tokens=st.cached,
+            output_tokens=st.output,
+        )
+        if not code_file.exists():
+            if s.finish_attempt(a["id"], a["fence"], "lost", "lost"):
+                self.failed(a, "lost", "the process disappeared")
+            return
+        code = int(code_file.read_text().strip() or 1)
+        err = (
+            (rd / "stderr.txt").read_text(errors="replace")[-4000:]
+            if (rd / "stderr.txt").exists()
+            else ""
+        )
+        if a["provider"] == "local":
+            state, cls = ("succeeded", None) if st.result else ("failed", "unknown")
+        else:
+            state, cls = workers.classify(st, code, err)
+            if state == "succeeded" and not workers.check_shape(
+                st.result, json.loads(workers.schema(a["role"]).read_text())
+            ):
+                state, cls = "failed", "bad_output"
+        # The result is marked unapplied in the same transaction, so a crash here cannot lose it.
+        with s.tx():
+            if not s.finish_attempt(
+                a["id"],
+                a["fence"],
+                state,
+                cls,
+                st.result or {"error": (st.failed or err)[-600:]},
+            ):
+                return
+            if state == "succeeded":
+                s.meta(f"apply:{a['id']}", 0)
+                s.meta(f"starts:{a['provider']}", 0)
+            else:
+                self.failed(a, cls, st.failed or err[-600:], st.limit_until)
+        self.streams.pop(a["id"], None)
+        if state == "succeeded" and self.gh_ok():
+            self.apply(a["id"])
+
+    def apply_pending(self):
+        if not self.gh_ok():
+            return
+        for m in self.s.all("SELECT k FROM meta WHERE k LIKE 'apply:%'"):
+            aid = int(m["k"].split(":")[1])
+            if self.due(f"apply{aid}", 30):
+                self.apply(aid)
+
+    def apply(self, aid):
+        """Act on a finished worker's result, all or nothing. Outside writes in here are safe to repeat."""
+        s = self.s
+        a = s.one("SELECT * FROM attempt WHERE id=?", aid)
+        try:
+            with s.tx():
+                s.db.execute("DELETE FROM meta WHERE k=?", (f"apply:{aid}",))
+                self.succeeded(a, json.loads(a["result_json"]))
+        except sqlite3.Error:
+            raise
+        except Exception as e:
+            refused = isinstance(e, GitHubError) and (
+                400 <= e.status < 500 and not e.retry_at
+            )
+            if isinstance(e, GitHubError):
+                self.gh_error("apply", e)
+            else:
+                s.event(
+                    "step_error",
+                    a["job_id"],
+                    aid,
+                    step="apply",
+                    error=f"{type(e).__name__}: {e}"[:500],
+                )
+            # An outage is waited out. A refusal or a bug is tried five times, then handed to the owner.
+            if isinstance(e, (GitHubError, OSError)) and not refused:
+                return
+            n = int(s.meta(f"apply:{aid}") or 0) + 1
+            s.meta(f"apply:{aid}", n)
+            if n < 5:
+                return
+            with s.tx():
+                s.db.execute("DELETE FROM meta WHERE k=?", (f"apply:{aid}",))
+                why = f"the {a['role']} result could not be used: {e}"[:500]
+                if a["goal_id"]:
+                    goals.park(self, goals.goal_row(s, a["goal_id"]), why)
+                elif s.job(a["job_id"])["state"] not in ("done", "parked"):
+                    self.park(s.job(a["job_id"]), why)
+
+    def working(self, job_id=None, goal_id=None):
+        """True while a worker runs or its result still has to be applied."""
+        col, key = ("job_id", job_id) if job_id else ("goal_id", goal_id)
+        return bool(
+            self.s.val(
+                f"SELECT 1 FROM attempt WHERE {col}=? AND (state IN ('starting','running') OR "
+                "EXISTS (SELECT 1 FROM meta WHERE k='apply:'||attempt.id))",
+                key,
+            )
+        )
+
+    # ---------- results ----------
+
+    def succeeded(self, a, result):
+        role = a["role"]
+        if role == "canary":
+            budgets.close_breaker(self.s, a["provider"])
+            return
+        if a["goal_id"]:
+            goals.result(self, a, result)
+            return
+        job = self.s.job(a["job_id"])
+        if job["state"] in ("done", "parked"):
+            return
+        # Checked before the failure count is cleared, so a second useless answer is not retried forever.
+        if role == "triage" and not usable_triage(result):
+            self.failed(a, "bad_output", "triage gave no usable plan")
+            return
+        if (
+            role == "reviewer"
+            and result["verdict"] == "changes"
+            and not blocking(result)
+        ):
+            self.failed(a, "bad_output", "the review asked for changes and named none")
+            return
+        self.s.set_ctx(job["id"], tries=None, bad=None)
+        getattr(self, "on_" + role)(self.s.job(job["id"]), a, result)
+
+    def on_triage(self, job, a, r):
+        s = self.s
+        if r["action"] == "build" and r["acceptance"]:
+            s.update(
+                "job",
+                job["id"],
+                acceptance_json=json.dumps(r["acceptance"]),
+                files_json=json.dumps(r["files"]),
+                risk=r["risk"],
+            )
+            s.set_ctx(job["id"], plan=r["plan"])
+        elif r["action"] == "split" and r["split"]:
+            # Filed outside this transaction, one issue at a time, so a restart cannot file one twice.
+            s.set_ctx(job["id"], pending="split", parts=r["split"])
+        elif r["action"] == "close":
+            self.ask(
+                job,
+                f"Close {short(job)}? Triage says the work is not needed: {r['reason'][:300]}",
+                [("Close it", "close"), ("Build it anyway", "force")],
+                "Close it",
+                "ambiguous",
+                {"decider_ok": True},
+            )
+        else:
+            opts = [(o, "answer") for o in r["options"][:4]] or [
+                ("Go ahead", "answer"),
+                ("Skip it", "park"),
+            ]
+            self.ask(
+                job,
+                r["question"],
+                opts,
+                r["recommended"] or opts[0][0],
+                r["category"] or "ambiguous",
+                {},
+            )
+
+    def on_builder(self, job, a, r):
+        s = self.s
+        if r["status"] == "needs_decision" and r["question"]:
+            opts = [(o, "answer") for o in r["options"][:4]] or [
+                ("Go ahead", "answer"),
+                ("Stop this job", "park"),
+            ]
+            self.ask(
+                job,
+                r["question"],
+                opts,
+                r["recommended"] or opts[0][0],
+                r["category"] or "ambiguous",
+                {},
+            )
+            return
+        if r["status"] == "blocked":
+            self.doctor(job, "blocked", r["summary"])
+            return
+        repo, ctx = self.repo(job), job["ctx"]
+        head = ctx.get("head")
+        parents = [head or job["base_sha"]] + (
+            [ctx["merge_parent"]] if ctx.get("merge_parent") else []
+        )
+        message = f"{job['title']}\n\n{policy.neutral(r['summary'][:1500])}\n\nBuilt by {a['model']}."
+        try:
+            # Dated by the attempt, so applying the same result again makes the same commit.
+            sha = repo.collect(
+                self.work_dir(job["id"]), parents, message, date=a["ended_at"]
+            )
+        except GitError as e:
+            self.fix(job, f"The controller could not accept the files: {e}")
+            return
+        if not sha:
+            self.doctor(
+                job,
+                "no_change",
+                "the builder finished without changing any file: " + r["summary"][:500],
+            )
+            return
+        rows = repo.changed(repo.default, sha)
+        paths = [p for p, _ in rows]
+        f = policy.facts(
+            job["full_name"],
+            paths,
+            sum(n for _, n in rows),
+            self.repo_cfg(job["full_name"]).get("protected", ()),
+            job["risk"],
+            r["claimed_categories"],
+        )
+        said = [r["summary"], *(f"{c['choice']} {c['why']}" for c in r["choices"])]
+        leak = self.new_secret(repo, sha, paths, said)
+        if leak:
+            s.event("security", job["id"], a["id"], what=f"the change contains {leak}")
+            self.fix(
+                job,
+                f"The change contains what looks like {leak}. Remove it. Use a fake value in tests that no scanner "
+                "would match.",
+                drop=True,
+            )
+            return
+        outside = [p for p in paths if not declared(p, job["files"] + r["extra_files"])]
+        if outside and not ctx.get("scope_warned"):
+            s.set_ctx(job["id"], scope_warned=True)
+            self.fix(
+                job,
+                "These files are outside the plan: "
+                + ", ".join(outside[:20])
+                + ". Undo them, or list each in "
+                "extra_files with the reason in summary if the job needs it.",
+                count=False,
+                drop=True,
+            )
+            return
+        note = "\n".join(f"- {c['choice']}: {c['why']}" for c in r["choices"][:12])
+        s.set_ctx(
+            job["id"],
+            facts=f,
+            built_by=a["provider"],
+            built_model=a["model"],
+            summary=r["summary"][:4000],
+            choices=note,
+            merge_parent=None,
+            feedback=None,
+            outside=outside[:20] or None,
+        )
+        if "workflow_change" in f["categories"]:
+            self.workflow_patch(job, sha)
+            return
+        self.publish(s.job(job["id"]), sha)
+
+    def workflow_patch(self, job, sha):
+        """The App may not push workflow files, so the owner gets the finished change as a patch."""
+        repo = self.repo(job)
+        path = self.home / "state" / "patches" / f"job-{job['id']}.patch"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(repo.diff(repo.default, sha, limit=5_000_000))
+        self.ask(
+            job,
+            f"{short(job)} changes a CI workflow, which only you can push. The finished patch is at {path}.",
+            [
+                ("I will apply the patch", "park"),
+                ("Redo it without workflow changes", "answer"),
+            ],
+            "I will apply the patch",
+            "workflow_change",
+            job["ctx"].get("facts", {}),
+            owner_only=True,
+        )
+
+    def publish(self, job, sha):
+        s, repo = self.s, self.repo(job)
+        repo.push(sha, job["branch"])
+        s.set_ctx(job["id"], head=sha, verified=None, ci_since=s.now())
+        s.update("job", job["id"], head_sha=sha)
+        if not job["pr_number"]:
+            n = self.gh.create_pr(
+                job["full_name"],
+                job["branch"],
+                repo.default,
+                job["title"],
+                self.pr_body(job),
+            )
+            s.update("job", job["id"], pr_number=n)
+            s.event("pr_open", job["id"], pr=n)
+        s.move(job["id"], "verifying", "pushed")
+
+    def new_secret(self, repo, sha, paths, said):
+        """What kind of secret a change adds: in an added line, a whole changed file or the text posted with it."""
+        diff = repo.diff(repo.default, sha, limit=None, text=True)
+        added = [x[1:] for x in diff.splitlines() if x.startswith("+")]
+        leak = policy.leaked_secret("\n".join(added + said))
+        for path in () if leak else paths:
+            now, before = (
+                repo.m("show", f"{ref}:{path}", check=False).stdout
+                for ref in (sha, repo.default)
+            )
+            leak = policy.leaked_secret(now)
+            if leak and leak != policy.leaked_secret(before):
+                return leak
+            leak = None
+        return leak
+
+    def pr_body(self, job):
+        c = job["ctx"]
+        out = [policy.neutral(c.get("summary", ""))]
+        if c.get("choices"):
+            out.append("Choices made without asking:\n" + policy.neutral(c["choices"]))
+        if c.get("outside"):
+            out.append("Files outside the original plan: " + ", ".join(c["outside"]))
+        out.append(
+            "Checks the controller runs:\n"
+            + "\n".join(f"- `{a}`" for a in job["acceptance"])
+        )
+        if job["issue_number"]:
+            out.append(f"Closes #{job['issue_number']}")
+        out.append(f"Built by {c.get('built_model')} under Foreman.")
+        return "\n\n".join(x for x in out if x)
+
+    def on_verify(self, job, a, r):
+        if r["ok"]:
+            self.s.set_ctx(job["id"], verified=job["ctx"]["head"])
+            return
+        bad = r["results"][-1]
+        self.fix(
+            job,
+            f"A command failed with exit code {bad['code']} when the controller ran it.\n"
+            + prompts.fence("command", bad["command"])
+            + "\nEnd of its output:\n"
+            + prompts.fence("test output", bad["tail"][-4000:]),
+        )
+
+    def on_reviewer(self, job, a, r):
+        s, ctx, repo = self.s, job["ctx"], self.repo(job)
+        block = blocking(r)
+        verdict = "changes" if block else "pass"
+        s.db.execute(
+            "INSERT OR REPLACE INTO review(job_id,head_sha,base_sha,verdict,findings_json,attempt_id) VALUES(?,?,?,?,?,?)",
+            (
+                job["id"],
+                ctx["head"],
+                repo.rev(repo.default),
+                verdict,
+                json.dumps(r["findings"]),
+                a["id"],
+            ),
+        )
+        stand_in = (
+            " This is a stand-in review by the model that wrote the change."
+            if a["provider"] == ctx.get("built_by")
+            else ""
+        )
+        lines = [
+            f"- **{f['priority']}** `{f['file']}:{f['line']}` {f['problem']} Example: {f['example']} Fix: {f['fix']}"
+            for f in r["findings"]
+        ]
+        s.send(
+            f"review-{job['id']}-{ctx['head']}",
+            "comment",
+            repo=job["full_name"],
+            number=job["pr_number"],
+            body=f"Review of {ctx['head'][:10]} by {a['model']}: {'changes needed' if block else 'no blocking findings'}.{stand_in}\n\n"
+            + policy.neutral(
+                r["summary"] + ("\n\n" + "\n".join(lines) if lines else "")
+            ),
+        )
+        s.set_ctx(
+            job["id"],
+            reviewed=ctx["head"],
+            reviewed_patch=repo.patch_id(repo.default, ctx["head"]),
+        )
+        if block:
+            self.fix(
+                job,
+                "The reviewer found problems. Fix each one and add a test that shows it, or explain in summary why it "
+                "is wrong:\n" + prompts.fence("review", json.dumps(block, indent=1)),
+            )
+        else:
+            s.move(job["id"], "merging", "review passed")
+
+    def on_decider(self, job, a, r):
+        d = self.s.one(
+            "SELECT * FROM decision WHERE job_id=? AND answer IS NULL ORDER BY id DESC",
+            job["id"],
+        )
+        self.s.set_ctx(job["id"], pending=None)
+        if not d:
+            return
+        labels = [o["label"] for o in json.loads(d["options_json"])]
+        if r["answer"] not in labels:
+            self.to_owner(job, d["id"], d["question"])
+            return
+        self.answer(
+            d["id"],
+            r["answer"],
+            "decider",
+            r["reason"]
+            + (" (low confidence, safer option)" if r["confidence"] == "low" else ""),
+        )
+
+    def on_doctor(self, job, a, r):
+        s = self.s
+        s.set_ctx(job["id"], pending=None, diagnosis=r["diagnosis"])
+        s.event(
+            "diagnosis", job["id"], a["id"], text=r["diagnosis"], action=r["action"]
+        )
+        if r["action"] == "park":
+            self.park(job, r["diagnosis"])
+        elif r["action"] == "retry":
+            s.set_ctx(job["id"], feedback=r["advice"])
+        else:
+            self.restart(
+                job, r["advice"], switch=r["action"] == "switch", from_base=True
+            )
+
+    # ---------- failures ----------
+
+    def failed(self, a, cls, why, until=None):
+        s, now, p = self.s, self.s.now(), a["provider"]
+        s.event("failure", a["job_id"], a["id"], error_class=cls, why=str(why)[:500])
+        if p != "local":
+            if cls == "quota":
+                budgets.open_breaker(
+                    s, p, max(until or now + 3600, now + 60), "usage limit"
+                )
+            elif cls == "auth":
+                budgets.open_breaker(s, p, now + 21600, "sign-in failed")
+                s.send(
+                    f"auth-{p}-{now // 21600}",
+                    "notify",
+                    urgent=True,
+                    text=f"{p} is not signed in on {self.host}. Sign in once in a terminal; I will test it again in 6 hours or "
+                    "when you press Run canary.",
+                )
+            elif cls in ("start", "lost") and a["role"] != "canary":
+                n = int(s.meta(f"starts:{p}") or 0) + 1
+                s.meta(f"starts:{p}", n)
+                if n >= 3:
+                    budgets.open_breaker(
+                        s, p, now + 900, "three workers in a row did not start"
+                    )
+        if a["role"] == "canary":
+            if cls not in ("quota", "auth"):
+                budgets.open_breaker(s, p, now + 1800, f"canary failed: {cls}")
+            return
+        if a["goal_id"]:
+            goals.failure(self, a, cls, why)
+            return
+        job = s.job(a["job_id"])
+        if job["state"] in ("done", "parked", "needs_decision", "waiting") or cls in (
+            "quota",
+            "auth",
+        ):
+            return
+        tries = dict(job["ctx"].get("tries") or {})
+        tries[cls] = tries.get(cls, 0) + 1
+        s.set_ctx(job["id"], tries=tries)
+        if cls == "provider":
+            n = tries[cls]
+            if n <= len(BACKOFF):
+                s.move(
+                    job["id"],
+                    "waiting",
+                    "the model provider had an error",
+                    wake_at=now + BACKOFF[n - 1],
+                )
+            else:
+                budgets.open_breaker(s, p, now + 1800, "repeated provider errors")
+        elif (
+            cls in ("start", "lost", "silent", "timeout", "bad_output")
+            and tries[cls] < 2
+        ):
+            pass  # the next tick tries once more
+        elif a["role"] == "doctor":
+            self.park(job, f"{cls}: {str(why)[:300]}")
+        else:
+            self.doctor(job, cls, str(why)[:3000])
+
+    def doctor(self, job, failure, evidence):
+        n = job["ctx"].get("doctored", 0)
+        if n >= 2:
+            self.park(job, f"{failure}: {evidence[:300]}")
+            return
+        self.s.set_ctx(
+            job["id"],
+            pending="doctor",
+            doctored=n + 1,
+            failure=failure,
+            evidence=evidence[:6000],
+        )
+
+    def park(self, job, why):
+        s = self.s
+        s.set_ctx(job["id"], pending=None)
+        s.db.execute(
+            "UPDATE decision SET answer='withdrawn', decided_by='foreman', answered_at=? "
+            "WHERE job_id=? AND answer IS NULL",
+            (s.now(), job["id"]),
+        )
+        if job["ctx"].get("revert"):
+            s.send(
+                f"revert-parked-{job['id']}",
+                "notify",
+                urgent=True,
+                text=f"The revert in {job['full_name']} stopped, so merges there stay paused: {why[:300]}",
+            )
+        s.move(job["id"], "parked", why[:500])
+
+    def fix(self, job, feedback, count=True, drop=False):
+        """Send the job back to its builder. After the last round, one fresh builder on the other provider."""
+        s = self.s
+        rounds = job["fix_rounds"] + (1 if count else 0)
+        s.update("job", job["id"], fix_rounds=rounds)
+        s.set_ctx(job["id"], feedback=feedback[:12000], keep_files=drop or None)
+        if rounds > self.cfg["max_fix_rounds"]:
+            if job["ctx"].get("fresh_used"):
+                self.park(job, "still failing after a fresh builder: " + feedback[:300])
+                return
+            s.set_ctx(job["id"], fresh_used=True)
+            self.restart(s.job(job["id"]), feedback, switch=True)
+            return
+        if job["state"] == "building" and not job["pr_number"]:
+            return
+        s.move(job["id"], "fixing", feedback.splitlines()[0][:200])
+
+    def restart(self, job, advice, switch=False, from_base=False):
+        s = self.s
+        old = job["ctx"].get("provider")
+        s.set_ctx(
+            job["id"],
+            session=None,
+            provider=None,
+            avoid=old if switch else None,
+            feedback=advice[:12000],
+            fresh=True,
+            keep_files=None,
+        )
+        if from_base and not job["pr_number"]:
+            shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
+        # A job still in triage stays ready, so it cannot skip triage and have nothing to verify.
+        if job["state"] not in ("ready", "building", "fixing"):
+            s.move(
+                job["id"], "fixing" if job["pr_number"] else "building", "fresh builder"
+            )
+
+    # ---------- questions ----------
+
+    def to_owner(self, job, did, question):
+        s = self.s
+        s.set_ctx(job["id"], pending=None)
+        s.move(job["id"], "needs_decision", question[:300])
+        s.send(f"question-{did}", "question", decision=did)
+
+    def ask(
+        self,
+        job,
+        question,
+        options,
+        recommended,
+        category,
+        facts,
+        owner_only=False,
+        strict=False,
+    ):
+        """Route a question to the decider or the owner, following the learned rules."""
+        s = self.s
+        category = category if category in policy.CATEGORIES else "other"
+        # A model that keeps asking is stopped here: after four answers by the decider, the owner gets the next one.
+        if (
+            s.val(
+                "SELECT count(*) FROM decision WHERE job_id=? AND decided_by='decider'",
+                job["id"],
+            )
+            >= 4
+        ):
+            owner_only = True
+        f = {**job["ctx"].get("facts", {}), "repo": job["full_name"], **facts}
+        cats = [category] + [
+            c for c in f.get("categories", []) if c in policy.ASK and c != category
+        ]
+        action, cat, rule = policy.route(s, cats, f, job["repo_id"])
+        if strict:
+            # A high-risk merge needs a rule for every risky category; risk from the plan alone has none.
+            f["strict"] = True
+            if not policy.all_decide(s, cats, f, job["repo_id"]):
+                action, rule = "ask", None
+                cat = next(
+                    (
+                        c
+                        for c in cats
+                        if not policy.all_decide(s, [c], f, job["repo_id"])
+                        and c in policy.ASK
+                    ),
+                    category,
+                )
+        opts = [{"label": l, "action": a} for l, a in options]
+        did = s.ask(
+            question,
+            opts,
+            recommended,
+            cat if action == "ask" else category,
+            f,
+            job_id=job["id"],
+        )
+        if action == "decide" and not owner_only:
+            if rule:
+                s.update("decision", did, rule_id=rule["id"])
+                s.db.execute(
+                    "UPDATE policy_rule SET used_count=used_count+1 WHERE id=?",
+                    (rule["id"],),
+                )
+            s.set_ctx(job["id"], pending="decider")
+            return did
+        self.to_owner(job, did, question)
+        return did
+
+    def answer(self, did, label, by, reason=""):
+        """Record an answer and act on it. A second answer to the same question is ignored.
+        Both callers, a command and a decider result, hold a transaction, so the two happen together."""
+        s = self.s
+        with s.tx():
+            d = s.one("SELECT * FROM decision WHERE id=?", did)
+            if not d or d["answer"] is not None:
+                return False
+            opt = next(
+                (o for o in json.loads(d["options_json"]) if o["label"] == label), None
+            )
+            if not opt:
+                raise ValueError(f"question {did} has no option called {label!r}")
+            s.update(
+                "decision",
+                did,
+                answer=label,
+                decided_by=by,
+                reason=reason,
+                answered_at=s.now(),
+            )
+            s.event("answer", d["job_id"], decision=did, answer=label, by=by)
+        act = opt["action"]
+        if not d["job_id"]:
+            self.answer_repo(d, act)
+            return True
+        job = s.job(d["job_id"])
+        if job["state"] == "done":
+            return True
+        back = (
+            job["ctx"].get("resume_state", "building")
+            if job["state"] == "needs_decision"
+            else job["state"]
+        )
+        s.set_ctx(
+            job["id"], pending=None, rule_id=d["rule_id"] or job["ctx"].get("rule_id")
+        )
+        if act == "park":
+            self.park(job, f"{d['question'][:200]} Answer: {label}")
+        elif act == "close":
+            if job["issue_number"]:
+                self.gh.close_issue(job["full_name"], job["issue_number"])
+            s.move(job["id"], "done", "closed: " + label)
+        elif act == "merge":
+            s.set_ctx(job["id"], approved=job["ctx"].get("head"))
+            if job["state"] == "needs_decision":
+                s.move(job["id"], "merging", "approved")
+        else:
+            text = f"Question: {d['question']}\nDecision: {label}. {reason}"
+            if act == "force":
+                text = "The owner wants this built even though triage thought it was unnecessary."
+            s.set_ctx(
+                job["id"],
+                feedback=text,
+                notes=((job["ctx"].get("notes") or "") + "\n" + text)[-4000:],
+            )
+            if job["state"] == "needs_decision":
+                s.move(
+                    job["id"],
+                    "fixing"
+                    if job["pr_number"] and back not in ("ready", "building")
+                    else back,
+                    "answered",
+                )
+        return True
+
+    def answer_repo(self, d, act):
+        s = self.s
+        repo = (
+            s.one("SELECT * FROM repo WHERE id=?", d["repo_id"])
+            if d["repo_id"]
+            else None
+        )
+        if act == "resume_repo":
+            s.update("repo", repo["id"], paused=None)
+        elif act.startswith("rule_on:"):
+            s.update("policy_rule", int(act.split(":")[1]), state="active")
+        elif act.startswith("merge_pr:"):
+            if s.meta("paused"):
+                raise ValueError("Foreman is paused. Resume it, then answer again.")
+            _, n, sha = act.split(":")
+            pr = self.gh.pr(repo["full_name"], int(n))
+            # Only the commit the question was about.
+            if pr["state"] == "open" and pr["head"]["sha"] == sha:
+                self.gh.merge(repo["full_name"], int(n), sha, pr["title"])
+        elif act.startswith("revert:"):
+            sha = act.split(":")[1]
+            jid = s.insert(
+                "job",
+                repo_id=repo["id"],
+                title=f"Revert {sha[:10]}",
+                risk="normal",
+                state="ready",
+                state_since=s.now(),
+                priority=1,
+                body=f"Commit {sha} broke the default branch. Undo exactly that commit's changes with git "
+                f"revert --no-commit or by hand, and keep everything merged after it.",
+            )
+            s.set_ctx(jid, revert=sha)
+            s.event("job_new", jid, revert=sha)
+        elif d["goal_id"]:
+            goals.answered(self, d, act)
+
+    # ---------- moving jobs forward ----------
+
+    def wake(self):
+        s = self.s
+        budgets.refresh(s)
+        for j in s.all(
+            "SELECT id FROM job WHERE state='waiting' AND wake_at<=?", s.now()
+        ):
+            job = s.job(j["id"])
+            s.move(j["id"], job["ctx"].get("resume_state", "ready"), "wait is over")
+
+    def advance(self):
+        s = self.s
+        if not self.gh_ok():
+            return
+        busy = set()
+        for j in s.all(
+            "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state IN ('verifying','reviewing','merging') "
+            "AND enabled=1 ORDER BY job.priority, job.id"
+        ):
+            job = s.job(j["id"])
+            if job["ctx"].get("pending") or self.working(job["id"]):
+                continue
+            try:
+                if job["state"] == "verifying":
+                    self.check_ci(job)
+                elif job["state"] == "reviewing":
+                    self.check_review(job)
+                elif job["paused"] and not job["ctx"].get("revert"):
+                    s.update(
+                        "job",
+                        job["id"],
+                        wait_reason=f"repository paused: {job['paused']}",
+                    )
+                elif job["repo_id"] not in busy and not s.meta("paused"):
+                    busy.add(job["repo_id"])
+                    self.try_merge(job)
+            except GitHubError as e:
+                self.gh_error("advance", e)
+                if e.retry_at:
+                    return
+            except (
+                GitError,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                KeyError,
+                BadMove,
+            ) as e:
+                s.event("step_error", job["id"], step="advance", error=str(e)[:400])
+        self.watch_main()
+        self.dependency_prs()
+
+    def check_ci(self, job):
+        ctx = job["ctx"]
+        if ctx.get("verified") != ctx["head"] or not self.due(f"ci{job['id']}", 30):
+            return
+        s, repo = self.s, self.repo(job)
+        state, bad = self.gh.ci(job["full_name"], ctx["head"])
+        if state == "none" and repo.has_ci():
+            if s.now() - ctx.get("ci_since", 0) < 900:
+                return
+            self.doctor(
+                job,
+                "ci_missing",
+                "the repository has CI for pull requests, but none ran on this commit in 15 minutes",
+            )
+        elif state == "pending":
+            return
+        elif state == "failure":
+            _, main_bad = self.gh.ci(job["full_name"], repo.rev(repo.default))
+            names = {n for n, _ in bad}
+            if names <= {n for n, _ in main_bad}:
+                s.move(
+                    job["id"],
+                    "waiting",
+                    f"the default branch fails the same checks: {', '.join(sorted(names))[:200]}",
+                    wake_at=s.now() + 3600,
+                )
+                return
+            log = self.gh.failed_log(job["full_name"], bad[0][1] or "")
+            self.fix(
+                job,
+                f"CI failed: {', '.join(sorted(names))[:300]}\n\n"
+                + prompts.fence("ci log", log[-5000:]),
+            )
+        else:
+            s.move(
+                job["id"],
+                "reviewing",
+                "tests and CI passed"
+                if state == "success"
+                else "tests passed; the repository has no CI",
+            )
+
+    def check_review(self, job):
+        ctx, repo = job["ctx"], self.repo(job)
+        if ctx.get("facts") and policy.skip_review(ctx["facts"]):
+            self.s.move(job["id"], "merging", "documentation only")
+        elif ctx.get("reviewed_patch") and ctx["reviewed_patch"] == repo.patch_id(
+            repo.default, ctx["head"]
+        ):
+            last = self.s.val(
+                "SELECT verdict FROM review WHERE job_id=? AND head_sha=?",
+                job["id"],
+                ctx["reviewed"],
+            )
+            if last == "pass":
+                self.s.move(job["id"], "merging", "the reviewed change is the same")
+
+    def try_merge(self, job):
+        if not self.due(f"merge{job['id']}", 20):
+            return
+        s, ctx, repo, name = self.s, job["ctx"], self.repo(job), job["full_name"]
+        pr = self.gh.pr(name, job["pr_number"])
+        if pr.get("merged"):
+            self.merged(job, pr.get("merge_commit_sha"))
+            return
+        if pr["state"] != "open":
+            self.park(job, "someone closed the pull request")
+            return
+        if pr["head"]["sha"] == ctx.get("pushing") != ctx["head"]:
+            # Foreman pushed this merge of the default branch and stopped before recording it.
+            self.brought_in(job, ctx["pushing"])
+            return
+        if pr["head"]["sha"] != ctx["head"]:
+            self.park(job, "someone else pushed to the branch")
+            return
+        main = repo.fetch()
+        if not repo.contains(main, ctx["head"]):
+            try:
+                new = repo.merge_main(ctx["head"])
+            except Conflict as e:
+                n = ctx.get("conflicts", 0) + 1
+                s.set_ctx(job["id"], conflicts=n, merge_parent=main)
+                if n > 3:
+                    self.park(job, "four merge conflicts in a row")
+                else:
+                    self.fix(
+                        job,
+                        f"The default branch changed and conflicts with this work in:\n{prompts.fence('files', str(e))}\n"
+                        "The folder holds your branch. "
+                        f"Run: git merge --no-commit {main}\nThen resolve every conflict, keep both sides' behavior, and "
+                        "run the tests.",
+                        count=False,
+                    )
+                return
+            s.set_ctx(job["id"], pushing=new)
+            repo.push(new, job["branch"])
+            self.brought_in(job, new)
+            return
+        f = ctx.get("facts") or {}
+        if (
+            f.get("risk") == "high"
+            and ctx.get("approved") != ctx["head"]
+            and not ctx.get("approved_patch") == repo.patch_id(main, ctx["head"])
+        ):
+            cats = [c for c in f.get("categories", []) if c in policy.ASK] or ["other"]
+            what = ", ".join(policy.CATEGORIES[c] for c in cats)
+            self.ask(
+                job,
+                f"Merge {short(job)} (PR #{job['pr_number']})? It includes {what}. Tests, CI and review passed.",
+                [("Merge it", "merge"), ("Do not merge", "park")],
+                "Merge it",
+                cats[0],
+                f,
+                strict=True,
+            )
+            return
+        if f.get("risk") == "high":
+            s.set_ctx(job["id"], approved_patch=repo.patch_id(main, ctx["head"]))
+        if self.gh.ci(name, ctx["head"])[0] in ("pending", "failure"):
+            s.move(job["id"], "verifying", "CI changed after the review")
+            return
+        s.event("merge_try", job["id"], sha=ctx["head"])
+        try:
+            sha = self.gh.merge(name, job["pr_number"], ctx["head"], job["title"])
+        except GitHubError as e:
+            if e.status in (405, 409, 422):
+                n = ctx.get("merge_tries", 0) + 1
+                s.set_ctx(job["id"], merge_tries=n)
+                if n >= 5:
+                    self.doctor(job, "merge_refused", str(e))
+                return
+            raise
+        self.merged(job, sha)
+
+    def brought_in(self, job, sha):
+        s = self.s
+        with s.tx():
+            s.set_ctx(
+                job["id"], head=sha, verified=None, pushing=None, ci_since=s.now()
+            )
+            s.update("job", job["id"], head_sha=sha)
+            s.move(job["id"], "verifying", "brought in the default branch")
+
+    def merged(self, job, sha):
+        with self.s.tx():
+            self._merged(job, sha)
+        shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
+
+    def _merged(self, job, sha):
+        s = self.s
+        if job["ctx"].get("revert"):
+            s.db.execute(
+                "UPDATE repo SET paused=NULL WHERE id=? AND paused=?",
+                (job["repo_id"], BROKE),
+            )
+        s.set_ctx(job["id"], merge_sha=sha, watch_until=s.now() + 7200, pending=None)
+        s.move(job["id"], "done", "merged")
+        s.event(
+            "merged",
+            job["id"],
+            sha=sha,
+            pr=job["pr_number"],
+            repo=job["full_name"],
+            rule=job["ctx"].get("rule_id"),
+        )
+        s.send(
+            f"branch-{job['id']}",
+            "delete_branch",
+            repo=job["full_name"],
+            branch=job["branch"],
+        )
+
+    def watch_main(self):
+        """If a merge breaks the default branch, pause the repository and ask."""
+        s = self.s
+        self.watch_reverts()
+        if not self.due("main", 60):
+            return
+        for j in s.all(
+            "SELECT id FROM job WHERE state='done' AND json_extract(ctx_json,'$.watch_until')>?",
+            s.now(),
+        ):
+            job = s.job(j["id"])
+            state, bad = self.gh.ci(job["full_name"], job["ctx"]["merge_sha"])
+            if state == "success":
+                s.set_ctx(job["id"], watch_until=None)
+            elif state == "failure":
+                s.set_ctx(job["id"], watch_until=None)
+                before = self.gh.ci(
+                    job["full_name"],
+                    self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
+                )[1]
+                if {n for n, _ in bad} <= {n for n, _ in before}:
+                    continue
+                sha = job["ctx"]["merge_sha"]
+                s.update("repo", job["repo_id"], paused=BROKE)
+                if job["ctx"].get("rule_id"):
+                    policy.suspend_for(
+                        s,
+                        job["ctx"]["rule_id"],
+                        f"{job['full_name']} PR #{job['pr_number']} broke the default branch",
+                    )
+                did = s.ask(
+                    f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the default "
+                    "branch. I paused merges there.",
+                    [
+                        {"label": "Revert it", "action": f"revert:{sha}"},
+                        {"label": "Keep it and resume", "action": "resume_repo"},
+                    ],
+                    "Revert it",
+                    "main_broken",
+                    {"repo": job["full_name"], "paths": []},
+                    repo_id=job["repo_id"],
+                )
+                s.send(f"question-{did}", "question", decision=did)
+
+    def watch_reverts(self):
+        """Someone undoing a merge that a rule allowed means the rule was wrong."""
+        s = self.s
+        if not self.due("reverts", 600):
+            return
+        for j in s.all(
+            "SELECT id FROM job WHERE state='done' AND state_since>? AND json_extract(ctx_json,'$.rule_id') IS NOT NULL "
+            "AND json_extract(ctx_json,'$.merge_sha') IS NOT NULL AND json_extract(ctx_json,'$.reverted') IS NULL",
+            s.now() - 14 * 86400,
+        ):
+            job = s.job(j["id"])
+            repo, rule = self.repo(job), job["ctx"]["rule_id"]
+            repo.fetch()
+            if not repo.reverted(job["ctx"]["merge_sha"], job["pr_number"]):
+                continue
+            what = f"{job['full_name']}: PR #{job['pr_number']} was reverted"
+            with s.tx():
+                s.set_ctx(job["id"], reverted=True)
+                policy.suspend_for(s, rule, what)
+                did = s.ask(
+                    f"{what}. A rule let it merge, so I suspended that rule. Turn it back on?",
+                    [
+                        {"label": "Keep it off", "action": "none"},
+                        {"label": "Turn it back on", "action": f"rule_on:{rule}"},
+                    ],
+                    "Keep it off",
+                    "other",
+                    {"repo": job["full_name"], "paths": []},
+                    repo_id=job["repo_id"],
+                )
+                s.send(f"question-{did}", "question", decision=did)
+
+    def dependency_prs(self):
+        """Dependabot updates merge on green CI. A major version is a question."""
+        s = self.s
+        path = self.home / "state" / "snapshot.json"
+        if s.meta("paused") or not self.due("deps", 300) or not path.exists():
+            return
+        for r in json.loads(path.read_text())["repos"]:
+            repo = s.one(
+                "SELECT * FROM repo WHERE full_name=? AND enabled=1 AND paused IS NULL",
+                r["full_name"],
+            )
+            for p in r["prs"] if repo else ():
+                key = f"dep:{r['full_name']}#{p['number']}"
+                if (
+                    p["author"] != "dependabot[bot]"
+                    or p["ci"] != "success"
+                    or s.meta(key)
+                ):
+                    continue
+                try:
+                    self.dependency_pr(repo, p, key)
+                except GitHubError as e:
+                    s.event(
+                        "dependency_failed",
+                        repo=r["full_name"],
+                        pr=p["number"],
+                        error=str(e)[:200],
+                    )
+
+    def dependency_pr(self, repo, p, key):
+        """Merge one update, ask about it, or leave it open. The key is set only once that has happened."""
+        s, name, n = self.s, repo["full_name"], p["number"]
+        pr = self.gh.pr(name, n)
+        if (
+            pr["state"] != "open"
+            or (pr["head"].get("repo") or {}).get("full_name") != name
+        ):
+            return
+        sha = pr["head"]["sha"]
+        files = self.gh.pr_files(name, n)
+        workflows = [x for x in files if "workflow_change" in policy.categories([x])]
+        other = [x for x in files if x not in workflows and not policy.is_manifest(x)]
+        if not files or other:
+            s.meta(key, s.now())
+            s.event("dependency_skipped", repo=name, pr=n, files=other[:10])
+            return
+        f = {"repo": name, "paths": sorted(files), "categories": ["dependency"]}
+        m = re.search(r"from v?(\d+)[\w.]* to v?(\d+)", p["title"])
+        rule = policy.find_rule(s, "dependency", f, repo["id"])
+        major = (not m or m[1] != m[2]) and not (rule and rule["action"] == "decide")
+        if workflows or major:
+            what = "workflow update" if workflows else "major update"
+            with s.tx():
+                s.meta(key, s.now())
+                did = s.ask(
+                    f"{name}: merge the {what} in PR #{n}? {p['title']}. CI passes.",
+                    [
+                        {"label": "Merge it", "action": f"merge_pr:{n}:{sha}"},
+                        {"label": "Leave it open", "action": "none"},
+                    ],
+                    "Leave it open" if workflows else "Merge it",
+                    "workflow_change" if workflows else "dependency",
+                    f,
+                    repo_id=repo["id"],
+                )
+                s.send(f"question-{did}", "question", decision=did)
+            return
+        if self.gh.ci(name, sha)[0] == "success":
+            self.gh.merge(name, n, sha, pr["title"])
+            s.meta(key, s.now())
+            s.event("dependency_merged", repo=name, pr=n)
+
+    def limits(self):
+        """Nothing sits past its time limit in silence."""
+        s, now = self.s, self.s.now()
+        if not self.due("limits", 60):
+            return
+        for j in s.all(
+            "SELECT job.*, full_name, enabled, paused FROM job JOIN repo ON repo.id=repo_id WHERE state IN "
+            "('ready','building','verifying','reviewing','fixing','merging') AND enabled=1"
+        ):
+            limit = self.cfg["state_limit"][j["state"]]
+            if now - j["state_since"] <= limit:
+                continue
+            if j["state"] == "merging" and (j["paused"] or s.meta("paused")):
+                continue
+            # Raised again after another whole limit, so a job the doctor retried cannot go quiet for good.
+            stamp = f"late:{j['id']}:{j['state']}:{j['state_since']}"
+            last = s.meta(stamp)
+            if last and now - int(last) <= limit:
+                continue
+            s.meta(stamp, now)
+            why = s.meta(f"why:{j['id']}") or "no reason recorded"
+            s.event("late", j["id"], state=j["state"], limit=limit, why=why)
+            job = s.job(j["id"])
+            if j["state"] == "ready":
+                s.send(
+                    f"late-{j['id']}-{j['state_since']}",
+                    "notify",
+                    text=f"{short(job)} has not started for {(now - j['state_since']) // 3600} hours: {why}",
+                )
+            if (
+                j["state"] in ("verifying", "merging")
+                and not job["ctx"].get("pending")
+                and not self.working(job["id"])
+            ):
+                self.doctor(
+                    job,
+                    "late",
+                    f"{j['state']} took more than {limit // 60} minutes. {why}",
+                )
+        for d in s.all(
+            "SELECT * FROM decision WHERE answer IS NULL AND decided_by IS NULL"
+        ):
+            job = s.job(d["job_id"]) if d["job_id"] else None
+            if job and job["state"] != "needs_decision":
+                continue
+            age = now - d["asked_at"]
+            n = 0 if age < 14400 else 1 + (age - 14400) // 86400
+            if n:
+                s.send(f"question-{d['id']}-again-{n}", "question", decision=d["id"])
+
+    # ---------- starting work ----------
+
+    def host_busy(self):
+        if os.getloadavg()[1] > self.cfg["load_factor"] * (os.cpu_count() or 4):
+            return "the Mac is under heavy load"
+        if self.cfg["min_free_mb"] and sys.platform == "darwin":
+            out = subprocess.run(
+                ["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=10
+            ).stdout
+            size = int((re.search(r"page size of (\d+)", out) or [0, 16384])[1])
+            n = sum(
+                int(x)
+                for x in re.findall(
+                    r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", out
+                )
+            )
+            if n and n * size // 2**20 < self.cfg["min_free_mb"]:
+                return "the Mac is low on memory"
+        return None
+
+    def live(self, verify=False):
+        op = "=" if verify else "!="
+        return self.s.val(
+            f"SELECT count(*) FROM attempt WHERE state IN ('starting','running') AND provider{op}'local'"
+        )
+
+    def start_work(self):
+        s = self.s
+        paused = s.meta("paused")
+        if paused:
+            return
+        if disk_low(self.home):
+            if self.due("disk", 3600):
+                s.send(
+                    f"disk-{s.now() // 86400}",
+                    "notify",
+                    urgent=True,
+                    text="Disk space is low, so I am not starting new work.",
+                )
+            return
+        self.canaries()
+        busy = self.host_busy()
+        order = {
+            "merging": 0,
+            "reviewing": 1,
+            "fixing": 2,
+            "verifying": 3,
+            "building": 4,
+            "ready": 5,
+        }
+        rows = s.all(
+            "SELECT job.id, job.state, job.priority, job.repo_id, repo.enabled FROM job JOIN repo ON repo.id=repo_id "
+            "WHERE job.state IN ('ready','building','verifying','reviewing','fixing','merging')"
+        )
+        rows.sort(key=lambda r: (order[r["state"]], r["priority"], r["id"]))
+        for r in rows:
+            job = s.job(r["id"])
+            try:
+                why = self.try_start(job, busy)
+                s.db.execute("DELETE FROM meta WHERE k=?", (f"broken:{job['id']}",))
+            except (
+                GitError,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                KeyError,
+                BadMove,
+            ) as e:
+                # One broken job must not stop the others from starting.
+                why = f"could not start: {type(e).__name__}: {e}"[:500]
+                s.event("step_error", job["id"], step="start_work", error=why)
+                first = int(s.meta(f"broken:{job['id']}") or s.now())
+                s.meta(f"broken:{job['id']}", first)
+                if s.now() - first > 3600 and not isinstance(e, OSError):
+                    self.park(s.job(job["id"]), why)
+                    continue
+            if why:
+                s.meta(f"why:{job['id']}", why)
+                if s.val("SELECT state FROM job WHERE id=?", job["id"]) != "waiting":
+                    s.update("job", job["id"], wait_reason=why)
+        goals.start(self, busy)
+
+    def blocked(self, job, busy):
+        s = self.s
+        if job["paused"] and job["state"] == "ready" and job["priority"] > 1:
+            return f"repository paused: {job['paused']}"
+        dep = s.one(
+            "SELECT job.title, job.issue_number FROM job_dep JOIN job ON job.id=needs_job_id WHERE job_id=? AND state!='done'",
+            job["id"],
+        )
+        if dep:
+            return f"waits for #{dep['issue_number'] or dep['title']}"
+        if job["state"] == "ready" and not job["ctx"].get("revert"):
+            limit = (
+                self.repo_cfg(job["full_name"]).get("max_active")
+                or self.cfg["repo_max_active"]
+            )
+            n = s.val(
+                f"SELECT count(*) FROM job WHERE repo_id=? AND state IN ({','.join('?' * len(ACTIVE))})",
+                job["repo_id"],
+                *ACTIVE,
+            )
+            triaging = s.val(
+                "SELECT count(*) FROM attempt JOIN job ON job.id=job_id WHERE repo_id=? AND role='triage' AND "
+                "attempt.state IN ('starting','running')",
+                job["repo_id"],
+            )
+            if n + triaging >= limit:
+                return f"{n + triaging} jobs already run in this repository"
+            for o in s.all(
+                f"SELECT id, files_json, issue_number FROM job WHERE repo_id=? AND state IN ({','.join('?' * len(ACTIVE))})",
+                job["repo_id"],
+                *ACTIVE,
+            ):
+                both = set(job["files"]) & set(json.loads(o["files_json"]))
+                if both:
+                    return f"#{o['issue_number']} is changing {sorted(both)[0]}"
+        return busy
+
+    def try_start(self, job, busy):
+        """Start the next attempt for a job. Returns the reason when it can't."""
+        s, ctx = self.s, job["ctx"]
+        if self.working(job["id"]):
+            return None
+        role = ctx.get("pending")
+        if not role:
+            role = {
+                "ready": "triage" if not job["acceptance"] else "builder",
+                "building": "builder",
+                "fixing": "builder",
+                "reviewing": "reviewer",
+                "merging": None,
+                "verifying": "verify"
+                if ctx.get("verified") != ctx.get("head")
+                else None,
+            }[job["state"]]
+        if role is None:
+            return None
+        if role == "reviewer":
+            # Ask first whether this change needs a review at all; it may be documentation or already reviewed.
+            self.check_review(job)
+            if s.val("SELECT state FROM job WHERE id=?", job["id"]) != "reviewing":
+                return None
+        why = None if role == "split" else self.blocked(job, busy)
+        if why:
+            parked = job["state"] == "ready" and s.val(
+                "SELECT 1 FROM job_dep JOIN job ON job.id=needs_job_id WHERE job_id=? AND state='parked'",
+                job["id"],
+            )
+            if parked:
+                why += ", which is parked"
+                s.move(job["id"], "waiting", why, wake_at=s.now() + 3600)
+            return why
+        if (
+            job["enabled"]
+            and job["state"] == "ready"
+            and job["issue_number"]
+            and not job["goal_id"]
+            and not s.meta(f"owned_at:{job['full_name']}")
+        ):
+            self.poll_at.pop("sync", None)
+            return "waiting for the first read of this repository since it was enabled"
+        if not job["enabled"]:
+            if not ctx.get("shadowed"):
+                s.set_ctx(job["id"], shadowed=True)
+                s.event(
+                    "would_start",
+                    job["id"],
+                    role=role,
+                    repo=job["full_name"],
+                    issue=job["issue_number"],
+                )
+            return "watching only: Foreman does not own this repository yet"
+        if role == "split":
+            goals.split(self, job, ctx["parts"])
+            return None
+        if role == "verify":
+            return self.start_verify(job)
+        if self.live() >= self.cfg["max_workers"]:
+            return "all worker slots are in use"
+        avoid = ctx.get("built_by") if role == "reviewer" else ctx.get("avoid")
+        fixing = job["state"] in ("fixing", "reviewing")
+        provider, reasons = budgets.pick(
+            s,
+            self.cfg,
+            role,
+            avoid,
+            ctx.get("provider") if role == "builder" else None,
+            fixing,
+        )
+        if (
+            role == "builder"
+            and ctx.get("provider")
+            and provider
+            and provider != ctx["provider"]
+        ):
+            if "busy" in str(budgets.available(s, ctx["provider"], role, fixing)):
+                return "its model has no free worker"
+        if not provider:
+            text = "; ".join(f"{p}: {w}" for p, w in reasons.items())
+            if all("busy" not in w and "canary" not in w for w in reasons.values()):
+                s.move(job["id"], "waiting", text, wake_at=budgets.next_reset(s))
+            return text
+        self.start_model(job, role, provider)
+        return None
+
+    def ensure_checkout(self, job):
+        """The job's folder at the right commit. It is rebuilt only when the branch moved without the worker."""
+        s, ctx, repo = self.s, job["ctx"], self.repo(job)
+        work = self.work_dir(job["id"])
+        at = ctx.get("head") or job["base_sha"]
+        if not at or not repo.has(at):
+            main = repo.fetch()
+            branch = (
+                job["branch"]
+                or f"foreman/{job['issue_number'] or 'x' + str(job['id'])}-{slug(job['title'])}"
+            )
+            s.update("job", job["id"], base_sha=main, branch=branch)
+            job["branch"], job["base_sha"], at = branch, main, ctx.get("head") or main
+        if not work.exists() or (
+            ctx.get("checkout") != at and not ctx.get("keep_files")
+        ):
+            repo.checkout(work, at, job["branch"])
+            s.set_ctx(job["id"], checkout=at)
+        return work
+
+    def start_model(self, job, role, provider):
+        s, ctx, name = self.s, job["ctx"], job["full_name"]
+        issue = prompts.fence(f"issue {job['issue_number'] or ''}", job["body"])
+        session, resume, cap, risk = None, False, None, job["risk"]
+        if (ctx.get("facts") or {}).get("risk") == "high":
+            risk = "high"
+        work = self.ensure_checkout(job)
+        ctx = s.job(job["id"])["ctx"]
+        title = prompts.fence("title", job["title"])
+        if role == "triage":
+            others = s.all(
+                "SELECT issue_number, title FROM job WHERE repo_id=? AND id!=? AND state!='done' LIMIT 40",
+                job["repo_id"],
+                job["id"],
+            )
+            text = prompts.render(
+                "triage",
+                repo=name,
+                number=job["issue_number"] or "",
+                title=title,
+                issue=issue + "\n" + (ctx.get("notes") or ""),
+                others=prompts.fence(
+                    "other issues",
+                    "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
+                ),
+            )
+        elif role == "builder":
+            if job["state"] == "ready":
+                s.move(job["id"], "building", "a worker is free")
+                s.send(
+                    f"pickup-{job['id']}",
+                    "pickup",
+                    repo=name,
+                    number=job["issue_number"],
+                )
+            resume = bool(ctx.get("session")) and ctx.get("provider") == provider
+            session = ctx.get("session") if resume else None
+            feedback = ctx.get("feedback") or ""
+            if resume and feedback:
+                text = (
+                    "The controller needs another change on the same job. Same rules and same JSON output as before.\n\n"
+                    + feedback
+                )
+            else:
+                text = prompts.render(
+                    "builder",
+                    repo=name,
+                    number=job["issue_number"] or "",
+                    title=title,
+                    issue=issue,
+                    plan=ctx.get("plan") or "Use the issue.",
+                    files=", ".join(job["files"]) or "whatever the issue needs",
+                    acceptance="\n".join(job["acceptance"]) or "the repository's tests",
+                    extra=(ctx.get("notes") or "")
+                    + (
+                        "\nThe folder already holds earlier work on this job. Known problem:\n"
+                        + feedback
+                        if feedback
+                        else ""
+                    ),
+                )
+        elif role == "reviewer":
+            repo = self.repo(job)
+            old = ctx.get("reviewed")
+            if (
+                old
+                and repo.has(old)
+                and s.val(
+                    "SELECT 1 FROM review WHERE job_id=? AND head_sha=?", job["id"], old
+                )
+            ):
+                found = s.val(
+                    "SELECT findings_json FROM review WHERE job_id=? AND head_sha=?",
+                    job["id"],
+                    old,
+                )
+                scope = (
+                    "This is a follow-up review. Check only that each earlier finding is fixed and that the new changes are correct.\n"
+                    + prompts.fence("earlier findings", found)
+                )
+                diff, cap = (
+                    repo.delta(old, ctx["head"]),
+                    self.cfg["token_cap"]["rereview"],
+                )
+            else:
+                scope, diff = (
+                    "This is the first review. It covers the whole change.",
+                    repo.diff(repo.default, ctx["head"]),
+                )
+            text = prompts.render(
+                "reviewer",
+                repo=name,
+                title=title,
+                issue=issue,
+                scope=scope,
+                diff=prompts.fence("diff", diff),
+            )
+        elif role == "decider":
+            d = s.one(
+                "SELECT * FROM decision WHERE job_id=? AND answer IS NULL ORDER BY id DESC",
+                job["id"],
+            )
+            if not d:
+                s.set_ctx(job["id"], pending=None)
+                return
+            rule = (
+                s.one("SELECT * FROM policy_rule WHERE id=?", d["rule_id"])
+                if d["rule_id"]
+                else None
+            )
+            guide = (
+                f"The owner's guidance for this kind of question: {rule['guidance']}"
+                if rule and rule["guidance"]
+                else ""
+            )
+            text = prompts.render(
+                "decider",
+                repo=name,
+                title=title,
+                issue=issue,
+                question=prompts.fence("question", d["question"]),
+                options=json.dumps([o["label"] for o in json.loads(d["options_json"])]),
+                recommended=d["recommended"],
+                guidance=guide,
+            )
+        else:
+            last = s.one(
+                "SELECT log_path FROM attempt WHERE job_id=? AND role!='doctor' ORDER BY id DESC",
+                job["id"],
+            )
+            tail = ""
+            if last and last["log_path"]:
+                for f in ("stderr.txt", "events.jsonl"):
+                    p = Path(last["log_path"]) / f
+                    tail += p.read_text(errors="replace")[-3000:] if p.exists() else ""
+            text = prompts.render(
+                "doctor",
+                repo=name,
+                title=title,
+                issue=issue,
+                state=job["state"],
+                failure=ctx.get("failure"),
+                evidence=prompts.fence(
+                    "evidence", (ctx.get("evidence") or "") + "\n" + tail
+                ),
+            )
+        self.launch(
+            role,
+            provider,
+            text,
+            work,
+            job=job,
+            session=session,
+            resume=resume,
+            risk=risk,
+            fresh=bool(ctx.get("fresh")),
+            cap=cap,
+        )
+        s.set_ctx(job["id"], keep_files=None)
+
+    def start_verify(self, job):
+        if self.live(verify=True) >= self.cfg["max_verify"]:
+            return "waiting for a test slot"
+        ctx, repo, work = job["ctx"], self.repo(job), self.ensure_checkout(job)
+        if ctx.get("checkout") != ctx["head"]:
+            # The worker's own folder holds this commit's files already; only record it.
+            same = repo.collect(work, [ctx["head"]], "check") is None
+            if not same:
+                repo.checkout(work, ctx["head"], job["branch"])
+            self.s.set_ctx(job["id"], checkout=ctx["head"])
+        rc = self.repo_cfg(job["full_name"])
+        setup, offline = rc.get("setup"), []
+        if setup is None:
+            setup = []
+            if (work / "package-lock.json").exists() and not (
+                work / "node_modules"
+            ).exists():
+                # Install with no package scripts while online; build native parts with the network off.
+                setup = ["npm ci --ignore-scripts --no-audit --no-fund"]
+                offline = ["npm rebuild || true"]
+        cache = self.home / "cache" / job["full_name"].replace("/", "__")
+
+        def cmd(rd):
+            rd.mkdir(parents=True, exist_ok=True)
+            spec = {
+                "work": str(work),
+                "setup": setup,
+                "commands": offline + job["acceptance"] + rc.get("checks", []),
+                "cache": str(cache),
+                "sandbox": self.cfg["sandbox"],
+                "timeout": 1800,
+            }
+            (rd / "verify.json").write_text(json.dumps(spec))
+            return [
+                sys.executable,
+                "-I",
+                str(Path(__file__).parent / "verify_run.py"),
+                str(rd / "verify.json"),
+            ]
+
+        self.launch("verify", "local", "", work, job=job, local=cmd)
+        return None
+
+    def canaries(self):
+        s = self.s
+        for p in s.all("SELECT name FROM provider WHERE breaker='half_open'"):
+            if budgets.live(s, p["name"]) or s.val(
+                "SELECT 1 FROM attempt WHERE role='canary' AND provider=? AND state IN "
+                "('starting','running')",
+                p["name"],
+            ):
+                continue
+            cwd = self.home / "work" / "canary"
+            cwd.mkdir(parents=True, exist_ok=True)
+            self.launch(
+                "canary", p["name"], "Reply with ok set to true. Do nothing else.", cwd
+            )
+
+
+def usable_triage(r):
+    needs = {"build": "acceptance", "split": "split", "ask": "question"}
+    return r["action"] == "close" or bool(r.get(needs.get(r["action"], "")))
+
+
+def blocking(review):
+    return [f for f in review["findings"] if f["priority"] != "P3"]
+
+
+def short(job):
+    name = job["full_name"].split("/")[1]
+    return (
+        f"{name} #{job['issue_number']} ({job['title'][:80]})"
+        if job["issue_number"]
+        else f"{name}: {job['title'][:80]}"
+    )
+
+
+def declared(path, patterns):
+    import fnmatch
+
+    if not patterns:
+        return True
+    return any(
+        path == p or fnmatch.fnmatch(path, p) or path.startswith(p.rstrip("/*") + "/")
+        for p in patterns
+    )
+
+
+def disk_low(path, floor=5 * 2**30):
+    path = Path(path)
+    while not path.exists():
+        path = path.parent
+    return shutil.disk_usage(path).free < floor

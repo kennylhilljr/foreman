@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.ruff_cache/
+.harnesskit/
+.DS_Store
+
+# local state and secrets
+.env*
+.claude/settings.local.json
+*.db
+*.db-wal
+*.db-shm
+
+# Terraform (the lock file is committed)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan

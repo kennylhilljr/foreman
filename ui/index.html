@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Foreman</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#view" id="skip">Skip to content</a>
+<header>
+  <div class="brand"><h1>Foreman</h1><div id="summary" class="summary">Loading</div></div>
+  <nav id="nav" aria-label="Views">
+    <a href="#/now">Now</a>
+    <a href="#/repos">Repos</a>
+    <a href="#/goals">Goals</a>
+    <a href="#/questions">Questions</a>
+    <a href="#/rules">Rules</a>
+    <a href="#/usage">Usage</a>
+    <a href="#/health">Health</a>
+  </nav>
+</header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<main id="view" tabindex="-1"></main>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

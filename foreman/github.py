@@ -1,0 +1,431 @@
+"""GitHub: reads through the owner's gh login (GET only), writes as openclaw-ops-assist[bot] with short-lived tokens."""
+
+import base64
+import json
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+from . import policy
+
+API = "https://api.github.com"
+BOT = "openclaw-ops-assist[bot]"
+APP_ID = 5509685
+KEY_SERVICE = "openclaw-ops-assist/private-key"
+QUERY = """query($login:String!){rateLimit{remaining resetAt} user(login:$login){repositories(first:70,isFork:false,
+isArchived:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner name isPrivate
+defaultBranchRef{name target{oid ... on Commit{statusCheckRollup{state}}}}
+issues(first:40,states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}){totalCount nodes{number title body createdAt
+author{login __typename} labels(first:15){nodes{name}}}}
+pullRequests(first:30,states:OPEN){totalCount nodes{number title headRefName headRefOid isDraft createdAt updatedAt body
+author{login __typename} labels(first:10){nodes{name}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}}}"""
+
+
+class GitHubError(Exception):
+    def __init__(self, message, status=0, retry_at=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_at = retry_at
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class GitHub:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.tokens = {}
+        self.install = None
+
+    # ---------- reads ----------
+
+    def read(self, path, *flags):
+        r = subprocess.run(
+            [self.cfg["bin"]["gh"], "api", "-X", "GET", path, *flags],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode:
+            raise GitHubError(
+                r.stderr.strip()[:300] or "gh failed",
+                404 if "404" in r.stderr else 0,
+                rate_pause(r.stderr),
+            )
+        return json.loads(r.stdout or "null")
+
+    def snapshot(self):
+        r = subprocess.run(
+            [
+                self.cfg["bin"]["gh"],
+                "api",
+                "graphql",
+                "-f",
+                "query=" + QUERY,
+                "-f",
+                "login=" + self.cfg["owner"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if r.returncode:
+            raise GitHubError(
+                r.stderr.strip()[:300] or "gh failed", 0, rate_pause(r.stderr)
+            )
+        data = json.loads(r.stdout)["data"]
+        out = []
+        for n in data["user"]["repositories"]["nodes"]:
+            if n["name"] in self.cfg["skip_repos"] or not n["defaultBranchRef"]:
+                continue
+            ref = n["defaultBranchRef"]
+            prs = []
+            for p in n["pullRequests"]["nodes"]:
+                c = p["commits"]["nodes"]
+                prs.append(
+                    {
+                        "number": p["number"],
+                        "title": p["title"],
+                        "branch": p["headRefName"],
+                        "sha": p["headRefOid"],
+                        "draft": p["isDraft"],
+                        "body": p["body"] or "",
+                        "author": login(p["author"]),
+                        "created": p["createdAt"],
+                        "updated": p["updatedAt"],
+                        "labels": [x["name"] for x in p["labels"]["nodes"]],
+                        "ci": rollup(
+                            c[0]["commit"]["statusCheckRollup"] if c else None
+                        ),
+                    }
+                )
+            issues = [
+                {
+                    "number": i["number"],
+                    "title": i["title"],
+                    "body": i["body"] or "",
+                    "created": i["createdAt"],
+                    "author": login(i["author"]),
+                    "labels": [x["name"] for x in i["labels"]["nodes"]],
+                }
+                for i in n["issues"]["nodes"]
+            ]
+            out.append(
+                {
+                    "full_name": n["nameWithOwner"],
+                    "private": n["isPrivate"],
+                    "default_branch": ref["name"],
+                    "main_sha": ref["target"]["oid"],
+                    "main_ci": rollup(ref["target"].get("statusCheckRollup")),
+                    "issue_count": n["issues"]["totalCount"],
+                    "pr_count": n["pullRequests"]["totalCount"],
+                    "issues": issues,
+                    "prs": prs,
+                }
+            )
+        return {"repos": out, "remaining": data["rateLimit"]["remaining"]}
+
+    def pr(self, repo, number):
+        return self.read(f"repos/{repo}/pulls/{number}")
+
+    def find_pr(self, repo, branch):
+        owner = repo.split("/")[0]
+        found = self.read(
+            f"repos/{repo}/pulls?state=all&head={owner}:{branch}&per_page=5"
+        )
+        return found[0] if found else None
+
+    def ci(self, repo, sha):
+        """("none"|"pending"|"success"|"failure", names of failed checks) for a commit."""
+        runs = self.read(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")[
+            "check_runs"
+        ]
+        states = [
+            (
+                c["name"],
+                c["conclusion"] if c["status"] == "completed" else "pending",
+                c.get("details_url"),
+            )
+            for c in runs
+        ]
+        states += [
+            (s["context"], s["state"], s.get("target_url"))
+            for s in self.read(f"repos/{repo}/commits/{sha}/status")["statuses"]
+        ]
+        if not states:
+            return "none", []
+        bad = [
+            (n, u)
+            for n, s, u in states
+            if s not in ("success", "neutral", "skipped", "pending", None)
+        ]
+        if bad:
+            return "failure", bad
+        return (
+            "pending"
+            if any(s in ("pending", None) for _, s, _ in states)
+            else "success"
+        ), []
+
+    def parent(self, repo, sha):
+        return self.read(f"repos/{repo}/commits/{sha}")["parents"][0]["sha"]
+
+    def failed_log(self, repo, url):
+        """The end of a failed Actions job's log, for the fixer."""
+        try:
+            job = url.rstrip("/").rsplit("/job/", 1)[1].split("?")[0]
+            r = subprocess.run(
+                [
+                    self.cfg["bin"]["gh"],
+                    "api",
+                    "-X",
+                    "GET",
+                    f"repos/{repo}/actions/jobs/{int(job)}/logs",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return r.stdout[-6000:] if r.returncode == 0 else ""
+        except (IndexError, ValueError, subprocess.SubprocessError):
+            return ""
+
+    def pr_files(self, repo, number):
+        """Every path a pull request touches, old names of renamed files included."""
+        out = []
+        for page in range(1, 31):
+            rows = self.read(
+                f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}"
+            )
+            for f in rows:
+                out += [f[k] for k in ("filename", "previous_filename") if f.get(k)]
+            if len(rows) < 100:
+                return out
+        raise GitHubError(f"PR #{number} touches too many files to check", 422)
+
+    def comments(self, repo, number):
+        out = []
+        for page in range(1, 31):
+            rows = self.read(
+                f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+            )
+            out += rows
+            if len(rows) < 100:
+                break
+        return out
+
+    # ---------- writes ----------
+
+    def _call(self, method, path, auth, body=None):
+        for key in ("title", "body", "commit_title", "commit_message"):
+            leak = policy.leaked_secret(str((body or {}).get(key) or ""))
+            if leak:
+                error = GitHubError(
+                    f"{method} {path}: not sent, the {key} contains {leak}", 422
+                )
+                error.secret = leak
+                raise error
+        req = urllib.request.Request(
+            API + path,
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("User-Agent", "foreman")
+        req.add_header("Authorization", "Bearer " + auth)
+        ctx = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+                return json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")[:300]
+            retry = None
+            if e.code in (403, 429) and (
+                "rate limit" in text.lower() or e.headers.get("retry-after")
+            ):
+                retry = time.time() + int(e.headers.get("retry-after") or 60)
+                if e.headers.get("x-ratelimit-remaining") == "0":
+                    retry = int(e.headers["x-ratelimit-reset"])
+            raise GitHubError(
+                f"{method} {path}: HTTP {e.code} {text}", e.code, retry
+            ) from None
+        except OSError as e:  # no network, a timeout or a dropped reply
+            raise GitHubError(f"{method} {path}: {e}") from None
+
+    def _jwt(self):
+        key = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if key.returncode:
+            raise GitHubError(
+                "the ops-assist App key is not readable from the Keychain"
+            )
+        now = int(time.time())
+        head = (
+            b64url(b'{"alg":"RS256","typ":"JWT"}')
+            + "."
+            + b64url(
+                json.dumps(
+                    {"iat": now - 60, "exp": now + 540, "iss": str(APP_ID)}
+                ).encode()
+            )
+        )
+        # The key goes to openssl through an inherited pipe, never a file or an argument.
+        import os
+
+        r, w = os.pipe()
+        try:
+            os.write(w, base64.b64decode(key.stdout.strip()))
+        finally:
+            os.close(w)
+        try:
+            sig = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{r}"],
+                input=head.encode(),
+                capture_output=True,
+                pass_fds=(r,),
+                timeout=20,
+            )
+        finally:
+            os.close(r)
+        if sig.returncode:
+            raise GitHubError("could not sign the App token request")
+        return head + "." + b64url(sig.stdout)
+
+    def token(self, repo, **perms):
+        """A one-hour token for one repository and only these permissions."""
+        k = (repo, tuple(sorted(perms.items())))
+        tok, until = self.tokens.get(k, (None, 0))
+        if time.time() < until:
+            return tok
+        jwt = self._jwt()
+        inst = self._call("GET", f"/repos/{repo}/installation", jwt)
+        got = self._call(
+            "POST",
+            f"/app/installations/{inst['id']}/access_tokens",
+            jwt,
+            {"repositories": [repo.split("/")[1]], "permissions": perms},
+        )
+        self.tokens[k] = (got["token"], time.time() + 3000)
+        return got["token"]
+
+    def create_pr(self, repo, branch, base, title, body):
+        found = self.find_pr(repo, branch)
+        if found and found["state"] == "open":
+            return found["number"]
+        tok = self.token(repo, pull_requests="write", contents="read")
+        return self._call(
+            "POST",
+            f"/repos/{repo}/pulls",
+            tok,
+            {"title": title, "head": branch, "base": base, "body": body},
+        )["number"]
+
+    def merge(self, repo, number, sha, title):
+        tok = self.token(repo, contents="write", pull_requests="write")
+        return self._call(
+            "PUT",
+            f"/repos/{repo}/pulls/{number}/merge",
+            tok,
+            {
+                "merge_method": "squash",
+                "sha": sha,
+                "commit_title": f"{title} (#{number})",
+            },
+        )["sha"]
+
+    def comment(self, repo, number, body, key):
+        """Post once: the hidden marker lets a retry see that an earlier try worked."""
+        mark = f"<!-- foreman:{key} -->"
+        if any(
+            mark in (c.get("body") or "") and (c.get("user") or {}).get("login") == BOT
+            for c in self.comments(repo, number)
+        ):
+            return
+        self._call(
+            "POST",
+            f"/repos/{repo}/issues/{number}/comments",
+            self.token(repo, issues="write", pull_requests="write"),
+            {"body": body + "\n\n" + mark},
+        )
+
+    def label(self, repo, number, add=(), remove=()):
+        tok = self.token(repo, issues="write", pull_requests="write")
+        if add:
+            self._call(
+                "POST",
+                f"/repos/{repo}/issues/{number}/labels",
+                tok,
+                {"labels": list(add)},
+            )
+        for name in remove:
+            try:
+                self._call(
+                    "DELETE",
+                    f"/repos/{repo}/issues/{number}/labels/{urllib.request.quote(name)}",
+                    tok,
+                )
+            except GitHubError as e:
+                if e.status != 404:
+                    raise
+
+    def create_issue(self, repo, title, body, labels=()):
+        return self._call(
+            "POST",
+            f"/repos/{repo}/issues",
+            self.token(repo, issues="write"),
+            {"title": title, "body": body, "labels": list(labels)},
+        )["number"]
+
+    def close_issue(self, repo, number):
+        self._call(
+            "PATCH",
+            f"/repos/{repo}/issues/{number}",
+            self.token(repo, issues="write"),
+            {"state": "closed"},
+        )
+
+    def delete_branch(self, repo, branch):
+        try:
+            self._call(
+                "DELETE",
+                f"/repos/{repo}/git/refs/heads/{branch}",
+                self.token(repo, contents="write"),
+            )
+        except GitHubError as e:
+            if e.status not in (404, 422):
+                raise
+
+    def remote(self, repo):
+        return f"https://github.com/{repo}.git"
+
+
+def rate_pause(stderr):
+    """gh does not say when the limit resets, so wait ten minutes."""
+    return time.time() + 600 if "rate limit" in stderr.lower() else None
+
+
+def login(author):
+    if not author:
+        return "ghost"
+    return author["login"] + (
+        "[bot]"
+        if author.get("__typename") == "Bot" and not author["login"].endswith("[bot]")
+        else ""
+    )
+
+
+def rollup(r):
+    state = (r or {}).get("state")
+    return {
+        None: "none",
+        "SUCCESS": "success",
+        "PENDING": "pending",
+        "EXPECTED": "pending",
+    }.get(state, "failure")

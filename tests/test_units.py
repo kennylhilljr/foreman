@@ -1,0 +1,466 @@
+"""Rules, parsing, the watcher, the daemon guards and the rollout gates, without running workers."""
+
+import contextlib
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from foreman import daemon, engine, github, goals, policy, rollout, watch, workers
+from foreman.git import GitError, Repo
+from foreman.store import BadMove, Store
+
+from .harness import REPO, Case
+
+# Built from pieces so that no scanner reads this file as holding a secret.
+KEY = "PRIVATE " + "KEY"
+
+
+class Paths(unittest.TestCase):
+    def facts(self, *paths, **kw):
+        return policy.facts("me/demo", list(paths), **kw)
+
+    def test_only_documentation_skips_review(self):
+        self.assertTrue(policy.skip_review(self.facts("README.md", "docs/notes.txt")))
+        for path in (
+            "requirements.txt",
+            "constraints.txt",
+            "SKILL.md",
+            "a/AGENTS.md",
+            "CLAUDE.md",
+            "prompts/x.md",
+            "skills/y/z.md",
+            "rules/r.md",
+            "package-lock.json",
+            "uv.lock",
+        ):
+            self.assertFalse(policy.skip_review(self.facts(path)), path)
+
+    def test_instructions_agents_follow_are_asked_about(self):
+        for path in (
+            "AGENTS.md",
+            "x/CLAUDE.md",
+            "GEMINI.md",
+            ".claude/commands/a.md",
+            "x/.codex/config.toml",
+            ".mcp.json",
+            ".cursor/rules/a",
+            ".github/copilot-instructions.md",
+        ):
+            f = self.facts(path)
+            self.assertIn("agent_instructions", f["categories"], path)
+            self.assertEqual(f["risk"], "high", path)
+        self.assertIn("agent_instructions", policy.ASK)
+
+    def test_more_protected_paths(self):
+        for path, category in (
+            (".husky/pre-push", "install_scripts"),
+            (".pre-commit-config.yaml", "install_scripts"),
+            ("scripts/deploy-prod.sh", "production_deploy"),
+            ("src/login.py", "secrets_auth"),
+            ("src/session_store.py", "secrets_auth"),
+            ("app/authentication/x.go", "secrets_auth"),
+        ):
+            self.assertIn(category, policy.categories([path]), path)
+
+    def test_a_worker_label_cannot_lower_the_risk(self):
+        f = self.facts("config/secrets.yaml", claimed=["other"])
+        self.assertEqual(f["risk"], "high")
+
+
+class Text(unittest.TestCase):
+    def test_secret_patterns(self):
+        for text in (
+            f"-----BEGIN {KEY}-----",
+            f"-----BEGIN PGP {KEY} BLOCK-----",
+            f"-----BEGIN ENCRYPTED {KEY}-----",
+            "aws_secret_access_key = " + "a1B2" * 10,
+            '"AwsSecretKey": "' + "a1B2" * 10 + '"',
+            "npm_" + "a" * 36,
+            "xapp-1-A0-123456-" + "f" * 20,
+        ):
+            self.assertIsNotNone(policy.leaked_secret(text), text)
+        self.assertIsNone(policy.leaked_secret("aws_secret_name = 'prod/db'"))
+
+    def test_model_text_mentions_nobody_and_closes_nothing(self):
+        out = policy.neutral(
+            "Thanks @octocat and @org/team. Fixes #12, closes: me/demo#3, "
+            "resolved https://github.com/me/demo/issues/4. mail a@b.com"
+        )
+        self.assertIn("`@octocat`", out)
+        self.assertIn("`@org/team`", out)
+        self.assertNotRegex(out, r"(?i)(fixes|closes|resolved):? +\S*(#|/issues/)\d")
+        self.assertIn("a@b.com", out)
+
+    def test_an_ask_rule_beats_a_decide_rule_on_a_tie(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Store(Path(tmp) / "db")
+            s.insert("repo", full_name="me/demo", default_branch="main")
+            for action in ("ask", "decide"):
+                s.insert(
+                    "policy_rule",
+                    category="migration",
+                    repo_id=1,
+                    action=action,
+                    guidance="",
+                    created_by="o",
+                    source_text="x",
+                    created_at=1,
+                )
+            self.assertEqual(policy.route(s, ["migration"], {"paths": []}, 1)[0], "ask")
+
+    def test_waiting_and_questions_need_their_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Store(Path(tmp) / "db")
+            s.insert("repo", full_name="me/demo", default_branch="main")
+            job = s.insert(
+                "job",
+                repo_id=1,
+                title="t",
+                risk="normal",
+                state="ready",
+                state_since=1,
+            )
+            for state in ("waiting", "needs_decision"):
+                with self.assertRaises(BadMove):
+                    s.move(job, state)
+
+    def test_only_the_clis_own_events_report_a_limit(self):
+        said = "You've hit your usage limit. try again at 5:00 PM"
+        for provider, event in (
+            ("claude", {"type": "assistant", "message": {"content": [{"text": said}]}}),
+            (
+                "codex",
+                {
+                    "type": "item.completed",
+                    "item": {"type": "command_execution", "text": said},
+                },
+            ),
+        ):
+            stream = workers.Stream(provider).feed(json.dumps(event) + "\n", 0)
+            self.assertFalse(stream.limited, provider)
+
+
+class GitHubClient(unittest.TestCase):
+    def setUp(self):
+        self.gh = github.GitHub({"bin": {"gh": "gh"}})
+
+    def test_a_secret_is_never_sent(self):
+        with mock.patch.object(github.urllib.request, "urlopen") as send:
+            for key in ("title", "body", "commit_title"):
+                with self.assertRaises(github.GitHubError) as caught:
+                    self.gh._call("POST", "/x", "t", {key: "npm_" + "a" * 36})
+                self.assertEqual(caught.exception.status, 422)
+        send.assert_not_called()
+
+    def test_a_dropped_connection_is_a_github_error(self):
+        with (
+            mock.patch.object(github.urllib.request, "urlopen", side_effect=OSError()),
+            mock.patch.object(github.ssl, "create_default_context"),
+        ):
+            with self.assertRaises(github.GitHubError):
+                self.gh._call("GET", "/x", "t")
+
+    def test_only_the_apps_own_marker_counts(self):
+        mark = "<!-- foreman:k -->"
+        posted = []
+        self.gh.token = lambda *a, **k: "t"
+        self.gh._call = lambda *a: posted.append(a)
+        self.gh.comments = lambda *a: [{"body": mark, "user": {"login": "someone"}}]
+        self.gh.comment("me/demo", 1, "hello", "k")
+        self.assertEqual(len(posted), 1)
+        self.gh.comments = lambda *a: [{"body": mark, "user": {"login": github.BOT}}]
+        self.gh.comment("me/demo", 1, "hello", "k")
+        self.assertEqual(len(posted), 1)
+
+    def test_a_rate_limited_read_pauses(self):
+        failed = mock.Mock(returncode=1, stderr="API rate limit exceeded", stdout="")
+        with mock.patch.object(github.subprocess, "run", return_value=failed):
+            with self.assertRaises(github.GitHubError) as caught:
+                self.gh.read("x")
+        self.assertIsNotNone(caught.exception.retry_at)
+
+    def test_every_page_of_comments_is_read(self):
+        pages = [[{"id": i} for i in range(100)], [{"id": 100}]]
+        self.gh.read = lambda path: pages.pop(0)
+        self.assertEqual(len(self.gh.comments("me/demo", 1)), 101)
+
+    def test_every_page_of_changed_files_is_read(self):
+        pages = [[{"filename": f"a{i}"} for i in range(100)]]
+        pages.append([{"filename": "new", "previous_filename": "old"}])
+        self.gh.read = lambda path: pages.pop(0)
+        files = self.gh.pr_files("me/demo", 1)
+        self.assertEqual((len(files), files[-2:]), (102, ["new", "old"]))
+
+
+class Guards(Case):
+    def test_a_worker_counts_as_alive_when_ps_is_blocked(self):
+        with (
+            mock.patch.object(workers.os, "waitpid", side_effect=ChildProcessError),
+            mock.patch.object(workers.os, "kill"),
+            mock.patch.object(workers.subprocess, "run", side_effect=PermissionError),
+        ):
+            self.assertTrue(workers.alive(4242, self.tmp))
+
+    def test_owner_only_issues_are_never_built(self):
+        self.gh.issue(REPO, "Rotate the credentials", labels=["bot:no-code"])
+        self.gh.issue(REPO, "Fix it")
+        self.enable()
+        self.assertEqual(
+            [j["title"] for j in self.s.all("SELECT title FROM job")], ["Fix it"]
+        )
+
+    def test_a_label_added_later_stops_the_job(self):
+        started = self.gh.issue(REPO, "Fix it")
+        self.enable()
+        self.until(lambda: self.s.all("SELECT 1 FROM attempt"))
+        waiting = self.gh.issue(REPO, "Fix that")
+        self.clock.t += 600
+        self.e.sync()
+        self.gh.issues[(REPO, started)]["labels"].append("bot:stop")
+        self.gh.issues[(REPO, waiting)]["labels"].append("bot:no-code")
+        self.clock.t += 600
+        self.e.sync()
+        rows = self.s.all("SELECT issue_number n, state FROM job")
+        self.assertEqual(rows, [{"n": started, "state": "parked"}])
+
+    def test_the_planner_sees_what_is_already_filed(self):
+        self.gh.issue(REPO, "Add an export command")
+        self.e.sync()
+        self.assertIn("Add an export command", goals.open_issues(self.e, REPO))
+        self.assertIn("none", goals.open_issues(self.e, "me/other"))
+
+    def test_a_goal_issue_is_claimed_once_its_repository_is_on(self):
+        self.gh.issue(REPO, "Build it", labels=["build:goal"])
+        self.e.sync()
+        self.assertEqual(self.s.val("SELECT count(*) FROM outbox"), 0)
+        self.enable()
+        for _ in range(2):
+            self.clock.t += 600
+            self.e.sync()
+        self.assertEqual(
+            self.s.val("SELECT count(*) FROM outbox WHERE target='claim'"), 1
+        )
+
+    def test_two_daemons_cannot_run_together(self):
+        held = daemon.lock(self.home)
+        self.addCleanup(held.close)
+        with self.assertRaises(SystemExit):
+            daemon.lock(self.home)
+
+    def test_only_foreman_branches_are_pushed(self):
+        repo = Repo(self.cfg, self.gh, REPO, "main")
+        head = repo.fetch()
+        for branch in ("main", "feature", "foreman/../main", "refs/heads/main"):
+            with self.assertRaises(GitError):
+                repo.push(head, branch)
+
+    def test_a_locked_database_starts_nothing_and_keeps_the_loop_alive(self):
+        self.gh.issue(REPO, "x")
+        self.enable()
+        self.s.db.execute("PRAGMA busy_timeout=20")
+        other = sqlite3.connect(self.home / "state" / "foreman.db")
+        other.execute("BEGIN IMMEDIATE")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            daemon.safe_once(self.e)
+        self.assertIn("locked", err.getvalue())
+        self.assertEqual(self.calls(), [])
+        other.rollback()
+        other.close()
+        self.until(lambda: self.calls("triage"))
+
+    def test_a_full_disk_starts_nothing_and_alerts(self):
+        self.gh.issue(REPO, "x")
+        self.enable()
+        with mock.patch.object(engine, "disk_low", return_value=True):
+            self.step()
+            self.step()
+        self.assertEqual(self.s.all("SELECT * FROM attempt"), [])
+        self.assertTrue(any("Disk space" in t for t in self.sent))
+
+
+class Watcher(Case):
+    def event_boot(self):
+        self.s.event("boot")
+
+    def problems(self, after=0):
+        return watch.problems(self.home, self.clock.t + after)
+
+    def test_a_dead_loop_is_seen(self):
+        self.s.meta("last_tick", self.s.now())
+        self.assertEqual(self.problems(), [])
+        self.assertIn("main loop", self.problems(1000)[0])
+
+    def test_a_late_job_nobody_reported_is_seen(self):
+        self.gh.issue(REPO, "x")
+        self.enable()
+        self.s.db.execute("UPDATE job SET state='verifying', state_since=0")
+        self.s.meta("last_tick", self.s.now())
+        self.assertIn("past their time limit", self.problems()[0])
+        job = self.s.one("SELECT id FROM job")
+        self.s.meta(f"late:{job['id']}:verifying:0", self.s.now())
+        self.assertEqual(self.problems(), [])
+
+    def test_a_stuck_github_write_is_seen(self):
+        self.s.meta("last_tick", self.s.now())
+        self.s.send("k", "comment", repo=REPO, number=1, body="x")
+        self.assertEqual(self.problems(), [])
+        self.s.db.execute("UPDATE outbox SET tries=8")
+        self.assertIn("writes to GitHub", self.problems()[0])
+
+    def test_a_starting_daemon_gets_time(self):
+        self.s.meta("last_tick", self.s.now() - 9000)
+        self.event_boot()
+        self.assertEqual(self.problems(200), [])
+        self.assertTrue(self.problems(250))
+
+    def test_a_daemon_that_keeps_restarting_is_still_reported(self):
+        self.s.meta("last_tick", self.s.now())
+        for _ in range(5):
+            self.clock.t += 100
+            self.event_boot()
+        self.assertTrue(self.problems())
+
+    def test_a_missing_database_gets_time_before_a_restart(self):
+        home = self.tmp / "empty"
+        home.mkdir()
+        with (
+            mock.patch.object(watch.subprocess, "run") as run,
+            mock.patch.object(watch.time, "sleep"),
+            mock.patch.object(watch.time, "time", self.clock),
+        ):
+            self.assertEqual(watch.main(home), [])
+            run.assert_not_called()
+            self.clock.t += 250
+            self.assertTrue(watch.main(home))
+            self.assertIn("kickstart", run.call_args_list[0].args[0])
+
+
+class Downtime(Case):
+    def test_time_without_a_daemon_is_recorded(self):
+        self.s.meta("last_tick", self.s.now() - 4000)
+        with mock.patch.object(daemon, "asleep_since", return_value=False):
+            daemon.boot_gap(self.s)
+        self.assertEqual(self.events("gap"), [{"seconds": 4000, "asleep": 0}])
+        gaps = next(c for c in rollout.gate(self.e) if "stalls" in c["name"])
+        self.assertFalse(gaps["ok"])
+
+    def test_a_sleeping_or_switched_off_mac_is_not_a_stall(self):
+        out = mock.Mock(stdout=f"{{ sec = {self.s.now()}, usec = 0 }}")
+        self.s.meta("last_tick", self.s.now() - 4000)
+        with mock.patch.object(daemon.subprocess, "run", return_value=out):
+            daemon.boot_gap(self.s)
+        self.assertEqual(self.events("gap")[0]["asleep"], 1)
+
+    def test_a_quick_restart_is_no_gap(self):
+        self.s.meta("last_tick", self.s.now() - 60)
+        daemon.boot_gap(self.s)
+        self.assertEqual(self.events("gap"), [])
+
+
+class Gates(Case):
+    def setUp(self):
+        super().setUp()
+        self.s.meta("stage_since", self.s.now() - 20 * 86400)
+
+    def add(self, kind, at=None, job=None, **data):
+        self.s.insert(
+            "event",
+            at=at or self.s.now() - 100,
+            job_id=job,
+            kind=kind,
+            data_json=json.dumps(data),
+        )
+
+    def passed(self):
+        return all(c["ok"] for c in rollout.gate(self.e))
+
+    def stage(self, n):
+        self.s.meta("stage", n)
+
+    def run_row(self, role="reviewer", confirmed=True, tokens=1000, provider="codex"):
+        start = self.s.now() - 50
+        self.s.insert(
+            "attempt",
+            role=role,
+            provider=provider,
+            model="m",
+            host="h",
+            state="succeeded",
+            fence=1,
+            lease_until=start,
+            started_at=start,
+            first_event_at=start + 1 if confirmed else None,
+            input_tokens=tokens,
+        )
+
+    def test_phase_1(self):
+        self.stage(1)
+        for _ in range(24):
+            self.add("compare", ok=True)
+        self.assertTrue(self.passed())
+        self.add("compare", ok=False)
+        self.assertFalse(self.passed())
+
+    def test_phase_2(self):
+        self.stage(2)
+        for _ in range(19):
+            self.add("merged")
+        self.run_row()
+        self.assertFalse(self.passed())
+        self.add("merged")
+        self.assertTrue(self.passed())
+        self.run_row(role="builder", confirmed=False)
+        self.assertFalse(self.passed())
+
+    def test_phase_3(self):
+        self.stage(3)
+        self.enable()
+        for prompt in ("short", "long " * 200):
+            self.s.insert(
+                "goal",
+                repo_id=1,
+                source="cli",
+                prompt=prompt,
+                state="done",
+                created_at=self.s.now(),
+            )
+        self.run_row()
+        self.assertFalse(self.passed())
+        self.add("breaker_open", at=self.s.now() - 60, provider="claude")
+        self.assertTrue(self.passed())
+
+    def test_phase_4(self):
+        self.stage(4)
+        self.enable()
+        self.run_row()
+        self.add("pr_open", at=self.s.now() - 3600, job=1)
+        self.add("merged", job=1)
+        self.assertTrue(self.passed())
+        self.add("pr_open", at=self.s.now() - 90000, job=2)
+        self.add("merged", job=2)
+        self.assertFalse(self.passed())
+
+    def test_an_owners_disable_outlasts_the_rollout(self):
+        self.gh.add_repo("me/ctxd", {"a": "a\n"})
+        self.e.sync()
+        self.assertTrue(self.command("enable", repo="ctxd", on=False)["ok"])
+        self.stage(2)
+        rollout.advance(self.e, "test")
+        rollout.add_group(self.e)
+        enabled = "SELECT enabled FROM repo WHERE full_name='me/ctxd'"
+        self.assertEqual(self.s.val(enabled), 0)
+        self.assertIn("deploy/old-pipeline.sh off", self.sent_later(3))
+        self.command("enable", repo="ctxd")
+        self.assertEqual(self.s.val(enabled), 1)
+
+    def sent_later(self, stage):
+        self.stage(stage)
+        return rollout.advance(self.e, "test")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,334 @@
+"""Commands from the CLI, web page, popups and chat. Each is one JSON file; only foremand acts on it."""
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+from . import budgets, goals, policy
+from .github import GitHubError
+
+
+def put(home, cmd, by, via, **args):
+    box = Path(home) / "inbox"
+    box.mkdir(parents=True, exist_ok=True)
+    cid = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+    tmp = box / f".{cid}"
+    tmp.write_text(
+        json.dumps({"id": cid, "cmd": cmd, "by": by, "via": via, "args": args})
+    )
+    os.replace(tmp, box / f"{cid}.json")
+    return cid
+
+
+def reply(home, cid, wait=20):
+    path = Path(home) / "replies" / f"{cid}.json"
+    end = time.time() + wait
+    while time.time() < end:
+        if path.exists():
+            out = json.loads(path.read_text())
+            path.unlink()
+            return out
+        time.sleep(0.2)
+    return {
+        "ok": False,
+        "text": "Foreman has not picked this up yet. It is saved and will run when Foreman does.",
+    }
+
+
+def drain(e):
+    box = e.home / "inbox"
+    for path in sorted(box.glob("*.json")) if box.exists() else ():
+        if not path.is_file():
+            continue
+        try:
+            run(e, json.loads(path.read_text()))
+        except sqlite3.Error:
+            raise  # the database is the problem, so the file stays for the next tick
+        except Exception as x:  # one bad file must not block every later command
+            e.s.event("bad_command", file=path.name, error=str(x)[:200])
+        path.unlink(missing_ok=True)
+
+
+def run(e, m):
+    """Run one command once. The mark that it ran commits with its effects."""
+    s, cid = e.s, Path(str(m["id"])).name
+    if s.meta(f"cmd:{cid}"):
+        return
+    try:
+        with s.tx():
+            if not is_owner(e, m):
+                raise ValueError("only the owner can do that")
+            text = HANDLERS[m["cmd"]](e, m, **m["args"])
+            s.meta(f"cmd:{cid}", s.now())
+        out = {"ok": True, "text": text or "Done."}
+    except policy.NeedsConfirm as x:
+        out = {"ok": False, "confirm": True, "text": str(x)}
+    except GitHubError as x:
+        e.gh_error("command", x)
+        out = {
+            "ok": False,
+            "text": f"GitHub did not accept it, so nothing changed. Try again. {x}",
+        }
+    except (KeyError, TypeError, ValueError, LookupError) as x:
+        out = {
+            "ok": False,
+            "text": f"{type(x).__name__}: {x}"
+            if not isinstance(x, ValueError)
+            else str(x),
+        }
+    s.event("command", cmd=m["cmd"], by=m["by"], via=m["via"], ok=out["ok"])
+    rep = e.home / "replies"
+    rep.mkdir(exist_ok=True)
+    (rep / f"{cid}.json").write_text(json.dumps(out))
+
+
+def is_owner(e, m):
+    ids = e.cfg["owner_ids"]
+    if m["via"] in ("cli", "popup", "local"):
+        return True
+    return m["by"] in ids.get(m["via"], [])
+
+
+def do_answer(e, m, decision, label, next_time=None, confirmed=False, note=""):
+    s = e.s
+    d = s.one("SELECT * FROM decision WHERE id=?", int(decision))
+    if not d:
+        raise ValueError(f"there is no question {decision}")
+    text = ""
+    if next_time in ("repo", "all"):
+        # Check the rule before answering, so a needed confirmation loses nothing.
+        text = teach_from(e, d, next_time, m["by"], note or label, confirmed)
+    if not e.answer(d["id"], label, "owner", note):
+        return "That question was already answered. " + text
+    s.update("decision", d["id"], delivered_at=d["delivered_at"] or s.now())
+    return f"Answered: {label}. {text}".strip()
+
+
+def teach_from(e, d, scope, by, guidance, confirmed=False, action="decide"):
+    s = e.s
+    paths = json.loads(d["facts_json"]).get("paths") or []
+    shown = d["category"] in policy.categories(paths)
+    if action == "decide" and not shown and d["category"] in policy.ASK:
+        if not confirmed:
+            only = f" that only touch {', '.join(paths)}" if paths else ""
+            raise policy.NeedsConfirm(
+                f"Only the worker says this is about {policy.CATEGORIES[d['category']]}. Please confirm: "
+                f"let me decide such questions myself{only}?"
+            )
+    rule, text = policy.teach(
+        s,
+        d["category"],
+        action,
+        by,
+        d["question"][:300],
+        repo_id=d["repo_id"] if scope == "repo" else None,
+        match=policy.narrow(d["category"], paths),
+        guidance=f"For a question like this the owner chose: {guidance}"
+        if guidance
+        else "",
+        confirmed=confirmed,
+    )
+    if action == "decide":
+        for o in s.all(
+            "SELECT * FROM decision WHERE answer IS NULL AND id!=? AND job_id IS NOT NULL",
+            d["id"],
+        ):
+            job = s.job(o["job_id"])
+            facts = json.loads(o["facts_json"])
+            if facts.get("strict") and not policy.all_decide(
+                s, facts.get("categories", []), facts, o["repo_id"]
+            ):
+                continue
+            if job["state"] == "needs_decision" and policy.matches(
+                rule, o["category"], facts, o["repo_id"]
+            ):
+                s.update("decision", o["id"], rule_id=rule["id"])
+                s.move(
+                    job["id"],
+                    job["ctx"].get("resume_state", "building"),
+                    "a new rule covers this question",
+                )
+                s.set_ctx(job["id"], pending="decider")
+                text += f" It also covers question {o['id']}, which I am deciding now."
+    return text + f" To undo: foreman rule remove {rule['id']}"
+
+
+def do_teach(
+    e,
+    m,
+    decision=None,
+    category=None,
+    action="decide",
+    repo=None,
+    guidance="",
+    confirmed=False,
+):
+    s = e.s
+    if decision:
+        d = s.one("SELECT * FROM decision WHERE id=?", int(decision))
+        return teach_from(
+            e, d, "repo" if repo else "all", m["by"], guidance, confirmed, action
+        )
+    rid = repo_id(s, repo) if repo else None
+    rule, text = policy.teach(
+        s,
+        category,
+        action,
+        m["by"],
+        guidance or f"{action} {category}",
+        repo_id=rid,
+        guidance=guidance,
+        confirmed=confirmed,
+    )
+    return text + f" To undo: foreman rule remove {rule['id']}"
+
+
+def do_rule(e, m, rule, state):
+    if state not in ("active", "suspended", "removed"):
+        raise ValueError("a rule can be active, suspended or removed")
+    r = e.s.one("SELECT * FROM policy_rule WHERE id=?", int(rule))
+    if not r:
+        raise ValueError(f"there is no rule {rule}")
+    e.s.update("policy_rule", r["id"], state=state)
+    e.s.event("rule_state", rule=r["id"], state=state, by=m["by"])
+    return f"Rule {r['id']} is {state}: {policy.describe(e.s, r)}"
+
+
+def do_goal(e, m, repo, text):
+    gid = goals.create(e, repo, text, m["via"], m["by"])
+    on = e.s.val(
+        "SELECT enabled FROM repo JOIN goal ON repo.id=repo_id WHERE goal.id=?", gid
+    )
+    return f"Goal {gid} saved. " + (
+        "Planning starts now."
+        if on
+        else "Foreman does not own that repository yet, so planning waits until it does."
+    )
+
+
+def do_stop_goal(e, m, goal):
+    goals.stop(e, int(goal))
+    return f"Goal {goal} stopped."
+
+
+def do_pause(e, m, repo=None):
+    if repo:
+        e.s.update("repo", repo_id(e.s, repo), paused=f"paused by {m['by']}")
+        return f"{repo} is paused."
+    e.s.meta("paused", f"by {m['by']}")
+    return "Foreman will start nothing new. Running work finishes."
+
+
+def do_resume(e, m, repo=None):
+    if repo:
+        e.s.update("repo", repo_id(e.s, repo), paused=None)
+        return f"{repo} is running again."
+    e.s.meta("paused", "")
+    return "Foreman is running again."
+
+
+def do_enable(e, m, repo, on=True):
+    from . import rollout
+
+    rid = repo_id(e.s, repo)
+    name = e.s.val("SELECT full_name FROM repo WHERE id=?", rid)
+    e.s.update("repo", rid, enabled=1 if on else 0)
+    # An owner's "disable" holds against the rollout until they enable it again.
+    if on:
+        e.s.db.execute("DELETE FROM meta WHERE k=?", (f"off:{name}",))
+    else:
+        e.s.meta(f"off:{name}", e.s.now())
+        e.s.db.execute("DELETE FROM meta WHERE k=?", (f"owned_at:{name}",))
+    rollout.write_owned(e)
+    return f"{repo} is {'now run by Foreman' if on else 'back to watching only'}."
+
+
+def do_retry(e, m, job, switch=False):
+    s, j = e.s, e.s.job(int(job))
+    if j["state"] == "done":
+        raise ValueError("that job is finished")
+    s.update("job", j["id"], fix_rounds=0)
+    s.set_ctx(
+        j["id"],
+        fresh_used=None,
+        doctored=None,
+        tries=None,
+        pending=None,
+        shadowed=None,
+        merge_tries=None,
+        conflicts=None,
+    )
+    if j["state"] == "parked":
+        s.move(
+            j["id"], "fixing" if j["pr_number"] else "ready", f"retried by {m['by']}"
+        )
+    if switch:
+        e.restart(s.job(j["id"]), j["ctx"].get("feedback") or "Try again.", switch=True)
+    return f"Job {j['id']} will run again."
+
+
+def do_park(e, m, job):
+    goals.kill_job(e, int(job), f"stopped by {m['by']}")
+    return f"Job {job} is parked."
+
+
+def do_priority(e, m, job, priority):
+    e.s.update("job", int(job), priority=int(priority))
+    return "Priority changed."
+
+
+def do_canary(e, m, provider):
+    if not e.s.val("SELECT 1 FROM provider WHERE name=?", provider):
+        raise ValueError(f"unknown provider {provider}")
+    e.s.db.execute("UPDATE provider SET breaker='half_open' WHERE name=?", (provider,))
+    return f"Testing {provider} now."
+
+
+def do_cap(e, m, provider, tokens):
+    e.s.db.execute(
+        "UPDATE provider SET daily_token_cap=? WHERE name=?", (int(tokens), provider)
+    )
+    return f"{provider} may use {int(tokens):,} tokens a day."
+
+
+def do_seen(e, m, decision):
+    e.s.update("decision", int(decision), delivered_at=e.s.now())
+
+
+def do_rollout(e, m, advance=False):
+    from . import rollout
+
+    if advance:
+        return rollout.advance(e, f"by {m['by']}")
+    return rollout.text(e)
+
+
+def repo_id(s, name):
+    found = s.val(
+        "SELECT id FROM repo WHERE full_name=? OR full_name LIKE ?", name, f"%/{name}"
+    )
+    if not found:
+        raise ValueError(f"I do not know a repository called {name}")
+    return found
+
+
+HANDLERS = {
+    "answer": do_answer,
+    "teach": do_teach,
+    "rule": do_rule,
+    "goal": do_goal,
+    "stop_goal": do_stop_goal,
+    "pause": do_pause,
+    "resume": do_resume,
+    "enable": do_enable,
+    "retry": do_retry,
+    "park": do_park,
+    "priority": do_priority,
+    "canary": do_canary,
+    "cap": do_cap,
+    "seen": do_seen,
+    "rollout": do_rollout,
+}

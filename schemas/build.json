@@ -1,0 +1,99 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "choices",
+    "claimed_categories",
+    "question",
+    "options",
+    "recommended",
+    "category",
+    "extra_files"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "done",
+        "needs_decision",
+        "blocked"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "choices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "choice",
+          "why"
+        ],
+        "properties": {
+          "choice": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "claimed_categories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "workflow_change",
+          "secrets_auth",
+          "data_deletion",
+          "migration",
+          "production_deploy",
+          "spend",
+          "breaking_api",
+          "install_scripts",
+          "dependency",
+          "security_finding",
+          "goal_change",
+          "public_release",
+          "ambiguous",
+          "other"
+        ]
+      }
+    },
+    "question": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "recommended": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "category": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "extra_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

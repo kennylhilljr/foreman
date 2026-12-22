@@ -1,0 +1,135 @@
+"""Runs a job's acceptance commands in a macOS sandbox and prints JSON events. Started by Foreman, never by a worker."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from foreman.workers import TOOLCHAINS  # noqa: E402
+
+# Local services of the owner that a test has no business reaching: Foreman's page and the OpenClaw gateway.
+PRIVATE_PORTS = (8790, 18789)
+NO_EXEC = (
+    "/bin/launchctl",
+    "/usr/bin/osascript",
+    "/usr/bin/open",
+    "/usr/bin/at",
+    "/usr/bin/crontab",
+    "/usr/bin/security",
+    "/usr/bin/automator",
+    "/usr/bin/shortcuts",
+)
+
+
+def profile(work, own, cache, network):
+    """The macOS sandbox for one command: it reads the system, the toolchains and the checkout, and writes only to the
+    checkout, its own temporary folder and this repository's cache."""
+    home = Path.home().resolve()
+    reads = " ".join(f'(subpath "{home}/{d}")' for d in TOOLCHAINS)
+    mine = " ".join(f'(subpath "{p}")' for p in (work, own, cache))
+    net = (
+        ""
+        if network
+        else '(deny network*)(allow network* (local ip "localhost:*") (remote ip "localhost:*"))'
+        + "".join(
+            f'(deny network-outbound (remote ip "localhost:{p}"))'
+            for p in PRIVATE_PORTS
+        )
+        + f"(allow network* {mine})"
+    )
+    return (
+        f"(version 1)(allow default){net}(deny file-write*)"
+        f'(allow file-write* {mine} (subpath "/private/var/folders") (subpath "/private/tmp")'
+        ' (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/ttys"))'
+        f'(deny file-read* (subpath "{home}"))(allow file-read* (literal "{home}") {reads} {mine})'
+        f'(allow file-read-metadata (subpath "{home}"))'
+        f'(deny file-write* (subpath "{work}/.git"))'
+        "(deny process-info*)(allow process-info* (target same-sandbox))"
+        '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
+        "(deny signal)(allow signal (target same-sandbox))"
+        f"(deny process-exec {' '.join(f'(literal {json.dumps(p)})' for p in NO_EXEC)})"
+        '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")'
+        ' (global-name "com.apple.securityd.xpc") (global-name-prefix "com.apple.secd"))'
+    )
+
+
+def say(kind, **kw):
+    print(json.dumps({"type": kind, **kw}), flush=True)
+
+
+def main():
+    spec = json.loads(Path(sys.argv[1]).read_text())
+    work, run_dir = Path(spec["work"]).resolve(), Path(sys.argv[1]).resolve().parent
+    own = run_dir / "tmp"
+    cache = Path(spec.get("cache") or own / "cache").resolve()
+    for d in (own, cache):
+        d.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        CI="1",
+        TMPDIR=str(own),
+        XDG_CACHE_HOME=str(cache),
+        npm_config_cache=str(cache / "npm"),
+        PIP_CACHE_DIR=str(cache / "pip"),
+        UV_CACHE_DIR=str(cache / "uv"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    say("start")
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(20):
+            say("heartbeat")
+
+    threading.Thread(target=beat, daemon=True).start()
+    results, ok = [], True
+    steps = [(c, True) for c in spec.get("setup", [])] + [
+        (c, False) for c in spec["commands"]
+    ]
+    for command, network in steps:
+        cmd = ["/bin/bash", "-c", command]
+        if spec["sandbox"]:
+            cmd = [
+                "/usr/bin/sandbox-exec",
+                "-p",
+                profile(work, own, cache, network),
+                *cmd,
+            ]
+        began = time.time()
+        with open(run_dir / "command.log", "w+") as log:
+            try:
+                code = subprocess.run(
+                    cmd,
+                    cwd=work,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=spec["timeout"],
+                    env=env,
+                ).returncode
+            except subprocess.TimeoutExpired:
+                code = 124
+            log.seek(0)
+            tail = log.read()[-6000:]
+        results.append(
+            {
+                "command": command,
+                "code": code,
+                "seconds": round(time.time() - began),
+                "tail": tail,
+            }
+        )
+        say("command", command=command, code=code)
+        if code:
+            ok = False
+            break
+    stop.set()
+    say("verify_result", ok=ok, results=results)
+
+
+if __name__ == "__main__":
+    main()

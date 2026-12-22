@@ -1,0 +1,218 @@
+"""Everything Foreman sends out. A message counts as delivered only when the other side confirms it."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from . import policy, workers
+from .github import GitHubError
+
+
+def slack(e, text):
+    """Send through OpenClaw. True only when Slack returned a message id."""
+    ch = e.cfg["slack_channel"]
+    if not ch:
+        return False
+    r = subprocess.run(
+        [
+            e.cfg["bin"]["openclaw"],
+            "message",
+            "send",
+            "--channel",
+            "slack",
+            "--target",
+            f"channel:{ch}",
+            "--message",
+            text,
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=workers.clean_env(e.cfg),
+    )
+    return r.returncode == 0 and "messageId" in r.stdout
+
+
+def popup(e, did):
+    if sys.platform != "darwin" or not e.cfg.get("popups", True):
+        return
+    d = e.s.one("SELECT * FROM decision WHERE id=?", did)
+    data = {
+        "id": did,
+        "question": d["question"],
+        "options": [o["label"] for o in json.loads(d["options_json"])],
+        "repo": bool(d["repo_id"]),
+        "rule": policy.sentence(
+            e.s, d["category"], d["repo_id"], "decide", d["facts_json"]
+        ),
+        "home": str(e.home),
+    }
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(Path(__file__).parent / "popup.py"),
+            json.dumps(data),
+        ],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def notice(text):
+    """A plain Mac notification, for when Slack is down."""
+    if sys.platform == "darwin":
+        safe = text[:200].replace("\\", "").replace('"', "'")
+        r = subprocess.run(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                f'display notification "{safe}" with title "Foreman"',
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        return r.returncode == 0
+    return False
+
+
+def question_text(e, d):
+    opts = json.loads(d["options_json"])
+    lines = [f"Question {d['id']}: {d['question']}"]
+    lines += [
+        f"{i}. {o['label']}{' (recommended)' if o['label'] == d['recommended'] else ''}"
+        for i, o in enumerate(opts, 1)
+    ]
+    lines.append(
+        f"Answer on the page: http://127.0.0.1:{e.cfg['web_port']}/#questions or tell me the number. "
+        "Add 'and decide these yourself next time' to teach me."
+    )
+    return "\n".join(lines)
+
+
+GITHUB = ("claim", "comment", "pickup", "delete_branch")
+
+
+def hopeless(x, tries):
+    """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it."""
+    if not isinstance(x, GitHubError):
+        return False
+    return bool(getattr(x, "secret", None)) or (
+        x.status in (404, 410, 422) and tries >= 5
+    )
+
+
+def deliver(e, limit=6):
+    s = e.s
+    for m in s.all(
+        "SELECT * FROM outbox WHERE confirmed_at IS NULL AND next_try_at<=? ORDER BY id LIMIT ?",
+        s.now(),
+        limit,
+    ):
+        if m["target"] in GITHUB and not e.gh_ok():
+            continue  # GitHub asked for a pause
+        try:
+            p = json.loads(m["payload_json"])
+            ok = send(e, m, p)
+        except sqlite3.Error:
+            raise
+        except Exception as x:  # one bad message must not hold back the rest
+            if isinstance(x, GitHubError) and x.retry_at:
+                e.gh_error("outbox", x)
+            s.event("outbox_error", target=m["target"], error=str(x)[:200])
+            ok = hopeless(x, m["tries"])
+            if ok:
+                s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
+        if ok:
+            s.update("outbox", m["id"], confirmed_at=s.now())
+        else:
+            s.update(
+                "outbox",
+                m["id"],
+                tries=m["tries"] + 1,
+                next_try_at=s.now() + min(3600, 30 * 2 ** m["tries"]),
+            )
+
+
+def send(e, m, p):
+    s, t = e.s, m["target"]
+    if t == "comment":
+        e.gh.comment(p["repo"], p["number"], p["body"], m["idem_key"])
+        return True
+    if t == "claim":
+        e.gh.label(p["repo"], p["number"], add=["foreman", "bot:skip"])
+        return True
+    if t == "pickup":
+        if p["number"]:
+            e.gh.label(p["repo"], p["number"], add=["foreman", "bot:skip"])
+            e.gh.comment(
+                p["repo"], p["number"], "Foreman picked this up.", m["idem_key"]
+            )
+        return True
+    if t == "delete_branch":
+        e.gh.delete_branch(p["repo"], p["branch"])
+        return True
+    if t == "notify":
+        return slack(e, p["text"]) or (m["tries"] >= 2 and notice(p["text"]))
+    if t == "question":
+        d = s.one("SELECT * FROM decision WHERE id=?", p["decision"])
+        if d["answer"] is not None:
+            return True
+        if m["tries"] == 0:
+            popup(e, d["id"])
+        if slack(e, question_text(e, d)) or d["delivered_at"]:
+            s.update("decision", d["id"], delivered_at=d["delivered_at"] or s.now())
+            return True
+        return False
+    raise ValueError(f"unknown outbox target {t}")
+
+
+def daily(e):
+    """One summary a day, after 17:00 local time."""
+    import time
+
+    s, lt = e.s, time.localtime(e.clock())
+    if lt.tm_hour < 17:
+        return
+    day = time.strftime("%Y-%m-%d", lt)
+    if s.meta("daily") == day:
+        return
+    s.meta("daily", day)
+    since = s.now() - 86400
+    n = {
+        k: s.val("SELECT count(*) FROM event WHERE kind=? AND at>?", k, since)
+        for k in ("merged", "dependency_merged", "question", "failure")
+    }
+    parked = s.all(
+        "SELECT title, wait_reason, full_name FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND state_since>? LIMIT 8",
+        since,
+    )
+    own = s.all(
+        "SELECT question, answer, rule_id FROM decision WHERE decided_by='decider' AND answered_at>? LIMIT 8",
+        since,
+    )
+    use = s.all(
+        "SELECT provider, sum(input_tokens+output_tokens) t FROM attempt WHERE provider!='local' AND started_at>? GROUP BY provider",
+        since,
+    )
+    if not (sum(n.values()) or parked or own):
+        return
+    text = [
+        f"Foreman today: {n['merged']} merged, {n['dependency_merged']} dependency updates merged, {n['question']} questions raised."
+    ]
+    text += [
+        f"Parked: {p['full_name'].split('/')[1]}: {p['title'][:80]} ({(p['wait_reason'] or '')[:100]})"
+        for p in parked
+    ]
+    text += [
+        f"I decided: {d['question'][:120]} -> {d['answer']}"
+        + (f" (rule {d['rule_id']})" if d["rule_id"] else "")
+        for d in own
+    ]
+    text += [f"{u['provider']} used {u['t'] / 1e6:.1f}M tokens" for u in use]
+    s.send(f"daily-{day}", "notify", text="\n".join(text))
