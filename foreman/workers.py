@@ -370,6 +370,7 @@ class Stream:
         self._seen = {}
         # Only for the API worker: what it was billed for, and why it gave no result.
         self.usage = self.kind = None
+        self.unbilled = False
 
     def feed(self, text, now):
         for line in text.split("\n"):  # splitlines would also cut inside JSON strings
@@ -437,6 +438,8 @@ class Stream:
                 "cached_tokens"
             ) or 0
             self.output = u.get("output_tokens") or 0
+        elif kind == "api.unbilled":
+            self.unbilled = True
         elif kind == "api.result":
             self.result = e.get("result")
         elif kind == "api.failed":

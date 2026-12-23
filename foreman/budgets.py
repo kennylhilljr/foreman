@@ -1,11 +1,14 @@
 """Provider breakers, token limits and the money cap for API calls."""
 
+import calendar
 import datetime
 
 DAY = 86400
 # Paid per call and used for reviews only. It is never in the preferred order, so no other role can reach it.
 API = "openai"
 API_ROLES = ("reviewer", "canary")
+# Input tokens a request has besides its text: the answer's schema and the protocol around both. Generous.
+OVERHEAD = 4000
 
 
 def seed(store, cfg):
@@ -142,27 +145,36 @@ def next_reset(store):
 
 
 def period(day, now):
-    """(start, end) of the billing period around now: from the day of one month to the same day of the next, local time."""
+    """(start, end) of the billing period around now: from the day of one month to the same day of the next, local
+    time. In a month without that day, its last day."""
+
+    def start(month):
+        y, m = month // 12, month % 12 + 1
+        return datetime.datetime(y, m, max(1, min(day, calendar.monthrange(y, m)[1])))
+
     d = datetime.datetime.fromtimestamp(now)
-    month = d.year * 12 + d.month - 1 - (d.day < day)
-    return tuple(
-        datetime.datetime(m // 12, m % 12 + 1, day).timestamp()
-        for m in (month, month + 1)
-    )
+    month = d.year * 12 + d.month - 1
+    month -= d < start(month)
+    return start(month).timestamp(), start(month + 1).timestamp()
 
 
-def cost(price, usage):
-    """Dollars for one call. Cached and cache-write tokens are taken to be part of input_tokens; OpenAI's usage
-    fields do not say. Reasoning tokens are already part of output_tokens."""
-    details = usage.get("input_tokens_details") or {}
-    cached = details.get("cached_tokens") or 0
-    written = details.get("cache_write_tokens") or 0
-    plain = max(0, (usage.get("input_tokens") or 0) - cached - written)
+def prices(api, input_tokens):
+    """A request with a long input is charged the higher rates on all of it."""
+    long = input_tokens > api["long_context_over"]
+    return api["usd_per_million_long" if long else "usd_per_million"]
+
+
+def cost(api, usage):
+    """Dollars for one call. Cached and cache-write tokens are part of input_tokens, and in live responses nearly all
+    input is charged as a cache write. Reasoning tokens are part of output_tokens."""
+    details = usage["input_tokens_details"]
+    cached, written = details["cached_tokens"], details["cache_write_tokens"]
+    price = prices(api, usage["input_tokens"])
     return (
-        plain * price["input"]
+        (usage["input_tokens"] - cached - written) * price["input"]
         + cached * price["cached_input"]
         + written * price["cache_write"]
-        + (usage.get("output_tokens") or 0) * price["output"]
+        + usage["output_tokens"] * price["output"]
     ) / 1e6
 
 
@@ -171,9 +183,10 @@ def max_output(cfg):
 
 
 def worst(cfg, text):
-    """The most a call with this input can cost. Three bytes a token is on the high side for code."""
-    price = cfg["providers"][API]["usd_per_million"]
-    tokens = len(text.encode()) // 3 + 1000
+    """The most a call with this input can cost. A token is never less than a byte, so a token for every byte is a
+    bound for any text. Ordinary code is about four bytes a token, so the real cost is far lower."""
+    tokens = len(text.encode()) + OVERHEAD
+    price = prices(cfg["providers"][API], tokens)
     return (
         tokens * max(price["input"], price["cache_write"])
         + max_output(cfg) * price["output"]
@@ -183,7 +196,12 @@ def worst(cfg, text):
 def spent(store, cfg):
     """This period's total, counting calls in progress and calls of unknown cost at their worst."""
     start, _ = period(cfg["providers"][API]["period_day"], store.now())
-    return store.val("SELECT coalesce(sum(usd),0) FROM api_spend WHERE at>=?", start)
+    # A call still in progress may be billed now, whenever it began.
+    return store.val(
+        "SELECT coalesce(sum(usd),0) FROM api_spend WHERE at>=? OR attempt_id IN "
+        "(SELECT id FROM attempt WHERE state IN ('starting','running'))",
+        start,
+    )
 
 
 def room(store, cfg, text=""):
@@ -199,8 +217,13 @@ def reserve(store, cfg, attempt_id, text):
 
 
 def settle(store, cfg, attempt_id, usage):
-    """Replace the worst case with what was billed. An empty usage means nothing was."""
+    """Replace the worst case with what was billed, in the period where the cost came back."""
     store.db.execute(
-        "UPDATE api_spend SET usd=? WHERE attempt_id=?",
-        (cost(cfg["providers"][API]["usd_per_million"], usage), attempt_id),
+        "UPDATE api_spend SET usd=?, at=? WHERE attempt_id=?",
+        (cost(cfg["providers"][API], usage), store.now(), attempt_id),
     )
+
+
+def release(store, attempt_id):
+    """The call is known not to have been billed."""
+    store.db.execute("UPDATE api_spend SET usd=0 WHERE attempt_id=?", (attempt_id,))

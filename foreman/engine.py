@@ -532,7 +532,7 @@ class Engine:
             p = workers.spawn(cmd, cwd, rd, prompt, env)
         except OSError as e:
             if provider == budgets.API:
-                budgets.settle(s, self.cfg, aid, {})
+                budgets.release(s, aid)
             if s.finish_attempt(aid, fence, "failed", "start", {"error": str(e)[:300]}):
                 self.failed(s.one("SELECT * FROM attempt WHERE id=?", aid), "start", e)
             return None
@@ -564,16 +564,7 @@ class Engine:
         """The whole input for a review by a model that cannot open the repository, or None to use another one."""
         head = job["ctx"]["head"]
         limit = self.cfg["providers"][budgets.API]["max_input_chars"]
-        paths = [p for p, _ in repo.changed(repo.default, head)]
         files, left = {}, []
-        for path in dict.fromkeys(["AGENTS.md", "CLAUDE.md", *paths]):
-            r = repo.m("show", f"{head}:{path}", check=False)
-            if r.returncode:
-                continue  # deleted, or not in this repository
-            if "\0" in r.stdout:
-                left.append(path)
-            else:
-                files[path] = prompts.fence("file", f"{path}\n\n{r.stdout}")
 
         def build():
             parts = [
@@ -593,6 +584,37 @@ class Engine:
                 )
             return "\n\n".join(parts)
 
+        text = build()
+        # A diff that is too large on its own needs no files gathered.
+        room = limit - len(text.encode())
+        if room >= 0:
+            # Every file at the commit with its size. A path not listed does not exist there, so any failure to
+            # read one that is listed raises and sends the review to another model.
+            stored = {}
+            for entry in repo.m("ls-tree", "-r", "-l", "-z", head).split("\0"):
+                if entry:
+                    info, path = entry.split("\t", 1)
+                    _, kind, _, size = info.split()
+                    if kind == "blob":
+                        stored[path] = int(size)
+            paths = [p for p, _ in repo.changed(repo.default, head)]
+            wanted = [
+                p
+                for p in dict.fromkeys(["AGENTS.md", "CLAUDE.md", *paths])
+                if p in stored
+            ]
+            load = set()
+            # Smallest first, so the largest are the ones left out, and those are never loaded.
+            for path in sorted(wanted, key=stored.get):
+                if stored[path] <= room:
+                    load.add(path)
+                    room -= stored[path]
+            for path in wanted:
+                content = repo.m("show", f"{head}:{path}") if path in load else None
+                if content is None or "\0" in content:
+                    left.append(path)
+                else:
+                    files[path] = prompts.fence("file", f"{path}\n\n{content}")
         sizes = {p: len(t.encode()) for p, t in files.items()}
         text = build()
         while files and len(text.encode()) > limit:
@@ -657,6 +679,8 @@ class Engine:
             st.feed(text, self.clock())
             if st.usage is not None:
                 budgets.settle(self.s, self.cfg, aid, st.usage)
+            elif st.unbilled:
+                budgets.release(self.s, aid)
         return st, True
 
     def watch_attempts(self):
@@ -2267,6 +2291,56 @@ class Engine:
             s.set_ctx(job["id"], checkout=at)
         return work
 
+    def review_prompt(self, job, api, title, issue):
+        """(prompt, token cap) for a review. The prompt is None when the API cannot take this one."""
+        s, ctx = self.s, job["ctx"]
+        repo = self.repo(job)
+        # The API model cannot read on past a cut, so it gets the whole diff or none.
+        limit = {"limit": sys.maxsize} if api else {}
+        old, cap = ctx.get("reviewed"), None
+        if (
+            old
+            and repo.has(old)
+            and s.val(
+                "SELECT 1 FROM review WHERE job_id=? AND head_sha=?", job["id"], old
+            )
+        ):
+            found = s.val(
+                "SELECT findings_json FROM review WHERE job_id=? AND head_sha=?",
+                job["id"],
+                old,
+            )
+            scope = (
+                "This is a follow-up review. Check only that each earlier finding is fixed and that the new changes are correct.\n"
+                + prompts.fence("earlier findings", found)
+            )
+            if ctx.get("dispute"):
+                scope += (
+                    "\nThe builder changed nothing and gives the answer below. Drop each finding it answers and "
+                    "keep the rest.\n" + prompts.fence("builder answer", ctx["dispute"])
+                )
+            diff, cap = (
+                repo.delta(old, ctx["head"], **limit),
+                self.cfg["token_cap"]["rereview"],
+            )
+        else:
+            scope, diff = (
+                "This is the first review. It covers the whole change.",
+                repo.diff(repo.default, ctx["head"], **limit),
+            )
+        fields = {
+            "repo": job["full_name"],
+            "title": title,
+            "issue": issue,
+            "scope": scope,
+        }
+        if api:
+            return self.api_review(job, repo, fields, diff), cap
+        text = prompts.render(
+            "reviewer", **fields, access=CAN_READ, diff=prompts.fence("diff", diff)
+        )
+        return text, cap
+
     def start_model(self, job, role, provider):
         s, ctx, name = self.s, job["ctx"], job["full_name"]
         issue = prompts.fence(f"issue {job['issue_number'] or ''}", job["body"])
@@ -2329,55 +2403,19 @@ class Engine:
                     ),
                 )
         elif role == "reviewer":
-            repo = self.repo(job)
-            # The API model cannot read on past a cut, so it gets the whole diff or none.
             api = provider == budgets.API
-            limit = {"limit": sys.maxsize} if api else {}
-            old = ctx.get("reviewed")
-            if (
-                old
-                and repo.has(old)
-                and s.val(
-                    "SELECT 1 FROM review WHERE job_id=? AND head_sha=?", job["id"], old
-                )
-            ):
-                found = s.val(
-                    "SELECT findings_json FROM review WHERE job_id=? AND head_sha=?",
-                    job["id"],
-                    old,
-                )
-                scope = (
-                    "This is a follow-up review. Check only that each earlier finding is fixed and that the new changes are correct.\n"
-                    + prompts.fence("earlier findings", found)
-                )
-                if ctx.get("dispute"):
-                    scope += (
-                        "\nThe builder changed nothing and gives the answer below. Drop each finding it answers and "
-                        "keep the rest.\n"
-                        + prompts.fence("builder answer", ctx["dispute"])
-                    )
-                diff, cap = (
-                    repo.delta(old, ctx["head"], **limit),
-                    self.cfg["token_cap"]["rereview"],
-                )
-            else:
-                scope, diff = (
-                    "This is the first review. It covers the whole change.",
-                    repo.diff(repo.default, ctx["head"], **limit),
-                )
-            fields = {"repo": name, "title": title, "issue": issue, "scope": scope}
-            if api:
-                text = self.api_review(job, repo, fields, diff)
-                if text is None:
-                    s.set_ctx(job["id"], no_api=ctx["head"])
-                    return False
-            else:
-                text = prompts.render(
-                    "reviewer",
-                    **fields,
-                    access=CAN_READ,
-                    diff=prompts.fence("diff", diff),
-                )
+            try:
+                text, cap = self.review_prompt(job, api, title, issue)
+            except (GitError, OSError, subprocess.SubprocessError, ValueError) as e:
+                if not api:
+                    raise
+                # Only the kind of error: its message holds repository text.
+                why = f"could not gather the change: {type(e).__name__}"
+                s.event("api_skipped", job["id"], why=why)
+                text = None
+            if text is None:
+                s.set_ctx(job["id"], no_api=ctx["head"])
+                return False
         elif role == "decider":
             d = s.one(
                 "SELECT * FROM decision WHERE job_id=? AND answer IS NULL ORDER BY id DESC",

@@ -34,7 +34,9 @@ CREDIT = {
     "api_key_spend_limit_exceeded",
     "organization_usage_limit_exceeded",
 }
+INCOMPLETE = ("max_output_tokens", "content_filter")
 TRIES = 3
+MAX_TOKENS = 10_000_000  # far past any model; a larger count is a broken answer
 MAX_WAIT = 60  # a longer Retry-After means another model should do this review
 # These fail before anything is sent, so nothing can have been billed.
 NEVER_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
@@ -117,16 +119,58 @@ def error_code(body):
     return next((c for c in codes if c in CREDIT), codes[0] if codes else "")
 
 
+def counts(usage):
+    """The token counts the cost is worked out from, or None unless all of them are there and add up."""
+    try:
+        details = usage["input_tokens_details"]
+        read, out = usage["input_tokens"], usage["output_tokens"]
+        cached, written = details["cached_tokens"], details["cache_write_tokens"]
+    except (KeyError, TypeError):
+        return None
+    if any(
+        type(n) is not int or not 0 <= n <= MAX_TOKENS
+        for n in (read, out, cached, written)
+    ):
+        return None
+    if cached + written > read:
+        return None
+    return {
+        "input_tokens": read,
+        "input_tokens_details": {
+            "cached_tokens": cached,
+            "cache_write_tokens": written,
+        },
+        "output_tokens": out,
+    }
+
+
 def run(spec, text, key_reader, transport, sleep, clock, emit):
-    """Make the call and report it as events. 0 when there is a result."""
+    """Make the call and report it as events. 0 when there is a result.
+
+    What it cost is reported as api.usage, or api.unbilled when nothing can have been charged. With neither, the
+    daemon keeps counting the call at its worst case."""
+    key = None
+
+    def holds_key(value):
+        return bool(key) and json.dumps(key)[1:-1] in json.dumps(value)
+
+    def send(event):
+        # The last guard: whatever the server said, the key is not written to the run folder.
+        if holds_key(event):
+            event = {
+                "type": "api.failed",
+                "kind": "bad_output",
+                "why": "OpenAI: an event was withheld",
+            }
+        emit(event)
 
     def fail(kind, why, billed=True):
         if not billed:
-            emit({"type": "api.usage", "usage": {}})
-        emit({"type": "api.failed", "kind": kind, "why": f"OpenAI: {why}"})
+            send({"type": "api.unbilled"})
+        send({"type": "api.failed", "kind": kind, "why": f"OpenAI: {why}"})
         return 1
 
-    emit({"type": "api.start"})
+    send({"type": "api.start"})
     try:
         key = key_reader()
     except NoKey:
@@ -150,6 +194,8 @@ def run(spec, text, key_reader, transport, sleep, clock, emit):
             },
         }
     ).encode()
+    if json.dumps(key)[1:-1].encode() in body:
+        return fail("rejected", "the request holds the key", billed=False)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     for tried in range(1, TRIES + 1):
         try:
@@ -164,16 +210,18 @@ def run(spec, text, key_reader, transport, sleep, clock, emit):
         got = {k.lower(): v for k, v in got.items()}
         code = error_code(answer)
         said = f"HTTP {status} {code}".strip()
-        if status in (408, 504):
-            return fail("provider", said)
         if code in CREDIT:
             return fail("credit", said, billed=False)
         if status in (401, 403, 404):
             return fail("auth", said, billed=False)
-        again = status >= 500 or (
+        overloaded = status == 503 and code == "server_is_overloaded"
+        # Any other server error may come after the work was done and billed, so it is neither repeated nor
+        # counted as free.
+        if status == 408 or (status >= 500 and not overloaded):
+            return fail("provider", said)
+        if not overloaded and not (
             status == 429 and code in ("rate_limit_exceeded", "slow_down", "")
-        )
-        if not again:
+        ):
             kind = "provider" if status == 429 else "rejected"
             return fail(kind, said, billed=False)
         wait = retry_delay(status, got, tried, clock())
@@ -183,8 +231,9 @@ def run(spec, text, key_reader, transport, sleep, clock, emit):
     try:
         reply = json.loads(answer)
         status = reply["status"]
-        if isinstance(reply.get("usage"), dict):
-            emit({"type": "api.usage", "usage": reply["usage"]})
+        used = counts(reply.get("usage"))
+        if used:
+            send({"type": "api.usage", "usage": used})
         parts = [
             c
             for item in reply.get("output") or []
@@ -194,8 +243,9 @@ def run(spec, text, key_reader, transport, sleep, clock, emit):
         if any(c.get("type") == "refusal" for c in parts):
             return fail("refusal", "the model refused")
         if status != "completed":
-            reason = str((reply.get("incomplete_details") or {}).get("reason"))
-            return fail("incomplete", f"no full answer ({reason[:60]})")
+            reason = (reply.get("incomplete_details") or {}).get("reason")
+            known = reason if reason in INCOMPLETE else "no known reason"
+            return fail("incomplete", f"no full answer ({known})")
         result = json.loads(
             "".join(c["text"] for c in parts if c.get("type") == "output_text")
         )
@@ -203,7 +253,9 @@ def run(spec, text, key_reader, transport, sleep, clock, emit):
         return fail("bad_output", "the answer could not be read")
     if not fits(result, wanted):
         return fail("bad_output", "the answer has the wrong shape")
-    emit({"type": "api.result", "result": result})
+    if holds_key(result):
+        return fail("bad_output", "the answer repeated the key")
+    send({"type": "api.result", "result": result})
     return 0
 
 

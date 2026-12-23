@@ -124,7 +124,7 @@ def quality(s, since):
         r["t"]
         for r in s.all(
             "SELECT input_tokens+output_tokens t FROM attempt WHERE role='reviewer' AND state='succeeded' AND "
-            "provider!='openai' AND started_at>=?",
+            "started_at>=?",
             since,
         )
     ]

@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from foreman import api_review, budgets, cli, config, rollout, web, workers
+from foreman.engine import Engine
+from foreman.git import GitError, Repo
 from foreman.store import Store
 
 from . import fake_openai
@@ -49,7 +51,7 @@ def error(status, code="", headers=None):
 
 
 class Worker(unittest.TestCase):
-    def call(self, *steps, key=lambda: KEY):
+    def call(self, *steps, key=lambda: KEY, text="the text"):
         self.sent, self.waits, out = [], [], []
         queue = list(steps)
 
@@ -65,7 +67,7 @@ class Worker(unittest.TestCase):
             )
 
         code = api_review.run(
-            SPEC, "the text", key, post, self.waits.append, lambda: 1000.0, out.append
+            SPEC, text, key, post, self.waits.append, lambda: 1000.0, out.append
         )
         self.assertNotIn(KEY, json.dumps(out))
         got = {e["type"]: e for e in out}
@@ -109,26 +111,28 @@ class Worker(unittest.TestCase):
                 self.assertNotEqual(exit_code, 0)
                 self.assertEqual(got["api.failed"]["kind"], kind)
                 self.assertEqual(len(self.sent), 1)
-                # An error status is not billed.
-                self.assertEqual(got["api.usage"]["usage"], {})
+                self.assertIn("api.unbilled", got, "an error status is not billed")
 
-    def test_rate_limits_and_server_errors_are_retried_a_few_times(self):
+    def test_rate_limits_and_overload_are_retried_a_few_times(self):
         date = email.utils.formatdate(1007, usegmt=True)
+        overloaded = "server_is_overloaded"
+        ms = {"Retry-After-Ms": "1500", "Retry-After": "9"}
         for step, wait in [
             (error(429, "rate_limit_exceeded", {"Retry-After": "5"}), 5),
             (error(429, "slow_down", {"retry-after": date}), 7),
-            (error(503, "", {"Retry-After-Ms": "1500", "Retry-After": "9"}), 1.5),
-            (error(500), 2),
+            (error(503, overloaded, ms), 1.5),
+            (error(429), 2),
         ]:
             with self.subTest(step=step["headers"]):
                 code, got = self.call(step, {})
                 self.assertEqual((code, self.waits), (0, [wait]))
-        code, got = self.call(*[error(500)] * 9)
+        code, got = self.call(*[error(503, overloaded)] * 9)
         self.assertEqual((len(self.sent), got["api.failed"]["kind"]), (3, "provider"))
+        self.assertIn("api.unbilled", got)
 
     def test_when_not_to_retry(self):
         for step in (
-            error(500, "", {"x-should-retry": "false"}),
+            error(429, "rate_limit_exceeded", {"x-should-retry": "false"}),
             error(429, "rate_limit_exceeded", {"Retry-After": "3600"}),
             error(429, "something_new"),
         ):
@@ -137,16 +141,75 @@ class Worker(unittest.TestCase):
             self.assertEqual(got["api.failed"]["kind"], "provider")
 
     def test_an_unknown_outcome_is_never_sent_twice(self):
-        for step in (TimeoutError(KEY), ConnectionResetError(), error(504)):
-            code, got = self.call(step)
-            self.assertNotEqual(code, 0)
-            self.assertEqual(len(self.sent), 1)
-            self.assertNotIn("api.usage", got, "so it counts at its worst case")
+        steps = [TimeoutError(KEY), ConnectionResetError()]
+        steps += [error(status) for status in (408, 500, 502, 503, 504)]
+        steps.append(error(503, "slow_down"))
+        for step in steps:
+            with self.subTest(step=step):
+                code, got = self.call(step)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(len(self.sent), 1)
+                # Neither a cost nor "unbilled", so the reservation stands.
+                self.assertNotIn("api.usage", got)
+                self.assertNotIn("api.unbilled", got)
 
     def test_a_connection_never_made_costs_nothing(self):
         for step in (ConnectionRefusedError(), ssl.SSLCertVerificationError()):
             code, got = self.call(step)
-            self.assertEqual(got["api.usage"]["usage"], {})
+            self.assertIn("api.unbilled", got)
+
+    def test_only_whole_usage_is_reported(self):
+        good = fake_openai.USAGE
+        details = good["input_tokens_details"]
+        bad = [
+            None,
+            {},
+            "lots",
+            {"input_tokens": 5, "output_tokens": 5},
+            {**good, "input_tokens": "1000"},
+            {**good, "output_tokens": -1},
+            {**good, "output_tokens": True},
+            {**good, "output_tokens": None},
+            {**good, "input_tokens_details": {"cached_tokens": 0}},
+            {**good, "input_tokens_details": {**details, "cached_tokens": 1.5}},
+            {**good, "input_tokens": 250},
+            {**good, "input_tokens": 10**19},
+            {**good, "output_tokens": 10_000_001},
+        ]
+        for usage in bad:
+            with self.subTest(usage=usage):
+                code, got = self.call({"body": {**reply(), "usage": usage}})
+                self.assertEqual(code, 0, "the review itself is good")
+                self.assertNotIn("api.usage", got)
+                self.assertNotIn("api.unbilled", got)
+        code, got = self.call({"body": {**reply(), "usage": {**good, "more": KEY}}})
+        self.assertEqual(
+            got["api.usage"]["usage"],
+            {
+                "input_tokens": 1000,
+                "input_tokens_details": details,
+                "output_tokens": 500,
+            },
+        )
+
+    def test_the_key_is_never_part_of_the_request_body(self):
+        code, got = self.call(text=f"a file that holds {KEY}")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.sent, [])
+        self.assertIn("api.unbilled", got)
+        self.assertEqual(got["api.failed"]["kind"], "rejected")
+
+    def test_the_server_cannot_echo_the_key_into_the_events(self):
+        for reason in (KEY, "words from the server", {"a": KEY}):
+            body = reply(status="incomplete", incomplete_details={"reason": reason})
+            code, got = self.call({"body": body})
+            self.assertEqual(got["api.failed"]["kind"], "incomplete")
+            self.assertNotIn("words", got["api.failed"]["why"])
+        said = {"verdict": "pass", "summary": f"I saw {KEY}", "findings": []}
+        code, got = self.call({"body": reply(said)})
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("api.result", got)
+        self.assertEqual(got["api.failed"]["kind"], "bad_output")
 
     def test_answers_that_are_no_verdict(self):
         refusal = reply()
@@ -268,14 +331,67 @@ class Money(unittest.TestCase):
                 budgets.period(13, local(*now)), (local(*start), local(*end))
             )
 
+    def test_a_late_period_day_stops_at_the_end_of_a_short_month(self):
+        for day, now, start, end in [
+            (31, (2027, 1, 31), (2027, 1, 31), (2027, 2, 28)),
+            (31, (2027, 2, 27), (2027, 1, 31), (2027, 2, 28)),
+            (31, (2027, 2, 28), (2027, 2, 28), (2027, 3, 31)),
+            (31, (2027, 4, 30), (2027, 4, 30), (2027, 5, 31)),
+            (30, (2026, 12, 31), (2026, 12, 30), (2027, 1, 30)),
+            (29, (2028, 2, 29), (2028, 2, 29), (2028, 3, 29)),
+        ]:
+            with self.subTest(day=day, now=now):
+                self.assertEqual(
+                    budgets.period(day, local(*now)), (local(*start), local(*end))
+                )
+
+    def test_the_worst_case_is_a_bound(self):
+        # No token is less than a byte, so a token for every byte covers any text, plus the schema.
+        schema = len(workers.schema("reviewer").read_bytes())
+        self.assertGreater(budgets.OVERHEAD, 2 * schema)
+        for size in (1_000, 250_000, 600_000):
+            usage = {
+                "input_tokens": size + 2 * schema,
+                "input_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": size + 2 * schema,
+                },
+                "output_tokens": 32_000,
+            }
+            api = self.cfg["providers"]["openai"]
+            self.assertGreaterEqual(
+                budgets.worst(self.cfg, "x" * size), budgets.cost(api, usage)
+            )
+
+    def test_long_context_prices(self):
+        self.assertAlmostEqual(
+            budgets.worst(self.cfg, "x" * 250_000),
+            (254_000 * 10 + 32_000 * 40) / 1e6,
+        )
+        self.assertAlmostEqual(
+            budgets.worst(self.cfg, "x" * 300_000),
+            (304_000 * 20 + 32_000 * 60) / 1e6,
+        )
+        usage = {
+            "input_tokens": 300_000,
+            "input_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 299_000,
+            },
+            "output_tokens": 1_000,
+        }
+        self.assertAlmostEqual(
+            budgets.cost(self.cfg["providers"]["openai"], usage),
+            (1_000 * 16 + 299_000 * 20 + 1_000 * 60) / 1e6,
+        )
+
     def test_cost(self):
-        price = self.cfg["providers"]["openai"]["usd_per_million"]
-        self.assertAlmostEqual(budgets.cost(price, fake_openai.USAGE), COST)
-        self.assertEqual(budgets.cost(price, {}), 0)
+        api = self.cfg["providers"]["openai"]
+        self.assertAlmostEqual(budgets.cost(api, fake_openai.USAGE), COST)
 
     def test_calls_in_progress_and_unknown_usage_count_at_their_worst(self):
-        text = "x" * 300_000
-        worst = (101_000 * 10 + 32_000 * 40) / 1e6
+        text = "x" * 100_000
+        worst = (104_000 * 10 + 32_000 * 40) / 1e6
         self.cfg["providers"]["openai"]["cap_usd"] = worst * 1.5
         self.assertTrue(budgets.room(self.s, self.cfg, text))
         first = self.attempt()
@@ -285,8 +401,21 @@ class Money(unittest.TestCase):
         budgets.settle(self.s, self.cfg, first, fake_openai.USAGE)
         self.assertAlmostEqual(budgets.spent(self.s, self.cfg), COST)
         self.assertTrue(budgets.room(self.s, self.cfg, text))
+        self.s.finish_attempt(first, 1, "succeeded")
         self.now = local(2027, 1, 13, 1)
         self.assertEqual(budgets.spent(self.s, self.cfg), 0)
+
+    def test_a_call_in_progress_at_the_reset_counts_in_the_new_period(self):
+        self.now = local(2027, 1, 12, 23, 59)
+        aid = self.attempt()
+        budgets.reserve(self.s, self.cfg, aid, "text")
+        self.now = local(2027, 1, 13, 0, 5)
+        self.assertAlmostEqual(
+            budgets.spent(self.s, self.cfg), budgets.worst(self.cfg, "text")
+        )
+        budgets.settle(self.s, self.cfg, aid, fake_openai.USAGE)
+        self.s.finish_attempt(aid, 1, "succeeded")
+        self.assertAlmostEqual(budgets.spent(self.s, self.cfg), COST)
 
     def test_at_the_cap_the_others_review(self):
         self.cfg["providers"]["openai"]["cap_usd"] = 1
@@ -422,9 +551,7 @@ class Reviews(Case):
         self.until(lambda: len(self.providers("canary")) == 1 and not self.live())
         self.step()
         self.assertEqual(len(self.notices()), 1)
-        self.assertIn(
-            "security add-generic-password", self.notices()[0]["payload_json"]
-        )
+        self.assertIn("README.md", self.notices()[0]["payload_json"])
 
     def test_a_canary_brings_it_back(self):
         self.falls_back(error(403))
@@ -432,9 +559,60 @@ class Reviews(Case):
         self.until(lambda: self.breaker()["breaker"] == "closed")
         self.assertEqual(self.providers("canary"), ["openai"])
 
-    def test_server_errors(self):
-        self.falls_back(*[error(500)] * 3)
+    def test_an_overloaded_server(self):
+        self.falls_back(*[error(503, "server_is_overloaded")] * 3)
         self.assertEqual(len(self.api_calls()), 3)
+        self.assertEqual(budgets.spent(self.s, self.cfg), 0)
+
+    def test_a_server_error_counts_at_its_worst(self):
+        self.falls_back(error(502))
+        self.assertEqual(len(self.api_calls()), 1)
+        self.assertGreater(budgets.spent(self.s, self.cfg), 1)
+
+    def test_bad_usage_keeps_the_reservation(self):
+        usage = {"input_tokens": "1000", "output_tokens": 500}
+        self.plan("openai", {"body": {**reply(), "usage": usage}})
+        self.done(self.build())
+        self.assertEqual((self.providers(), self.errors()), (["openai"], []))
+        self.assertGreater(budgets.spent(self.s, self.cfg), 1)
+
+    def while_gathering(self, git):
+        """Put git(real, repo, *args) in place of Repo.m while an API review is assembled, and only then."""
+        real, gather = Repo.m, Engine.api_review
+
+        def wrapped(engine, *args):
+            fake = lambda repo, *a, **kw: git(real, repo, *a, **kw)
+            with mock.patch.object(Repo, "m", fake):
+                return gather(engine, *args)
+
+        patch = mock.patch.object(Engine, "api_review", wrapped)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def reads(self, *paths):
+        """Which of these files were loaded."""
+        seen = set()
+
+        def spy(real, repo, *args, **kw):
+            if args[0] == "show":
+                seen.update(p for p in paths if args[1].endswith(":" + p))
+            return real(repo, *args, **kw)
+
+        self.while_gathering(spy)
+        return seen
+
+    def test_files_that_cannot_be_read_go_to_the_others(self):
+        def broken(real, repo, *args, **kw):
+            if args[0] == "show" and args[1].endswith(":AGENTS.md"):
+                raise GitError(f"git show: no answer {KEY}")
+            return real(repo, *args, **kw)
+
+        self.while_gathering(broken)
+        self.done(self.build(main={"AGENTS.md": "house rules\n"}))
+        self.assertEqual((self.api_calls(), self.providers()), ([], ["codex"]))
+        self.assertEqual(self.errors(), [])
+        [event] = self.events("api_skipped")
+        self.assertEqual(event["why"], "could not gather the change: GitError")
 
     def test_a_timeout_counts_at_its_worst(self):
         self.falls_back({"raise": "timeout"})
@@ -452,6 +630,18 @@ class Reviews(Case):
     def test_changes_with_nothing_named(self):
         empty = {"verdict": "changes", "summary": "no", "findings": []}
         self.falls_back({"body": reply(empty)})
+
+    def test_a_failed_read_is_not_taken_for_a_missing_file(self):
+        def broken(real, repo, *args, **kw):
+            if args[0] == "show" and args[1].endswith(":src/a.txt"):
+                args = ("show", args[1] + ".unreadable")  # git really fails
+            return real(repo, *args, **kw)
+
+        self.while_gathering(broken)
+        self.done(self.build())
+        self.assertEqual((self.api_calls(), self.providers()), ([], ["codex"]))
+        [event] = self.events("api_skipped")
+        self.assertEqual(event["why"], "could not gather the change: GitError")
 
     def test_pass_with_a_serious_finding_is_changes(self):
         finding = dict.fromkeys(("file", "problem", "example", "fix"), "x")
@@ -502,12 +692,14 @@ class Reviews(Case):
     def test_large_files_are_left_out_largest_first(self):
         self.cfg["providers"]["openai"]["max_input_chars"] = 9000
         big = "".join(f"big line {i}\n" for i in range(2000))
+        seen = self.reads("src/big.txt", "src/small.txt")
         self.done(
             self.build(
                 {"src/big.txt": big + "changed\n", "src/small.txt": "small file\n"},
                 main={"src/big.txt": big},
             )
         )
+        self.assertEqual(seen, {"src/small.txt"}, "a file too big is never loaded")
         text = self.api_calls()[0]["body"]["input"]
         self.assertLessEqual(len(text.encode()), 9000)
         self.assertNotIn("big line 1000", text)
@@ -516,7 +708,9 @@ class Reviews(Case):
 
     def test_a_diff_that_does_not_fit_goes_to_the_others(self):
         self.cfg["providers"]["openai"]["max_input_chars"] = 3000
+        seen = self.reads("src/a.txt")
         self.done(self.build({"src/a.txt": "new line\n" * 1000}))
+        self.assertEqual(seen, set(), "no file is gathered for a diff that is too big")
         self.assertEqual((self.api_calls(), self.providers()), ([], ["codex"]))
 
     def test_the_spend_is_shown(self):
@@ -528,10 +722,11 @@ class Reviews(Case):
         self.assertEqual(rows["openai"]["cap_usd"], 130)
         self.assertNotIn("cap_usd", rows["claude"])
 
-    def test_gates_ignore_it(self):
+    def test_the_review_token_gate_counts_it(self):
         self.done(self.build())
-        names = [c["name"] for c in rollout.quality(self.s, 0) if not c["ok"]]
-        self.assertIn("median tokens per review", names)
+        checks = {c["name"]: c for c in rollout.quality(self.s, 0)}
+        self.assertTrue(checks["median tokens per review"]["ok"])
+        self.assertEqual(checks["median tokens per review"]["have"], 1500)
 
 
 if __name__ == "__main__":

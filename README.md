@@ -114,7 +114,7 @@ To turn it off, set `enabled` to `false` and restart the same way.
 
 For each review OpenAI receives the issue text, the diff, and the full text at the reviewed commit of the changed files, `AGENTS.md` and `CLAUDE.md`, from any repository Foreman runs. Requests set `store` to false. Nothing is sent if the text matches a common key or token format. That check knows only those formats, so keep real secrets out of the repositories.
 
-Spending is capped at `cap_usd` (130) for each period from the 13th to the 13th (`period_day`). A large review can cost about $3 and most cost far less. A call counts at its worst case while it runs, and keeps that figure if its cost never comes back. `foreman status` shows the total. The cap counts only Foreman's own calls, so set a limit in your OpenAI account too.
+Spending is capped at `cap_usd` (130) for each period from the 13th to the 13th (`period_day`). Most reviews cost under $1. A call counts at its worst case while it runs, about $4 for a 250,000 byte review and $14 for the largest, and keeps that figure if its cost never comes back. `foreman status` shows the total. The cap counts only Foreman's own calls, so set a limit in your OpenAI account too.
 
 When the API cannot give a verdict (cap reached, no key, errors, refusal, a diff over `max_input_chars`), Claude or Codex reviews that commit as before. After a key, sign-in or credit problem, `foreman canary openai` tries it again.
 
