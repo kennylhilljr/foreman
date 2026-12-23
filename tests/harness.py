@@ -165,7 +165,7 @@ class FakeGitHub:
         return (
             got
             if isinstance(got, tuple)
-            else (got, [("test", "")] if got == "failure" else [])
+            else (got, [("test", "")] if got in ("failure", "cancelled") else [])
         )
 
     def parent(self, repo, sha):
