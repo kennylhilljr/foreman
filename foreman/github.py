@@ -374,18 +374,19 @@ class GitHub:
             {"title": title, "head": branch, "base": base, "body": body},
         )["number"]
 
-    def merge(self, repo, number, sha, title):
+    def merge(self, repo, number, sha, title, message=None):
+        """Squash and merge. Without a message, GitHub writes one from the branch's commits."""
         tok = self.token(repo, contents="write", pull_requests="write")
-        return self._call(
-            "PUT",
-            f"/repos/{repo}/pulls/{number}/merge",
-            tok,
-            {
-                "merge_method": "squash",
-                "sha": sha,
-                "commit_title": f"{title} (#{number})",
-            },
-        )["sha"]
+        body = {
+            "merge_method": "squash",
+            "sha": sha,
+            "commit_title": f"{title} (#{number})",
+        }
+        if message:
+            body["commit_message"] = message
+        return self._call("PUT", f"/repos/{repo}/pulls/{number}/merge", tok, body)[
+            "sha"
+        ]
 
     def comment(self, repo, number, body, key):
         """Post once: the hidden marker lets a retry see that an earlier try worked."""

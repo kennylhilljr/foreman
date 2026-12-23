@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from .harness import BUILD, REPO, Case
+from .harness import BUILD, REPO, Case, git
 
 
 BOTH = {"src/a.txt": "both\n"}
@@ -31,6 +31,19 @@ class Flow(Case):
             any("no blocking findings" in c["body"] for c in self.gh.posted)
         )
         self.assertFalse((self.home / "work" / f"job-{self.job(n)['id']}").exists())
+
+    def test_the_owner_is_co_author_of_a_merged_change(self):
+        self.e.cfg["co_author"] = "Owner <1+owner@users.noreply.github.com>"
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "done"))
+        text = git("--git-dir", self.gh.repos[REPO], "log", "-1", "--format=%B", "main")
+        self.assertIn("Built by", text)
+        self.assertEqual(
+            text.strip().split("\n\n")[-1],
+            "Co-authored-by: Owner <1+owner@users.noreply.github.com>",
+        )
 
     def test_watching_only_changes_nothing(self):
         n = self.gh.issue(REPO, "Something")
