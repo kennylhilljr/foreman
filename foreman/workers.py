@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-READ_ONLY = {"reviewer", "decider", "doctor", "triage", "scout", "planner"}
+READ_ONLY = {"reviewer", "decider", "doctor", "triage", "planner"}
 # The only parts of the home folder a worker's commands may read, besides its own checkout.
 TOOLCHAINS = [
     ".nvm",
@@ -57,7 +57,6 @@ def schema(role):
         "decider": "decision",
         "doctor": "doctor",
         "tester": "test",
-        "scout": "plan",
         "canary": "canary",
     }[role]
     return ROOT / "schemas" / f"{name}.json"
@@ -286,8 +285,11 @@ def kill(pid, grace=5):
         while time.time() < end:
             try:
                 os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass  # the leader is gone; others in its group may still be ending
+            try:
                 os.killpg(pid, 0)
-            except (ProcessLookupError, ChildProcessError, PermissionError):
+            except (ProcessLookupError, PermissionError):
                 break
             time.sleep(0.05)
 
@@ -330,7 +332,7 @@ class Stream:
         self._seen = {}
 
     def feed(self, text, now):
-        for line in text.splitlines():
+        for line in text.split("\n"):  # splitlines would also cut inside JSON strings
             try:
                 e = json.loads(line)
             except ValueError:

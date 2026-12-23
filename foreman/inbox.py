@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import budgets, goals, policy
+from . import goals, policy
 from .github import GitHubError
 
 
@@ -92,11 +92,16 @@ def is_owner(e, m):
     return m["by"] in ids.get(m["via"], [])
 
 
+def find(s, table, name, row_id):
+    row = s.one(f"SELECT * FROM {table} WHERE id=?", int(row_id))
+    if not row:
+        raise ValueError(f"there is no {name} {row_id}")
+    return row
+
+
 def do_answer(e, m, decision, label, next_time=None, confirmed=False, note=""):
     s = e.s
-    d = s.one("SELECT * FROM decision WHERE id=?", int(decision))
-    if not d:
-        raise ValueError(f"there is no question {decision}")
+    d = find(s, "decision", "question", decision)
     text = ""
     if next_time in ("repo", "all"):
         # Check the rule before answering, so a needed confirmation loses nothing.
@@ -168,7 +173,7 @@ def do_teach(
 ):
     s = e.s
     if decision:
-        d = s.one("SELECT * FROM decision WHERE id=?", int(decision))
+        d = find(s, "decision", "question", decision)
         return teach_from(
             e, d, "repo" if repo else "all", m["by"], guidance, confirmed, action
         )
@@ -189,9 +194,7 @@ def do_teach(
 def do_rule(e, m, rule, state):
     if state not in ("active", "suspended", "removed"):
         raise ValueError("a rule can be active, suspended or removed")
-    r = e.s.one("SELECT * FROM policy_rule WHERE id=?", int(rule))
-    if not r:
-        raise ValueError(f"there is no rule {rule}")
+    r = find(e.s, "policy_rule", "rule", rule)
     e.s.update("policy_rule", r["id"], state=state)
     e.s.event("rule_state", rule=r["id"], state=state, by=m["by"])
     return f"Rule {r['id']} is {state}: {policy.describe(e.s, r)}"
@@ -210,7 +213,7 @@ def do_goal(e, m, repo, text):
 
 
 def do_stop_goal(e, m, goal):
-    goals.stop(e, int(goal))
+    goals.stop(e, find(e.s, "goal", "goal", goal)["id"])
     return f"Goal {goal} stopped."
 
 
@@ -247,7 +250,8 @@ def do_enable(e, m, repo, on=True):
 
 
 def do_retry(e, m, job, switch=False):
-    s, j = e.s, e.s.job(int(job))
+    s = e.s
+    j = s.job(find(s, "job", "job", job)["id"])
     if j["state"] == "done":
         raise ValueError("that job is finished")
     s.update("job", j["id"], fix_rounds=0)
@@ -271,23 +275,28 @@ def do_retry(e, m, job, switch=False):
 
 
 def do_park(e, m, job):
-    goals.kill_job(e, int(job), f"stopped by {m['by']}")
+    goals.kill_job(e, find(e.s, "job", "job", job)["id"], f"stopped by {m['by']}")
     return f"Job {job} is parked."
 
 
 def do_priority(e, m, job, priority):
-    e.s.update("job", int(job), priority=int(priority))
+    e.s.update("job", find(e.s, "job", "job", job)["id"], priority=int(priority))
     return "Priority changed."
 
 
-def do_canary(e, m, provider):
-    if not e.s.val("SELECT 1 FROM provider WHERE name=?", provider):
+def known(s, provider):
+    if not s.val("SELECT 1 FROM provider WHERE name=?", provider):
         raise ValueError(f"unknown provider {provider}")
+
+
+def do_canary(e, m, provider):
+    known(e.s, provider)
     e.s.db.execute("UPDATE provider SET breaker='half_open' WHERE name=?", (provider,))
     return f"Testing {provider} now."
 
 
 def do_cap(e, m, provider, tokens):
+    known(e.s, provider)
     e.s.db.execute(
         "UPDATE provider SET daily_token_cap=? WHERE name=?", (int(tokens), provider)
     )
@@ -295,7 +304,8 @@ def do_cap(e, m, provider, tokens):
 
 
 def do_seen(e, m, decision):
-    e.s.update("decision", int(decision), delivered_at=e.s.now())
+    d = find(e.s, "decision", "question", decision)
+    e.s.update("decision", d["id"], delivered_at=e.s.now())
 
 
 def do_rollout(e, m, advance=False):

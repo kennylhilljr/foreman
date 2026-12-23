@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -95,6 +96,74 @@ class Commands(unittest.TestCase):
         ):
             self.assertFalse(self.ok(c), c)
         self.assertFalse((self.base / "new.txt").exists())
+
+
+class VerifyRun(unittest.TestCase):
+    """What verify_run.py reports and leaves behind, with the sandbox off so that it runs everywhere."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.work = self.dir / "work"
+        self.work.mkdir()
+        self.env = workers.clean_env({"path": os.environ["PATH"]})
+
+    def cmd(self, *commands, timeout=60):
+        spec = {
+            "work": str(self.work),
+            "commands": commands,
+            "sandbox": False,
+            "timeout": timeout,
+        }
+        path = self.dir / "verify.json"
+        path.write_text(json.dumps(spec))
+        script = ROOT / "foreman/verify_run.py"
+        return [sys.executable, "-I", str(script), str(path)]
+
+    def verify(self, *commands, **kw):
+        cmd = self.cmd(*commands, **kw)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=self.env)
+        return json.loads(r.stdout.splitlines()[-1])
+
+    def assert_gone(self, name):
+        pid = int((self.work / name).read_text())
+        end = time.time() + 3
+        while time.time() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail(f"{name} outlived the run")
+
+    def test_background_processes_end_with_their_command(self):
+        self.assertTrue(self.verify("sleep 60 & echo $! > passed")["ok"])
+        self.assert_gone("passed")
+        late = self.verify("sleep 60 & echo $! > late; wait", timeout=1)
+        self.assertEqual(late["results"][0]["code"], 124)
+        self.assert_gone("late")
+
+    def test_stopping_a_run_stops_its_command(self):
+        cmd = self.cmd("echo $$ > shell; sleep 60; true")
+        p = workers.spawn(cmd, self.work, self.dir / "run", "", self.env)
+        end = time.time() + 10
+        shell = self.work / "shell"
+        while time.time() < end and not (shell.exists() and shell.read_text()):
+            time.sleep(0.02)
+        workers.kill(p.pid)
+        self.assert_gone("shell")
+
+    def test_output_that_is_not_utf8(self):
+        r = self.verify("printf 'a\\377b'")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["results"][0]["tail"], "a\N{REPLACEMENT CHARACTER}b")
+
+    def test_no_commands_is_a_failure(self):
+        r = self.verify()
+        self.assertFalse(r["ok"])
+        self.assertIn("no acceptance command", r["results"][-1]["tail"])
 
 
 class Claude(unittest.TestCase):

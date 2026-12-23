@@ -12,6 +12,7 @@ from unittest import mock
 
 from foreman import (
     budgets,
+    config,
     daemon,
     engine,
     github,
@@ -169,6 +170,24 @@ class Text(unittest.TestCase):
             stream = workers.Stream(provider).feed(json.dumps(event) + "\n", 0)
             self.assertFalse(stream.limited, provider)
 
+    def test_a_unicode_line_break_does_not_split_an_event(self):
+        result = {"summary": "a\N{LINE SEPARATOR}b\x85c"}
+        said = json.dumps(result, ensure_ascii=False)
+        item = {"type": "agent_message", "text": said}
+        line = json.dumps({"type": "item.completed", "item": item}, ensure_ascii=False)
+        stream = workers.Stream("codex").feed(line + "\n", 0)
+        self.assertEqual(stream.result, result)
+
+
+class GitHubTimeout(unittest.TestCase):
+    def test_a_read_that_hangs_is_a_github_error(self):
+        client = github.GitHub(config.DEFAULTS)
+        hung = subprocess.TimeoutExpired("x", 60)
+        with mock.patch.object(github.subprocess, "run", side_effect=hung):
+            for read in (lambda: client.read("x"), client.snapshot):
+                with self.assertRaises(github.GitHubError):
+                    read()
+
 
 class GitHubClient(unittest.TestCase):
     def setUp(self):
@@ -316,6 +335,61 @@ class Guards(Case):
             part = {**self.planned(key), "title": "Same"}
             goals.file_one(self.e, REPO, 1, part, f"part {key}", None)
         self.assertEqual(self.s.val("SELECT count(*) FROM job"), 2)
+
+    def goal(self, state):
+        self.e.sync()
+        gid = goals.create(self.e, REPO, "Build it", "cli", "owner")
+        self.s.update("goal", gid, state=state)
+        return gid
+
+    def test_gaps_without_a_list_do_not_finish_a_goal(self):
+        gid = self.goal("testing")
+        r = {"verdict": "gaps", "summary": "Export crashes", "issues": []}
+        goals.result(self.e, {"id": 1, "goal_id": gid, "role": "tester"}, r)
+        g = goals.goal_row(self.s, gid)
+        self.assertEqual((g["state"], g["ctx"].get("tries")), ("testing", 1))
+        self.assertEqual(self.events("goal_done"), [])
+
+    def test_a_plan_that_is_rejected_is_not_announced(self):
+        gid = self.goal("specifying")
+        part = self.planned("a")
+        r = {"summary": "s", "acceptance": [], "design": "d", "assumptions": []}
+        a = {"id": 1, "goal_id": gid, "role": "planner"}
+        sent = "SELECT count(*) FROM outbox"
+        goals.result(self.e, a, {**r, "issues": [{**part, "depends_on": ["a"]}]})
+        self.assertEqual(self.s.val(sent), 0)
+        goals.result(self.e, a, {**r, "issues": [part]})
+        self.assertEqual(self.s.val(sent), 1)
+
+    def test_a_command_with_a_wrong_id_says_so(self):
+        for cmd, args in (
+            ("stop_goal", {"goal": 99}),
+            ("park", {"job": 99}),
+            ("retry", {"job": 99}),
+            ("priority", {"job": 99, "priority": 1}),
+            ("seen", {"decision": 99}),
+            ("teach", {"decision": 99}),
+        ):
+            out = self.command(cmd, **args)
+            self.assertFalse(out["ok"], cmd)
+            self.assertRegex(out["text"], "^there is no (goal|job|question) 99$")
+        out = self.command("cap", provider="nobody", tokens=5)
+        self.assertEqual((out["ok"], out["text"]), (False, "unknown provider nobody"))
+
+    def test_without_slack_a_mac_notification_is_delivery(self):
+        outbox.slack, outbox.notice = self._slack, lambda text: True
+        did = self.s.ask("Which?", [{"label": "A", "action": "go"}], "A", "other", {})
+        self.s.send("q", "question", decision=did)
+        self.s.send("n", "notify", text="hello")
+        for _ in range(60):
+            outbox.deliver(self.e)
+            self.clock.t += 60
+        self.s.meta("last_tick", self.s.now())
+        self.assertEqual(self.waiting(), 0)
+        self.assertEqual(watch.problems(self.home, self.clock.t), [])
+
+    def waiting(self):
+        return self.s.val("SELECT count(*) FROM outbox WHERE confirmed_at IS NULL")
 
     def test_slack_that_hangs_or_is_missing_is_a_failed_send(self):
         self.cfg["slack_channel"] = "C1"

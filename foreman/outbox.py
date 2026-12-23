@@ -125,6 +125,7 @@ def deliver(e, limit=6):
     ):
         if m["target"] in GITHUB and not e.gh_ok():
             continue  # the pause began during this batch
+        e.beat()  # a hung Slack send takes a minute
         try:
             p = json.loads(m["payload_json"])
             ok = send(e, m, p)
@@ -166,15 +167,18 @@ def send(e, m, p):
     if t == "delete_branch":
         e.gh.delete_branch(p["repo"], p["branch"])
         return True
+    # With no Slack set up, a Mac notification is the delivery, not the fallback.
+    mac = not e.cfg["slack_channel"]
     if t == "notify":
-        return slack(e, p["text"]) or (m["tries"] >= 2 and notice(p["text"]))
+        return slack(e, p["text"]) or ((mac or m["tries"] >= 2) and notice(p["text"]))
     if t == "question":
         d = s.one("SELECT * FROM decision WHERE id=?", p["decision"])
         if d["answer"] is not None:
             return True
         if m["tries"] == 0:
             popup(e, d["id"])
-        if slack(e, question_text(e, d)) or d["delivered_at"]:
+        text = question_text(e, d)
+        if slack(e, text) or (mac and notice(text)) or d["delivered_at"]:
             s.update("decision", d["id"], delivered_at=d["delivered_at"] or s.now())
             return True
         return False

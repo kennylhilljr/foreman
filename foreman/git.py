@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 NAME = "openclaw-ops-assist[bot]"
@@ -21,9 +22,26 @@ class Conflict(GitError):
     pass
 
 
+class Unreachable(GitError):
+    """A fetch or push that failed on the way, so trying later can work."""
+
+
+NETWORK = re.compile(
+    r"could not resolve|unable to access|couldn't connect|connection|timed out|early eof|hung up|rpc failed"
+    r"|could not read from remote|returned error: 5\d\d|internal server error|ssl",
+    re.I,
+)
+
+
 class Repo:
+    POLL, LIMIT = (
+        30,
+        600,
+    )  # seconds between progress reports, and before a call is given up
+
     def __init__(self, cfg, gh, full_name, default):
         self.cfg, self.gh, self.name, self.default = cfg, gh, full_name, default
+        self.beat = getattr(gh, "beat", lambda: None)
         self.dir = Path(cfg["home"]) / "git" / (full_name.replace("/", "__") + ".git")
 
     def git(self, *args, token=None, env=None, check=True, data=None):
@@ -58,25 +76,50 @@ class Repo:
                 f'credential.helper=!f(){{ [ "$1" = get ] || exit 0; echo username=x-access-token; echo "password=$(cat /dev/fd/{fd})"; }}; f',
             ]
         e.update(env or {})
+        remote = next((a for a in ("fetch", "push") if a in args), None)
         try:
-            r = subprocess.run(
-                [self.cfg["bin"]["git"], *pre, *args],
-                capture_output=True,
-                text=True,
-                env=e,
-                input=data,
-                timeout=600,
-                errors="replace",
-                pass_fds=fds,
-            )
+            r = self.run([self.cfg["bin"]["git"], *pre, *args], e, data, fds)
+        except subprocess.TimeoutExpired:
+            kind = Unreachable if remote else GitError
+            raise kind(
+                f"git {remote or args[0]}: no answer in {self.LIMIT} s"
+            ) from None
         finally:
             for fd in fds:
                 os.close(fd)
         if check and r.returncode:
-            raise GitError(
-                f"git {args[0] if args else ''}: {(r.stderr or r.stdout).strip()[:400]}"
-            )
+            said = (r.stderr or r.stdout).strip()
+            kind = Unreachable if remote and NETWORK.search(said) else GitError
+            raise kind(f"git {remote or (args[0] if args else '')}: {said[:400]}")
         return r.stdout if check else r
+
+    def run(self, cmd, env, data, fds):
+        """Like subprocess.run, reporting progress while a slow command is still going."""
+        p = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            errors="replace",
+            pass_fds=fds,
+        )
+        end = time.monotonic() + self.LIMIT
+        with p:
+            try:
+                while True:
+                    try:
+                        out, err = p.communicate(data, timeout=self.POLL)
+                        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        data = None  # communicate keeps what is left to write
+                        if time.monotonic() >= end:
+                            raise
+                        self.beat()
+            except BaseException:
+                p.kill()
+                raise
 
     def m(self, *args, **kw):
         return self.git(f"--git-dir={self.dir}", *args, **kw)
@@ -197,8 +240,14 @@ class Repo:
             re.search(rf"^Reverts \S+#{number}\b", log, re.M)
         )
 
-    def delta(self, old, new):
-        return self.m("diff", "--no-ext-diff", "--no-textconv", old, new)
+    def delta(self, old, new, limit=400_000):
+        """What changed since old, leaving out what arrived from the default branch."""
+        base = self.m("merge-base", self.default, new).strip()
+        since = self.conflicted(old, base)[0]
+        out = self.m("diff", "--no-ext-diff", "--no-textconv", since, new)
+        if len(out) <= limit:
+            return out
+        return out[:limit] + "\n[diff cut here; read the files for the rest]\n"
 
     def patch_id(self, base, head):
         out = self.m(

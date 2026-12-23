@@ -1,9 +1,11 @@
 """The control loop. Code decides every transition; models only do the work inside an attempt."""
 
+import contextlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -12,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import budgets, goals, policy, prompts, workers
-from .git import Conflict, GitError, Repo, slug
+from .git import Conflict, GitError, Repo, Unreachable, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
@@ -29,17 +31,6 @@ OLD_BOT = {
     "bot:approved",
     "bot:in-progress",
 }
-MODEL_ROLES = (
-    "triage",
-    "builder",
-    "reviewer",
-    "decider",
-    "doctor",
-    "planner",
-    "tester",
-    "scout",
-    "canary",
-)
 
 
 class Engine:
@@ -52,6 +43,7 @@ class Engine:
         self.poll_at = {}
         self.repos = {}
         budgets.seed(store, cfg)
+        gh.beat = self.beat  # git calls report progress through it
 
     # ---------- the loop ----------
 
@@ -85,7 +77,12 @@ class Engine:
                     step=step.__name__,
                     error=f"{type(e).__name__}: {e}"[:500],
                 )
-        s.meta("last_tick", s.now())
+            self.beat()
+
+    def beat(self):
+        """Tell the watcher the loop is moving, without waiting for the tick to end."""
+        self.after_gap()
+        self.s.meta("last_tick", self.s.now())
 
     def gh_error(self, where, e):
         if getattr(e, "secret", None):
@@ -245,6 +242,8 @@ class Engine:
                     )
                 continue
             if job:
+                if job["state"] == "done":
+                    self.reopened(s.job(job["id"]), i)
                 if job["state"] in ("ready", "waiting", "parked"):
                     s.update("job", job["id"], title=i["title"], body=i["body"])
                 self.take(job["id"], repo, i, r, owned)
@@ -265,6 +264,13 @@ class Engine:
             s.event("job_new", jid, issue=i["number"])
             self.take(jid, repo, i, r, owned)
         if r["issue_count"] <= len(r["issues"]):
+            # Seen closed: if one of these shows up again, someone reopened it.
+            for job in s.all(
+                "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state='done'",
+                repo["id"],
+            ):
+                if job["issue_number"] not in seen:
+                    s.set_ctx(job["id"], closed=True)
             for job in s.all(
                 "SELECT * FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state IN "
                 "('ready','waiting','parked','needs_decision')",
@@ -277,6 +283,46 @@ class Engine:
                         (s.now(), job["id"]),
                     )
                     s.move(job["id"], "done", "the issue was closed on GitHub")
+
+    def reopened(self, job, issue):
+        """An open issue whose job is finished. Start over if it was closed in between, else tell the owner."""
+        s, jid = self.s, job["id"]
+        if not job["ctx"].get("closed"):
+            # GitHub closes a merged issue at once; one still open an hour later was not closed, or not for long.
+            if s.now() - job["state_since"] > 3600:
+                s.send(
+                    f"still-open-{jid}-{job['state_since']}",
+                    "notify",
+                    text=f"{job['full_name']} #{job['issue_number']} is still open although its job is finished. "
+                    "Close it, or close and reopen it to have it built again.",
+                )
+            return
+        # Sent messages are remembered by these keys, and the job is about to send them again. Renamed, not
+        # deleted: one still waiting to be sent has to go out.
+        for key in (f"claim-{jid}", f"pickup-{jid}", f"branch-{jid}"):
+            s.db.execute(
+                "UPDATE outbox SET idem_key=idem_key||'-'||? WHERE idem_key=?",
+                (s.now(), key),
+            )
+        note = "This issue was closed and then reopened, so the earlier work was not enough."
+        s.move(jid, "ready", "the issue was reopened")
+        s.update(
+            "job",
+            jid,
+            title=issue["title"],
+            body=issue["body"],
+            risk="normal",
+            fix_rounds=0,
+            pr_number=None,
+            head_sha=None,
+            # A new name, so nothing left over from the first round can collide with it.
+            branch=f"foreman/{job['issue_number']}-again-{s.now()}",
+            base_sha=None,
+            acceptance_json="[]",
+            files_json="[]",
+            ctx_json=json.dumps({"notes": note}),
+        )
+        shutil.rmtree(self.work_dir(jid), ignore_errors=True)
 
     def drop(self, job, labels):
         """Someone labeled an issue as not for Foreman after its job was made."""
@@ -498,13 +544,15 @@ class Engine:
             aid, workers.Stream(a["provider"] if a["provider"] == "codex" else "claude")
         )
         path = self.run_dir(aid) / "events.jsonl"
+        # Looked at before reading: a worker that exits during the read must not have its last line cut in two.
+        ended = (self.run_dir(aid) / "exit").exists()
         if not path.exists():
             return st, False
         with open(path, "rb") as f:
             f.seek(self.offsets.get(aid, 0))
             chunk = f.read()
         cut = chunk.rfind(b"\n") + 1
-        if (self.run_dir(aid) / "exit").exists():
+        if ended:
             cut = len(chunk)
         if not cut:
             return st, False
@@ -575,6 +623,7 @@ class Engine:
     def finished(self, a, st, rd):
         code_file = rd / "exit"
         s = self.s
+        sweep(a["pid"])
         self.save_session(a, st)
         s.update(
             "attempt",
@@ -653,7 +702,13 @@ class Engine:
                     error=f"{type(e).__name__}: {e}"[:500],
                 )
             # An outage is waited out. A refusal or a bug is tried five times, then handed to the owner.
-            if isinstance(e, (GitHubError, OSError)) and not refused:
+            if isinstance(e, (GitHubError, OSError, Unreachable)) and not refused:
+                if a["job_id"]:
+                    s.update(
+                        "job",
+                        a["job_id"],
+                        wait_reason=f"GitHub is not answering: {e}"[:500],
+                    )
                 return
             n = int(s.meta(f"apply:{aid}") or 0) + 1
             s.meta(f"apply:{aid}", n)
@@ -744,6 +799,9 @@ class Engine:
 
     def on_builder(self, job, a, r):
         s = self.s
+        # What a worker ever claimed stays claimed: a later round cannot lower the risk.
+        claimed = sorted({*job["ctx"].get("claimed", ()), *r["claimed_categories"]})
+        s.set_ctx(job["id"], claimed=claimed)
         if r["status"] == "needs_decision" and r["question"]:
             opts = [(o, "answer") for o in r["options"][:4]] or [
                 ("Go ahead", "answer"),
@@ -809,7 +867,7 @@ class Engine:
             sum(n for _, n in rows),
             self.repo_cfg(job["full_name"]).get("protected", ()),
             "high" if self.high_risk(job["full_name"]) else job["risk"],
-            r["claimed_categories"],
+            claimed,
         )
         said = [r["summary"], *(f"{c['choice']} {c['why']}" for c in r["choices"])]
         leak = self.new_secret(repo, sha, paths, said)
@@ -1105,14 +1163,17 @@ class Engine:
             evidence=evidence[:6000],
         )
 
+    def withdraw(self, job_id):
+        self.s.db.execute(
+            "UPDATE decision SET answer='withdrawn', decided_by='foreman', answered_at=? "
+            "WHERE job_id=? AND answer IS NULL",
+            (self.s.now(), job_id),
+        )
+
     def park(self, job, why):
         s = self.s
         s.set_ctx(job["id"], pending=None)
-        s.db.execute(
-            "UPDATE decision SET answer='withdrawn', decided_by='foreman', answered_at=? "
-            "WHERE job_id=? AND answer IS NULL",
-            (s.now(), job["id"]),
-        )
+        self.withdraw(job["id"])
         if job["ctx"].get("revert"):
             s.send(
                 f"revert-parked-{job['id']}",
@@ -1153,8 +1214,12 @@ class Engine:
         )
         if from_base and not job["pr_number"]:
             shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
-        # A job still in triage stays ready, so it cannot skip triage and have nothing to verify.
-        if job["state"] not in ("ready", "building", "fixing"):
+        # A question about the old attempt would be handed back in place of any new one.
+        self.withdraw(job["id"])
+        # A job never triaged has nothing to verify it with, so it goes back to triage.
+        if not job["acceptance"]:
+            s.move(job["id"], "ready", "triage first")
+        elif job["state"] not in ("ready", "building", "fixing"):
             s.move(
                 job["id"], "fixing" if job["pr_number"] else "building", "fresh builder"
             )
@@ -1351,8 +1416,6 @@ class Engine:
             )
             s.set_ctx(jid, revert=sha)
             s.event("job_new", jid, revert=sha)
-        elif d["goal_id"]:
-            goals.answered(self, d, act)
 
     # ---------- moving jobs forward ----------
 
@@ -1374,6 +1437,7 @@ class Engine:
             "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state IN ('verifying','reviewing','merging') "
             "AND enabled=1 ORDER BY job.priority, job.id"
         ):
+            self.beat()
             job = s.job(j["id"])
             if job["ctx"].get("pending") or self.working(job["id"]):
                 continue
@@ -1850,6 +1914,7 @@ class Engine:
         )
         rows.sort(key=lambda r: (order[r["state"]], r["priority"], r["id"]))
         for r in rows:
+            self.beat()
             job = s.job(r["id"])
             try:
                 why = self.try_start(job, busy)
@@ -1863,7 +1928,7 @@ class Engine:
                 KeyError,
                 BadMove,
             ) as e:
-                outage = isinstance(e, OSError)
+                outage = isinstance(e, (OSError, Unreachable))
                 if isinstance(e, GitHubError):
                     if e.retry_at:
                         raise  # GitHub asked everyone to pause
@@ -2012,7 +2077,11 @@ class Engine:
         s, ctx, repo = self.s, job["ctx"], self.repo(job)
         work = self.work_dir(job["id"])
         at = ctx.get("head") or job["base_sha"]
-        if not at or not repo.has(at):
+        # Until the builder has work in the folder, it starts from the default branch as it is now.
+        unstarted = not ctx.get("head") and (
+            job["state"] == "ready" or not work.exists()
+        )
+        if unstarted or not at or not repo.has(at):
             main = repo.fetch()
             branch = (
                 job["branch"]
@@ -2200,6 +2269,9 @@ class Engine:
                 repo.checkout(work, ctx["head"], job["branch"])
             self.s.set_ctx(job["id"], checkout=ctx["head"])
         rc = self.repo_cfg(job["full_name"])
+        if not job["acceptance"] + rc.get("checks", []):
+            self.park(job, "there is no command to verify this change with")
+            return None
         setup, offline = rc.get("setup"), []
         if setup is None:
             setup = []
@@ -2246,6 +2318,13 @@ class Engine:
             self.launch(
                 "canary", p["name"], "Reply with ok set to true. Do nothing else.", cwd
             )
+
+
+def sweep(pid):
+    """Kill whatever a finished worker left running, such as a server a test started."""
+    if pid:  # killpg(0) would be Foreman's own group
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
 
 
 def usable_triage(r):

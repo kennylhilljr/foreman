@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -61,7 +62,36 @@ def say(kind, **kw):
     print(json.dumps({"type": kind, **kw}), flush=True)
 
 
+def run(cmd, cwd, env, log, timeout):
+    """The exit code of one command. Whatever it started in the background ends with it."""
+    p = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        process_group=0,
+    )
+    try:
+        return p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return 124
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing is left
+
+
+def tail(log, chars=6000):
+    log.seek(max(0, log.seek(0, os.SEEK_END) - 4 * chars))
+    return log.read().decode(errors="replace")[-chars:]
+
+
 def main():
+    # Foreman stops a run with SIGTERM; leaving through run() also ends the command's own group.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     spec = json.loads(Path(sys.argv[1]).read_text())
     work, run_dir = Path(spec["work"]).resolve(), Path(sys.argv[1]).resolve().parent
     own = run_dir / "tmp"
@@ -79,6 +109,11 @@ def main():
         PYTHONDONTWRITEBYTECODE="1",
     )
     say("start")
+    if not spec["commands"]:
+        text = "There is no acceptance command to run."
+        none = {"command": "", "code": 1, "seconds": 0, "tail": text}
+        say("verify_result", ok=False, results=[none])
+        return
     stop = threading.Event()
 
     def beat():
@@ -100,27 +135,15 @@ def main():
                 *cmd,
             ]
         began = time.time()
-        with open(run_dir / "command.log", "w+") as log:
-            try:
-                code = subprocess.run(
-                    cmd,
-                    cwd=work,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    timeout=spec["timeout"],
-                    env=env,
-                ).returncode
-            except subprocess.TimeoutExpired:
-                code = 124
-            log.seek(0)
-            tail = log.read()[-6000:]
+        with open(run_dir / "command.log", "wb+") as log:
+            code = run(cmd, work, env, log, spec["timeout"])
+            end = tail(log)
         results.append(
             {
                 "command": command,
                 "code": code,
                 "seconds": round(time.time() - began),
-                "tail": tail,
+                "tail": end,
             }
         )
         say("command", command=command, code=code)

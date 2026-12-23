@@ -1,5 +1,6 @@
 """Spec section 16 and the ways a job can get lost: kills, crashes, limits, outages and hostile input."""
 
+import io
 import json
 import os
 import random
@@ -8,8 +9,8 @@ import time
 import unittest
 from unittest import mock
 
-from foreman import inbox, outbox, workers
-from foreman.git import GitError, Repo
+from foreman import budgets, inbox, outbox, watch, workers
+from foreman.git import GitError, Repo, Unreachable
 from foreman.github import GitHubError
 
 from .harness import BUILD, REPO, Case, git
@@ -720,6 +721,194 @@ class Reviewed(Fault):
         first, second = self.calls("builder")
         self.assertEqual((first["provider"], second["provider"]), ("codex", "codex"))
         self.assertEqual(second["argv"][-3:], ["resume", "t", "-"])
+
+
+class SecondReview(Fault):
+    """Faults found in the second code review."""
+
+    def test_a_claimed_risk_outlasts_a_fix_round(self):
+        n = self.issue()
+        self.plan("triage", {"result": {"acceptance": ["grep -q two src/a.txt"]}})
+        wrong = {
+            "files": {"src/a.txt": "wrong\n"},
+            "result": {"claimed_categories": ["migration"]},
+        }
+        self.plan("builder", wrong, BUILD)
+        self.until(self.state_is(n, "needs_decision", "done"))
+        self.assertEqual((self.job(n)["state"], self.gh.merges), ("needs_decision", []))
+
+    def retry_untriaged(self, n):
+        self.command("retry", job=self.job(n)["id"], switch=True)
+        self.assertEqual(self.job(n)["state"], "ready")
+        self.assertIsNone(self.question())
+
+    def test_retrying_a_waiting_job_does_not_skip_triage(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        for name in ("claude", "codex"):
+            budgets.open_breaker(self.s, name, self.clock.t + 9000, "out")
+        self.until(self.state_is(n, "waiting"))
+        self.retry_untriaged(n)
+        for name in ("claude", "codex"):
+            budgets.close_breaker(self.s, name)
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(self.calls()[0]["role"], "triage")
+
+    def test_retrying_a_triage_question_drops_it(self):
+        n = self.issue()
+        self.plan("triage", {"result": {"action": "ask", "question": "Which?"}})
+        self.command("teach", category="ambiguous", action="ask", repo="demo")
+        self.until(self.state_is(n, "needs_decision"))
+        self.retry_untriaged(n)
+
+    def test_nothing_to_verify_with_does_not_pass(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "building"))
+        self.s.update("job", self.job(n)["id"], acceptance_json="[]")
+        self.until(self.state_is(n, "parked", "done"))
+        self.assertEqual((self.job(n)["state"], self.gh.merges), ("parked", []))
+        self.assertIn("no command to verify", self.job(n)["wait_reason"])
+
+    def test_git_that_cannot_reach_github_is_waited_out(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        push, remote, tries = Repo.push, self.gh.remote, []
+
+        def cut_off(repo, *args):
+            tries.append(1)
+            if len(tries) <= 8:
+                self.gh.remote = lambda name: "http://127.0.0.1:1/x.git"
+            try:
+                return push(repo, *args)
+            finally:
+                self.gh.remote = remote
+
+        with mock.patch.object(Repo, "push", cut_off):
+            self.until(self.state_is(n, "done", "parked"), 90)
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertEqual(len(self.calls("builder")), 1)
+        self.assert_one_merge()
+
+    def slow_git(self):
+        script = self.tmp / "slow-git"
+        script.write_text(
+            '#!/bin/sh\ncase " $* " in *" fetch "*) sleep 1;; esac\nexec git "$@"\n'
+        )
+        script.chmod(0o755)
+        self.cfg["bin"] = {**self.cfg["bin"], "git": str(script)}
+
+    def test_a_slow_fetch_is_not_a_dead_loop(self):
+        self.slow_git()
+        self.s.meta("last_tick", self.s.now())
+        report, seen = self.gh.beat, []
+
+        def minutes_pass():
+            self.clock.t += 100
+            report()
+            seen.extend(watch.problems(self.home, self.clock.t))
+
+        self.gh.beat = minutes_pass
+        repo = Repo(self.cfg, self.gh, REPO, "main")
+        repo.POLL = 0.1
+        repo.fetch()
+        self.assertGreater(self.s.now() - int(self.s.meta("last_tick")), -1)
+        self.assertEqual((seen, self.clock.t > time.time() + 250), ([], True))
+        repo.LIMIT = 0.3
+        with self.assertRaises(Unreachable):
+            repo.fetch()
+
+    def test_slow_steps_are_not_a_dead_loop(self):
+        def slow():
+            self.clock.t += 200
+
+        seen = []
+        self.s.meta("last_tick", self.s.now())
+        self.e.commands = self.e.sync = slow
+        self.e.advance = lambda: seen.extend(watch.problems(self.home, self.clock.t))
+        self.e.tick()
+        self.assertEqual(seen, [])
+
+    def test_a_workers_leftover_processes_are_killed(self):
+        n = self.issue()
+        mark = self.tmp / "left"
+        start = f"sleep 30 >/dev/null 2>&1 & echo $! > {mark}"
+        self.plan("builder", {**BUILD, "shell": [start]})
+        self.until(self.state_is(n, "done"))
+        pid = int(mark.read_text())
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            self.pause_for()
+        os.kill(pid, signal.SIGKILL)
+        self.fail("the background process outlived its worker")
+
+    def finish_one(self):
+        n = self.issue()
+        issue = dict(self.gh.issues[(REPO, n)])
+        self.plan("builder", BUILD, {"files": {"src/a.txt": "three\n"}})
+        self.until(self.state_is(n, "done"))
+        return n, issue
+
+    def resync(self):
+        self.e.poll_at.pop("sync", None)
+        self.step()
+
+    def test_a_reopened_issue_is_built_again(self):
+        n, issue = self.finish_one()
+        self.resync()
+        self.gh.issues[(REPO, n)] = issue
+        self.resync()
+        self.until(lambda: len(self.gh.merges) == 2, 90)
+        self.assertEqual(self.gh.show(REPO, "src/a.txt"), "three")
+
+    def test_an_issue_never_seen_closed_is_reported_not_rebuilt(self):
+        n, issue = self.finish_one()
+        self.gh.issues[(REPO, n)] = issue
+        self.resync()
+        self.clock.t += 4000
+        self.resync()
+        self.step()
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertTrue(any("still open" in t for t in self.sent))
+
+    def test_a_follow_up_review_leaves_out_what_main_brought(self):
+        n = self.issue()
+        self.plan("builder", BUILD, {"files": {"src/a.txt": "both\n"}})
+        self.until(self.state_is(n, "reviewing"))
+        big = "UNRELATED\n" * 60_000
+        self.gh.commit(REPO, {"src/a.txt": "three\n", "src/big.txt": big})
+        self.until(self.state_is(n, "done"), 90)
+        second = self.calls("reviewer")[1]["prompt"]
+        self.assertIn("follow-up review", second)
+        self.assertIn("+both", second)
+        self.assertNotIn("UNRELATED", second)
+        repo = self.e.repos[REPO]
+        head = self.job(n)["ctx"]["head"]
+        self.assertIn("cut here", repo.delta(f"{head}~1", head, limit=20))
+
+    def test_a_worker_that_exits_during_a_read_keeps_its_last_line(self):
+        rd = self.e.run_dir(1)
+        rd.mkdir(parents=True)
+        line = json.dumps({"type": "result", "subtype": "success", "result": "{}"})
+        (rd / "events.jsonl").write_text(line[:10])
+        real = open
+
+        def read_then_finish(path, *args):
+            with real(path, *args) as f:
+                data = f.read()
+            with real(path, "a") as f:
+                f.write(line[10:] + "\n")
+            (rd / "exit").write_text("0")
+            return io.BytesIO(data)
+
+        a = {"id": 1, "provider": "claude"}
+        with mock.patch("foreman.engine.open", read_then_finish, create=True):
+            self.e.read_stream(a)
+        st, _ = self.e.read_stream(a)
+        self.assertEqual(st.result, {})
 
 
 class Commands(Fault):

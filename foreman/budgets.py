@@ -118,17 +118,3 @@ def next_reset(store):
         if p["open_until"]
     ]
     return min(opens + [now - now % DAY + DAY + 60])
-
-
-def anomaly(store, provider):
-    """True when today's use is over three times the average of the last seven active days."""
-    start = store.now() - store.now() % DAY
-    rows = store.all(
-        "SELECT sum(input_tokens+output_tokens) t FROM attempt WHERE provider=? AND started_at>=? "
-        "AND started_at<? GROUP BY started_at/86400",
-        provider,
-        start - 7 * DAY,
-        start,
-    )
-    past = [r["t"] for r in rows if r["t"]]
-    return len(past) >= 3 and used_today(store, provider) > 3 * sum(past) / len(past)

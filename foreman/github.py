@@ -30,6 +30,13 @@ class GitHubError(Exception):
         self.retry_at = retry_at
 
 
+def run(cmd, timeout):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GitHubError(f"GitHub did not answer in {timeout} s") from None
+
+
 def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
@@ -43,12 +50,7 @@ class GitHub:
     # ---------- reads ----------
 
     def read(self, path, *flags):
-        r = subprocess.run(
-            [self.cfg["bin"]["gh"], "api", "-X", "GET", path, *flags],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        r = run([self.cfg["bin"]["gh"], "api", "-X", "GET", path, *flags], 60)
         if r.returncode:
             raise GitHubError(
                 r.stderr.strip()[:300] or "gh failed",
@@ -58,7 +60,7 @@ class GitHub:
         return json.loads(r.stdout or "null")
 
     def snapshot(self):
-        r = subprocess.run(
+        r = run(
             [
                 self.cfg["bin"]["gh"],
                 "api",
@@ -68,9 +70,7 @@ class GitHub:
                 "-f",
                 "login=" + self.cfg["owner"],
             ],
-            capture_output=True,
-            text=True,
-            timeout=90,
+            90,
         )
         if r.returncode:
             raise GitHubError(

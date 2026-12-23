@@ -272,6 +272,15 @@ class Web(Case):
         self.assertIn("exit 0: echo [hidden]", out["text"])
         self.assertNotIn("ghp_", out["text"])
 
+    def test_log_keeps_an_event_with_a_unicode_line_break(self):
+        run = self.home / "runs" / "8"
+        run.mkdir(parents=True)
+        event = {"type": "command", "code": 0, "command": "a\N{LINE SEPARATOR}b"}
+        text = json.dumps(event, ensure_ascii=False)
+        (run / "events.jsonl").write_text(text, encoding="utf-8")
+        shown = self.get("/api/log/8")[1]["text"]
+        self.assertEqual(shown, "exit 0: a\N{LINE SEPARATOR}b")
+
     def test_answer_with_next_time_makes_a_rule(self):
         did = self.question()
         status, reply = self.post(

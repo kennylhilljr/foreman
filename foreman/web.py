@@ -381,7 +381,7 @@ def log_tail(cfg, aid):
         f.seek(max(0, path.stat().st_size - 400_000))
         text = f.read().decode(errors="replace")
     out = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         try:
             out.extend(readable(json.loads(line)))
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):

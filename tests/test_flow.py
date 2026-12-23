@@ -165,9 +165,7 @@ class Flow(Case):
         self.enable()
         same = {"result": {"files": ["src/a.txt"]}}
         self.plan("triage", same, same)
-        third = {"files": {"src/a.txt": "three\n"}}
-        # The second job's branch predates the first merge, so it has a conflict to resolve.
-        self.plan("builder", BUILD, third, third)
+        self.plan("builder", BUILD, {"files": {"src/a.txt": "three\n"}})
         seen = []
 
         def done():
@@ -183,6 +181,8 @@ class Flow(Case):
 
         self.until(done, 90)
         self.assertEqual(max(seen), 1)
+        # The second job was triaged before the first merged. It still starts from the newer main, with no conflict.
+        self.assertEqual(len(self.calls("builder")), 2)
 
     def test_work_owned_by_another_pull_request_is_left_alone(self):
         n = self.gh.issue(REPO, "Taken")

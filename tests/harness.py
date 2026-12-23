@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from foreman import config, daemon, inbox, outbox, rollout
 from foreman.engine import Engine
@@ -295,6 +296,10 @@ class Case(unittest.TestCase):
         )
         self.cfg["home"] = str(self.home)
         self.clock = Clock()
+        # A full disk on the machine running the tests must not stop the fake work.
+        roomy = mock.patch("foreman.engine.disk_low", return_value=False)
+        roomy.start()
+        self.addCleanup(roomy.stop)
         self.gh = FakeGitHub(self.tmp)
         self.gh.add_repo(REPO, {"src/a.txt": "one\n", "README.md": "demo\n"})
         self.sent = []

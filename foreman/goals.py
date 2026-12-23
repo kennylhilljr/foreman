@@ -1,7 +1,6 @@
 """Goals: from a short prompt or a full spec to issues, and a final check of the finished product."""
 
 import json
-import re
 
 from . import budgets, policy, prompts
 from .git import GitError, Repo
@@ -139,7 +138,7 @@ def result(e, a, r):
     if g["state"] in ("done", "parked"):
         return
     if a["role"] == "tester":
-        if r["verdict"] == "pass" or not r["issues"]:
+        if r["verdict"] == "pass":
             s.update("goal", g["id"], state="done", result=r["summary"])
             s.event("goal_done", goal=g["id"])
             s.send(
@@ -151,11 +150,18 @@ def result(e, a, r):
         if g["rounds"] >= 3:
             park(e, g, "still has gaps after three rounds: " + r["summary"][:400])
             return
+    elif not r["issues"]:
+        park(e, g, "the planner found nothing to build: " + r["summary"][:300])
+        return
+    bad = check_plan(r["issues"])
+    if not r["issues"]:
+        bad = "the tester reported gaps but listed none"
+    if bad:
+        failure(e, a, "bad_output", bad)
+        return
+    if a["role"] == "tester":
         s.update("goal", g["id"], rounds=g["rounds"] + 1)
     else:
-        if not r["issues"]:
-            park(e, g, "the planner found nothing to build: " + r["summary"][:300])
-            return
         set_ctx(
             s,
             g["id"],
@@ -175,10 +181,6 @@ def result(e, a, r):
             text=f"Plan for {g['full_name']}: {r['summary'][:400]}\n{lines}{extra}\n"
             f"Work starts now. To stop it: foreman stop-goal {g['id']}",
         )
-    bad = check_plan(r["issues"])
-    if bad:
-        failure(e, a, "bad_output", bad)
-        return
     set_ctx(s, g["id"], to_file=r["issues"], filed=None, tries=None)
     s.update("goal", g["id"], state="active")
 
@@ -350,10 +352,6 @@ def failure(e, a, cls, why):
     set_ctx(s, g["id"], tries=n, wake=s.now() + 60 * 5 ** min(n, 3))
     if n >= 4:
         park(e, g, f"{a['role']} failed {n} times: {str(why)[:300]}")
-
-
-def answered(e, d, act):
-    pass
 
 
 def stop(e, gid):
