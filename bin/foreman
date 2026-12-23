@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs Foreman from its checkout with a fixed Python, whatever the caller's PATH is.
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+PYTHONPATH="$root" exec "${FOREMAN_PYTHON:-/Library/Frameworks/Python.framework/Versions/3.13/bin/python3}" -m foreman.cli "$@"

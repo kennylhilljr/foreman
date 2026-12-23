@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.kennylhilljr.foremand</string>
+  <key>ProgramArguments</key>
+  <array><string>@PYTHON@</string><string>-m</string><string>foreman.cli</string><string>daemon</string></array>
+  <key>WorkingDirectory</key><string>@ROOT@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FOREMAN_HOME</key><string>@FOREMAN_HOME@</string>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>@FOREMAN_HOME@/logs/daemon.log</string>
+  <key>StandardErrorPath</key><string>@FOREMAN_HOME@/logs/daemon.log</string>
+</dict>
+</plist>

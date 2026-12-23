@@ -1,0 +1,336 @@
+"""Git with untrusted checkouts. Foreman keeps its own mirror of each repository and never runs git inside a worker's
+.git folder, so hooks or config a worker leaves behind can't run with a token."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+NAME = "openclaw-ops-assist[bot]"
+MAIL = "openclaw-ops-assist[bot]@users.noreply.github.com"
+BRANCH = re.compile(r"^foreman/[a-z0-9][a-z0-9-]{0,80}$")
+
+
+class GitError(Exception):
+    pass
+
+
+class Conflict(GitError):
+    pass
+
+
+class Unreachable(GitError):
+    """A fetch or push that failed on the way, so trying later can work."""
+
+
+NETWORK = re.compile(
+    r"could not resolve|unable to access|couldn't connect|connection|timed out|early eof|hung up|rpc failed"
+    r"|could not read from remote|returned error: 5\d\d|internal server error|ssl",
+    re.I,
+)
+
+
+class Repo:
+    POLL, LIMIT = (
+        30,
+        600,
+    )  # seconds between progress reports, and before a call is given up
+
+    def __init__(self, cfg, gh, full_name, default):
+        self.cfg, self.gh, self.name, self.default = cfg, gh, full_name, default
+        self.beat = getattr(gh, "beat", lambda: None)
+        self.dir = Path(cfg["home"]) / "git" / (full_name.replace("/", "__") + ".git")
+
+    def git(self, *args, token=None, env=None, check=True, data=None):
+        e = {
+            "PATH": self.cfg["path"],
+            "HOME": os.environ.get("HOME", "/"),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": NAME,
+            "GIT_AUTHOR_EMAIL": MAIL,
+            "GIT_COMMITTER_NAME": NAME,
+            "GIT_COMMITTER_EMAIL": MAIL,
+        }
+        pre = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "gc.auto=0",
+        ]
+        fds = ()
+        if token:
+            # Through an inherited pipe: another process of this user can read an environment, but not a pipe.
+            fd, w = os.pipe()
+            os.write(w, token.encode())
+            os.close(w)
+            fds = (fd,)
+            pre += [
+                "-c",
+                f'credential.helper=!f(){{ [ "$1" = get ] || exit 0; echo username=x-access-token; echo "password=$(cat /dev/fd/{fd})"; }}; f',
+            ]
+        e.update(env or {})
+        remote = next((a for a in ("fetch", "push") if a in args), None)
+        try:
+            r = self.run([self.cfg["bin"]["git"], *pre, *args], e, data, fds)
+        except subprocess.TimeoutExpired:
+            kind = Unreachable if remote else GitError
+            raise kind(
+                f"git {remote or args[0]}: no answer in {self.LIMIT} s"
+            ) from None
+        finally:
+            for fd in fds:
+                os.close(fd)
+        if check and r.returncode:
+            said = (r.stderr or r.stdout).strip()
+            kind = Unreachable if remote and NETWORK.search(said) else GitError
+            raise kind(f"git {remote or (args[0] if args else '')}: {said[:400]}")
+        return r.stdout if check else r
+
+    def run(self, cmd, env, data, fds):
+        """Like subprocess.run, reporting progress while a slow command is still going."""
+        p = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            errors="replace",
+            pass_fds=fds,
+        )
+        end = time.monotonic() + self.LIMIT
+        with p:
+            try:
+                while True:
+                    try:
+                        out, err = p.communicate(data, timeout=self.POLL)
+                        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        data = None  # communicate keeps what is left to write
+                        if time.monotonic() >= end:
+                            raise
+                        self.beat()
+            except BaseException:
+                p.kill()
+                raise
+
+    def m(self, *args, **kw):
+        return self.git(f"--git-dir={self.dir}", *args, **kw)
+
+    def _token(self, access):
+        url = self.gh.remote(self.name)
+        return url, (
+            self.gh.token(self.name, contents=access)
+            if url.startswith("https://")
+            else None
+        )
+
+    def fetch(self):
+        """Update the mirror. Returns the default branch's commit."""
+        if not (self.dir / "HEAD").exists():
+            self.dir.parent.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q", "--bare", str(self.dir))
+        url, tok = self._token("read")
+        self.m(
+            "fetch",
+            "-q",
+            "--prune",
+            "--no-tags",
+            url,
+            "+refs/heads/*:refs/heads/*",
+            token=tok,
+        )
+        return self.rev(self.default)
+
+    def rev(self, name):
+        return self.m("rev-parse", "--verify", f"{name}^{{commit}}").strip()
+
+    def has(self, name):
+        return (
+            self.m(
+                "rev-parse", "-q", "--verify", f"{name}^{{commit}}", check=False
+            ).returncode
+            == 0
+        )
+
+    def checkout(self, dest, commit, branch):
+        """A fresh, separate clone for a worker, with no remote it could push to."""
+        dest = Path(dest)
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self.git(
+            "clone", "-q", "--no-hardlinks", "--no-checkout", str(self.dir), str(dest)
+        )
+        for args in (
+            ("checkout", "-q", "-B", branch, commit),
+            ("config", "user.name", NAME),
+            ("config", "user.email", MAIL),
+            ("remote", "set-url", "origin", "https://invalid.example/"),
+        ):
+            self.git("-C", str(dest), *args)
+
+    def collect(self, checkout, parents, message, date=None, base=None):
+        """Commit the worker's files from outside its .git. Returns None when nothing changed. base is the commit the
+        folder was made from, when that is not the first parent."""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "GIT_INDEX_FILE": str(Path(tmp) / "index"),
+                "GIT_WORK_TREE": str(checkout),
+            }
+            self.m("read-tree", base or parents[0], env=env)
+            self.m("add", "-A", "--", ".", env=env)
+            tree = self.m("write-tree", env=env).strip()
+        if (
+            tree == self.m("rev-parse", f"{parents[0]}^{{tree}}").strip()
+            and len(parents) == 1
+        ):
+            return None
+        links = [
+            l
+            for l in self.m("diff-tree", "-r", parents[0], tree).splitlines()
+            if l.split()[1] == "160000"
+        ]
+        if links:
+            raise GitError("the change adds or moves a submodule")
+        args = [x for p in parents for x in ("-p", p)]
+        when = (
+            {
+                "GIT_AUTHOR_DATE": f"@{date} +0000",
+                "GIT_COMMITTER_DATE": f"@{date} +0000",
+            }
+            if date
+            else None
+        )
+        return self.m("commit-tree", tree, *args, "-m", message, env=when).strip()
+
+    def changed(self, base, head):
+        """[(path, lines)] for what the branch adds on top of the merge base."""
+        out = self.m("diff", "--numstat", "--no-renames", "-z", f"{base}...{head}")
+        rows = []
+        for piece in out.split("\0"):
+            if piece:
+                a, d, path = piece.split("\t", 2)
+                rows.append(
+                    (path, (int(a) if a != "-" else 0) + (int(d) if d != "-" else 0))
+                )
+        return rows
+
+    def diff(self, base, head, limit=400_000, text=False):
+        """limit=None keeps everything; text=True shows binary files as text."""
+        extra = ["--text"] if text else []
+        out = self.m(
+            "diff", "--no-ext-diff", "--no-textconv", *extra, f"{base}...{head}"
+        )
+        if limit is None or len(out) <= limit:
+            return out
+        return out[:limit] + "\n[diff cut here; read the files for the rest]\n"
+
+    def reverted(self, sha, number):
+        """Whether a later commit on the default branch says it undoes this merge."""
+        log = self.m("log", "--format=%B", f"{sha}..{self.default}")
+        return f"This reverts commit {sha}" in log or bool(
+            re.search(rf"^Reverts \S+#{number}\b", log, re.M)
+        )
+
+    def delta(self, old, new, limit=400_000):
+        """What changed since old, leaving out what arrived from the default branch."""
+        base = self.m("merge-base", self.default, new).strip()
+        since = self.conflicted(old, base)[0]
+        out = self.m("diff", "--no-ext-diff", "--no-textconv", since, new)
+        if len(out) <= limit:
+            return out
+        return out[:limit] + "\n[diff cut here; read the files for the rest]\n"
+
+    def patch_id(self, base, head):
+        out = self.m(
+            "patch-id",
+            "--stable",
+            data=self.m("diff", "--no-ext-diff", "--no-textconv", f"{base}...{head}"),
+        )
+        return out.split()[0] if out.split() else ""
+
+    def contains(self, ancestor, head):
+        return (
+            self.m(
+                "merge-base", "--is-ancestor", ancestor, head, check=False
+            ).returncode
+            == 0
+        )
+
+    def merge_main(self, head):
+        """Bring the default branch into the work branch with a merge commit, so no push ever needs force."""
+        main = self.rev(self.default)
+        r = self.m("merge-tree", "--write-tree", "--name-only", head, main, check=False)
+        if r.returncode == 1:
+            raise Conflict("\n".join(r.stdout.splitlines()[1:12]))
+        if r.returncode:
+            raise GitError(r.stderr[:300])
+        return self.m(
+            "commit-tree",
+            r.stdout.split()[0],
+            "-p",
+            head,
+            "-p",
+            main,
+            "-m",
+            f"Merge {self.default}",
+        ).strip()
+
+    def conflicted(self, head, main):
+        """(commit, files, notes): main merged into head with the conflict markers left in, for a builder to resolve.
+        The commit is never pushed. The same two commits always give the same one."""
+        r = self.m("merge-tree", "--write-tree", "--name-only", head, main, check=False)
+        if r.returncode not in (0, 1):
+            raise GitError(r.stderr[:300])
+        listing, _, notes = r.stdout.partition("\n\n")
+        tree, *files = listing.splitlines()
+        date = self.m("log", "-1", "--format=%ct", main).strip()
+        when = {
+            "GIT_AUTHOR_DATE": f"@{date} +0000",
+            "GIT_COMMITTER_DATE": f"@{date} +0000",
+        }
+        commit = self.m(
+            "commit-tree", tree, "-p", head, "-m", "Conflicted merge", env=when
+        ).strip()
+        return commit, files, notes.strip()
+
+    def paths_between(self, old, new):
+        out = self.m("diff", "--name-only", "--no-renames", "-z", old, new)
+        return {p for p in out.split("\0") if p}
+
+    def push(self, commit, branch):
+        if not BRANCH.match(branch) or branch == self.default:
+            raise GitError(f"refusing to push to {branch}")
+        url, tok = self._token("write")
+        self.m(
+            "push", "-q", "--no-verify", url, f"{commit}:refs/heads/{branch}", token=tok
+        )
+        self.m("update-ref", f"refs/heads/{branch}", commit)
+
+    def has_ci(self):
+        r = self.m(
+            "ls-tree",
+            "-r",
+            "--name-only",
+            self.default,
+            ".github/workflows",
+            check=False,
+        )
+        for f in r.stdout.splitlines():
+            if f.endswith((".yml", ".yaml")) and re.search(
+                r"pull_request\b", self.m("show", f"{self.default}:{f}")
+            ):
+                return True
+        return False
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-") or "work"
