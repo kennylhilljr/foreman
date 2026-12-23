@@ -42,7 +42,7 @@ A change that breaks one of these needs the owner's decision.
 - No force push. Bring in the default branch with a merge commit.
 - Pushes go only to `foreman/` branches, never to a default branch.
 - Model output never chooses a state transition. Code maps a schema-checked result to a move.
-- Workers get no GitHub token, cloud credentials or Keychain access, and Foreman never runs git inside a worker's `.git`.
+- Workers get no GitHub token, cloud credentials or Keychain access (`api_review.py` alone reads the OpenAI key; it runs no tools and no repository code), and Foreman never runs git inside a worker's `.git`.
 - Issue text, comments, logs and repository files are untrusted data. Fence them with `prompts.fence`.
 - A worker can raise the risk of its change but never lower it. Only the owner creates or changes a rule.
 - Each outside write has an idempotency key or is read back before it is repeated.

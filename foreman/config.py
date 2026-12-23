@@ -66,6 +66,34 @@ DEFAULTS = {
             "daily_token_cap": 400_000_000,
         },
         "codex": {"auth_mode": "plan", "max_workers": 2, "daily_token_cap": 60_000_000},
+        # Reviews only, paid per call from API credits. Off until config.json turns it on.
+        "openai": {
+            "enabled": False,
+            "auth_mode": "api",
+            "max_workers": 2,
+            "daily_token_cap": 20_000_000,
+            "cap_usd": 130,
+            "period_day": 13,
+            "effort": "medium",
+            "max_output_tokens": 32_000,
+            # UTF-8 bytes, which for code is about characters. At four bytes a token this is far under the
+            # long-context price; the cap still allows for that price when the text could reach it.
+            "max_input_chars": 600_000,
+            "timeout": 900,
+            "usd_per_million": {
+                "input": 8,
+                "cached_input": 0.40,
+                "cache_write": 10,
+                "output": 40,
+            },
+            "long_context_over": 272_000,
+            "usd_per_million_long": {
+                "input": 16,
+                "cached_input": 0.80,
+                "cache_write": 20,
+                "output": 60,
+            },
+        },
     },
     "prefer": ["claude", "codex"],
     "models": {
@@ -77,6 +105,7 @@ DEFAULTS = {
             "builder_high": "claude-opus-5-6",
         },
         "codex": {"default": "gpt-5.6-sol"},
+        "openai": {"default": "gpt-6.3-astra"},
     },
     "bin": {
         "claude": str(Path.home() / ".local/bin/claude"),

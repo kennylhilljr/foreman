@@ -62,7 +62,8 @@ def gate(e):
         short = sum(len(g["prompt"]) < 600 for g in done)
         failover = s.val(
             "SELECT count(*) FROM event a WHERE kind='breaker_open' AND at>=? AND EXISTS (SELECT 1 FROM attempt t WHERE "
-            "t.state='succeeded' AND t.provider NOT IN ('local', json_extract(a.data_json,'$.provider')) AND t.started_at "
+            "t.state='succeeded' AND t.provider NOT IN ('local','openai', json_extract(a.data_json,'$.provider')) "
+            "AND json_extract(a.data_json,'$.provider')!='openai' AND t.started_at "
             "BETWEEN a.at AND a.at+86400)",
             since,
         )

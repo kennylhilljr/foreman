@@ -198,8 +198,13 @@ def show(cfg, a):
         f"{ready} jobs ready, {len(st['repos'])} repositories, {sum(r['enabled'] for r in st['repos'])} run by Foreman."
     )
     for p in st["providers"]:
+        money = (
+            f", ${p['spent_usd']:.2f} of ${p['cap_usd']} this period"
+            if "cap_usd" in p
+            else ""
+        )
         print(
-            f"  {p['name']}: {p['breaker']}, {p['used'] / 1e6:.1f}M of {p['daily_token_cap'] / 1e6:.0f}M tokens today"
+            f"  {p['name']}: {p['breaker']}, {p['used'] / 1e6:.1f}M of {p['daily_token_cap'] / 1e6:.0f}M tokens today{money}"
         )
     return 0
 
