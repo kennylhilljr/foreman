@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -195,6 +196,11 @@ def codex_cmd(cfg, role, model, run_dir, session, resume, high=False):
     return cmd + (["resume", session, "-"] if resume else ["-"])
 
 
+def api_cmd(spec):
+    """The worker for a review through the OpenAI API. It holds no tools and reads no checkout."""
+    return [sys.executable, "-I", str(ROOT / "foreman" / "api_review.py"), str(spec)]
+
+
 def clean_env(cfg, extra=None):
     """A worker never sees tokens from this process."""
     keep = (
@@ -330,6 +336,8 @@ class Stream:
         self.last = ""
         self.models = set()
         self._seen = {}
+        # Only for the API worker: what it was billed for, and why it gave no result.
+        self.usage = self.kind = None
 
     def feed(self, text, now):
         for line in text.split("\n"):  # splitlines would also cut inside JSON strings
@@ -339,7 +347,8 @@ class Stream:
                 continue
             if isinstance(e, dict) and isinstance(e.get("type"), str):
                 self.events += 1
-                (self._claude if self.provider == "claude" else self._codex)(e, now)
+                read = {"claude": self._claude, "codex": self._codex}
+                read.get(self.provider, self._openai)(e, now)
         return self
 
     def _add(self, u):
@@ -386,6 +395,20 @@ class Stream:
                 self.result = e.get("structured_output")
                 if self.result is None:
                     self.result = parse_json(e.get("result"))
+
+    def _openai(self, e, now):
+        kind = e["type"]
+        if kind == "api.usage":
+            u = self.usage = e.get("usage") or {}
+            self.input = u.get("input_tokens") or 0
+            self.cached = (u.get("input_tokens_details") or {}).get(
+                "cached_tokens"
+            ) or 0
+            self.output = u.get("output_tokens") or 0
+        elif kind == "api.result":
+            self.result = e.get("result")
+        elif kind == "api.failed":
+            self.kind, self.failed = e.get("kind"), str(e.get("why"))[:500]
 
     def _codex(self, e, now):
         kind = e["type"]

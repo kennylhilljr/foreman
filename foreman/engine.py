@@ -20,6 +20,12 @@ from .store import ACTIVE, WORK, BadMove
 
 BACKOFF = (60, 300, 900)
 BROKE = "the default branch broke after a merge"
+CAN_READ = "You can read the repository in the current folder at the reviewed commit."
+SEES_ONLY = (
+    "You cannot open the repository or run anything. You see only what is in this message: the diff and, below it, "
+    "the full text of some files at the reviewed commit. Never say or imply that you checked anything else. Where a "
+    "finding would depend on code you cannot see, leave it out or say what you could not check in the summary."
+)
 ASKED = "an earlier question to you is still open on this issue"
 BUSY = "another bot may still be working on this"
 # Labels that keep Foreman off an issue. bot:no-code marks steps only the owner can take.
@@ -502,6 +508,8 @@ class Engine:
         env = workers.clean_env(self.cfg)
         if local:
             cmd = local(rd)
+        elif provider == budgets.API:
+            cmd = self.api_worker(aid, role, model, rd, prompt)
         elif provider == "claude":
             session = session or workers.new_session()
             cmd = workers.claude_cmd(self.cfg, role, model, session, resume, cwd)
@@ -518,6 +526,8 @@ class Engine:
         try:
             p = workers.spawn(cmd, cwd, rd, prompt, env)
         except OSError as e:
+            if provider == budgets.API:
+                budgets.settle(s, self.cfg, aid, {})
             if s.finish_attempt(aid, fence, "failed", "start", {"error": str(e)[:300]}):
                 self.failed(s.one("SELECT * FROM attempt WHERE id=?", aid), "start", e)
             return None
@@ -530,6 +540,77 @@ class Engine:
             s.set_ctx(job["id"], provider=provider)
         return aid
 
+    def api_worker(self, aid, role, model, rd, prompt):
+        """Count the call's worst case against the cap, then say what to send. No key goes through here."""
+        budgets.reserve(self.s, self.cfg, aid, prompt)
+        api = self.cfg["providers"][budgets.API]
+        rd.mkdir(parents=True, exist_ok=True)
+        spec = {
+            "model": model,
+            "effort": api["effort"],
+            "max_output_tokens": budgets.max_output(self.cfg),
+            "timeout": api["timeout"],
+            "schema": str(workers.schema(role)),
+        }
+        (rd / "api.json").write_text(json.dumps(spec))
+        return workers.api_cmd(rd / "api.json")
+
+    def api_review(self, job, repo, fields, diff):
+        """The whole input for a review by a model that cannot open the repository, or None to use another one."""
+        head = job["ctx"]["head"]
+        limit = self.cfg["providers"][budgets.API]["max_input_chars"]
+        paths = [p for p, _ in repo.changed(repo.default, head)]
+        files, left = {}, []
+        for path in dict.fromkeys(["AGENTS.md", "CLAUDE.md", *paths]):
+            r = repo.m("show", f"{head}:{path}", check=False)
+            if r.returncode:
+                continue  # deleted, or not in this repository
+            if "\0" in r.stdout:
+                left.append(path)
+            else:
+                files[path] = prompts.fence("file", f"{path}\n\n{r.stdout}")
+
+        def build():
+            parts = [
+                prompts.render(
+                    "reviewer",
+                    **fields,
+                    access=SEES_ONLY,
+                    diff=prompts.fence("diff", diff),
+                ),
+                "Full text of files at the reviewed commit follows.",
+                *files.values(),
+            ]
+            if left:
+                parts.append(
+                    "These files were left out, for size or because they are not text. You have not seen them in "
+                    "full:\n" + prompts.fence("left out", "\n".join(left))
+                )
+            return "\n\n".join(parts)
+
+        sizes = {p: len(t.encode()) for p, t in files.items()}
+        text = build()
+        while files and len(text.encode()) > limit:
+            over = len(text.encode()) - limit
+            while files and over > 0:
+                path = max(files, key=sizes.get)
+                over -= sizes[path]
+                del files[path]
+                left.append(path)
+            text = build()
+        # Only the kind of secret is recorded, never the text that matched.
+        secret = policy.leaked_secret(text)
+        if len(text.encode()) > limit:
+            why = "the diff is too large to send"
+        elif secret:
+            why = f"the text holds what looks like {secret}"
+        elif not budgets.room(self.s, self.cfg, text):
+            why = "this call could pass the spending cap"
+        else:
+            return text
+        self.s.event("api_skipped", job["id"], why=why)
+        return None
+
     def save_session(self, a, st):
         if a["role"] != "builder" or not a["job_id"] or not st.session:
             return
@@ -541,7 +622,10 @@ class Engine:
         """Feed only new, complete lines from the run's event file."""
         aid = a["id"]
         st = self.streams.setdefault(
-            aid, workers.Stream(a["provider"] if a["provider"] == "codex" else "claude")
+            aid,
+            workers.Stream(
+                a["provider"] if a["provider"] in ("codex", budgets.API) else "claude"
+            ),
         )
         path = self.run_dir(aid) / "events.jsonl"
         # Looked at before reading: a worker that exits during the read must not have its last line cut in two.
@@ -566,6 +650,8 @@ class Engine:
                     st.result = e
         else:
             st.feed(text, self.clock())
+            if st.usage is not None:
+                budgets.settle(self.s, self.cfg, aid, st.usage)
         return st, True
 
     def watch_attempts(self):
@@ -646,6 +732,8 @@ class Engine:
             state, cls = ("succeeded", None) if st.result else ("failed", "unknown")
         else:
             state, cls = workers.classify(st, code, err)
+            if a["provider"] == budgets.API and state == "failed":
+                cls = {"key": "auth", "credit": "quota"}.get(st.kind, st.kind or cls)
             if state == "succeeded" and not workers.check_shape(
                 st.result, json.loads(workers.schema(a["role"]).read_text())
             ):
@@ -1092,6 +1180,9 @@ class Engine:
     def failed(self, a, cls, why, until=None):
         s, now, p = self.s, self.s.now(), a["provider"]
         s.event("failure", a["job_id"], a["id"], error_class=cls, why=str(why)[:500])
+        if p == budgets.API:
+            self.api_failed(a, cls, str(why))
+            return
         if p != "local":
             if cls == "quota":
                 budgets.open_breaker(
@@ -1149,6 +1240,25 @@ class Engine:
             self.park(job, f"{cls}: {str(why)[:300]}")
         else:
             self.doctor(job, cls, str(why)[:3000])
+
+    def api_failed(self, a, cls, why):
+        """No verdict from the API. Another model reviews this commit at once, and nothing counts against the job."""
+        s, now, p = self.s, self.s.now(), a["provider"]
+        start, end = budgets.period(self.cfg["providers"][p]["period_day"], now)
+        if cls in ("auth", "quota"):
+            # Out of credit lasts until the period ends. A sign-in or setup problem is tried again in 6 hours.
+            budgets.open_breaker(s, p, end if cls == "quota" else now + 21600, why)
+            fix = " README.md shows how to add the key." if "Keychain" in why else ""
+            s.send(
+                f"openai-{cls}-{int(start)}",
+                "notify",
+                text=f"{why}. Claude or Codex will review until this is fixed. Run: foreman canary {p}.{fix}",
+            )
+        elif a["role"] == "canary":
+            budgets.open_breaker(s, p, now + 1800, f"canary failed: {cls}")
+        if a["job_id"]:
+            job = s.job(a["job_id"])
+            s.set_ctx(job["id"], no_api=job["ctx"].get("head"))
 
     def doctor(self, job, failure, evidence):
         n = job["ctx"].get("doctored", 0)
@@ -2055,6 +2165,7 @@ class Engine:
             avoid,
             ctx.get("provider") if role == "builder" else None,
             fixing,
+            api=ctx.get("no_api") != ctx.get("head"),
         )
         if (
             role == "builder"
@@ -2069,7 +2180,8 @@ class Engine:
             if all("busy" not in w and "canary" not in w for w in reasons.values()):
                 s.move(job["id"], "waiting", text, wake_at=budgets.next_reset(s))
             return text
-        self.start_model(job, role, provider)
+        if self.start_model(job, role, provider) is False:
+            return self.try_start(s.job(job["id"]), busy)  # choose again, at once
         return None
 
     def ensure_checkout(self, job):
@@ -2161,6 +2273,9 @@ class Engine:
                 )
         elif role == "reviewer":
             repo = self.repo(job)
+            # The API model cannot read on past a cut, so it gets the whole diff or none.
+            api = provider == budgets.API
+            limit = {"limit": sys.maxsize} if api else {}
             old = ctx.get("reviewed")
             if (
                 old
@@ -2179,22 +2294,27 @@ class Engine:
                     + prompts.fence("earlier findings", found)
                 )
                 diff, cap = (
-                    repo.delta(old, ctx["head"]),
+                    repo.delta(old, ctx["head"], **limit),
                     self.cfg["token_cap"]["rereview"],
                 )
             else:
                 scope, diff = (
                     "This is the first review. It covers the whole change.",
-                    repo.diff(repo.default, ctx["head"]),
+                    repo.diff(repo.default, ctx["head"], **limit),
                 )
-            text = prompts.render(
-                "reviewer",
-                repo=name,
-                title=title,
-                issue=issue,
-                scope=scope,
-                diff=prompts.fence("diff", diff),
-            )
+            fields = {"repo": name, "title": title, "issue": issue, "scope": scope}
+            if api:
+                text = self.api_review(job, repo, fields, diff)
+                if text is None:
+                    s.set_ctx(job["id"], no_api=ctx["head"])
+                    return False
+            else:
+                text = prompts.render(
+                    "reviewer",
+                    **fields,
+                    access=CAN_READ,
+                    diff=prompts.fence("diff", diff),
+                )
         elif role == "decider":
             d = s.one(
                 "SELECT * FROM decision WHERE job_id=? AND answer IS NULL ORDER BY id DESC",
@@ -2313,11 +2433,12 @@ class Engine:
                 p["name"],
             ):
                 continue
+            prompt = "Reply with ok set to true. Do nothing else."
+            if p["name"] == budgets.API and not budgets.room(s, self.cfg, prompt):
+                continue
             cwd = self.home / "work" / "canary"
             cwd.mkdir(parents=True, exist_ok=True)
-            self.launch(
-                "canary", p["name"], "Reply with ok set to true. Do nothing else.", cwd
-            )
+            self.launch("canary", p["name"], prompt, cwd)
 
 
 def sweep(pid):

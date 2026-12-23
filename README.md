@@ -94,6 +94,30 @@ foreman rollout
 
 `foreman canary claude` tests a provider after a sign-in or usage problem.
 
+## Reviews through the OpenAI API
+
+Foreman can have GPT-6.3 Astra review changes by calling the OpenAI Responses API, paid from API credits. It is off until you turn it on. It only reviews: it never writes code, plans or decides.
+
+Type this command, then copy the key, then press Return. It takes the key from the clipboard, so the key stays out of your shell history. Don't use the version of this command that asks for the key: it keeps only the first 128 characters, and these keys are longer.
+
+```sh
+printf 'add-generic-password -U -a foreman -s foreman-openai-api-key -w %s\n' "$(pbpaste)" | security -i
+```
+
+Then add this to `~/.foreman/config.json` and run `sh deploy/install.sh` again to restart:
+
+```json
+{"providers": {"openai": {"enabled": true}}}
+```
+
+To turn it off, set `enabled` to `false` and restart the same way.
+
+For each review OpenAI receives the issue text, the diff, and the full text at the reviewed commit of the changed files, `AGENTS.md` and `CLAUDE.md`, from any repository Foreman runs. Requests set `store` to false. Nothing is sent if the text matches a common key or token format. That check knows only those formats, so keep real secrets out of the repositories.
+
+Spending is capped at `cap_usd` (130) for each period from the 13th to the 13th (`period_day`). A large review can cost about $3 and most cost far less. A call counts at its worst case while it runs, and keeps that figure if its cost never comes back. `foreman status` shows the total. The cap counts only Foreman's own calls, so set a limit in your OpenAI account too.
+
+When the API cannot give a verdict (cap reached, no key, errors, refusal, a diff over `max_input_chars`), Claude or Codex reviews that commit as before. After a key, sign-in or credit problem, `foreman canary openai` tries it again.
+
 ## Phases and gates
 
 Foreman starts by only watching, and moves forward by itself when every check for the current phase passes. Moving forward turns on more repositories, so it can begin merging without another word from you. It sends a message each time. `foreman rollout` shows the current checks. `foreman rollout --advance` skips them.

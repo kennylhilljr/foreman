@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, inbox, policy, rollout
+from . import budgets, config, inbox, policy, rollout
 from .store import connect
 
 UI = Path(__file__).resolve().parent.parent / "ui"
@@ -257,6 +257,10 @@ def state(cfg):
                 "SELECT count(*) FROM attempt WHERE provider=? AND state IN ('starting','running')",
                 p["name"],
             )
+        for p in providers:
+            if p["name"] == budgets.API:
+                p["spent_usd"] = budgets.spent(r, cfg)
+                p["cap_usd"] = cfg["providers"][budgets.API]["cap_usd"]
         usage = r.all(
             "SELECT started_at/86400*86400 day, provider, role, full_name repo, sum(input_tokens+output_tokens) tokens, "
             "sum(cached_tokens) cached, count(*) runs FROM attempt LEFT JOIN job ON job.id=job_id LEFT JOIN repo ON repo.id=job.repo_id "

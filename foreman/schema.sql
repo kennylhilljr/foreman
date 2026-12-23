@@ -141,6 +141,13 @@ CREATE TABLE IF NOT EXISTS provider (
   daily_token_cap INTEGER NOT NULL
 );
 
+-- One row for each paid API call: its worst case until the real cost is known.
+CREATE TABLE IF NOT EXISTS api_spend (
+  attempt_id INTEGER PRIMARY KEY REFERENCES attempt(id),
+  at INTEGER NOT NULL,
+  usd REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS event (
   id INTEGER PRIMARY KEY,
   at INTEGER NOT NULL,
