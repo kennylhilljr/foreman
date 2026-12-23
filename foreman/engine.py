@@ -1765,7 +1765,13 @@ class Engine:
             return
         s.event("merge_try", job["id"], sha=ctx["head"])
         try:
-            sha = self.gh.merge(name, job["pr_number"], ctx["head"], job["title"])
+            sha = self.gh.merge(
+                name,
+                job["pr_number"],
+                ctx["head"],
+                job["title"],
+                self.merge_message(repo, ctx["head"]),
+            )
         except GitHubError as e:
             if e.status in (405, 409, 422):
                 n = ctx.get("merge_tries", 0) + 1
@@ -1837,6 +1843,21 @@ class Engine:
                     self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
                 )
                 self.broke_main(job, bad, before if before_state == "failure" else [])
+
+    def merge_message(self, repo, head):
+        """The branch's own commit messages with the owner as co-author, or None to leave the message to GitHub."""
+        if not self.cfg["co_author"]:
+            return None
+        said = repo.m(
+            "log",
+            "--no-merges",
+            "--reverse",
+            "--format=%b",
+            f"{repo.default}..{head}",
+        )
+        return (
+            f"{said.strip()[:6000]}\n\nCo-authored-by: {self.cfg['co_author']}".strip()
+        )
 
     def later_run(self, job):
         """For a merge whose own run was cut short: the first later commit on the default branch with a result."""
