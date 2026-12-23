@@ -11,6 +11,10 @@ quote() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 command="$HOME/.local/bin/foreman"
 
 if [ "${1:-}" != remove ]; then
+	"$python" -c 'import sys; sys.exit(sys.version_info < (3, 13))' || {
+		echo "$python is not Python 3.13 or newer. Set FOREMAN_PYTHON to one that is." >&2
+		exit 1
+	}
 	mkdir -p "$home/logs" "$agents"
 	chmod 700 "$home"
 	new="$home/app.new"

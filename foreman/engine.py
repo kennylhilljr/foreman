@@ -89,6 +89,11 @@ class Engine:
         """Tell the watcher the loop is moving, without waiting for the tick to end."""
         self.after_gap()
         self.s.meta("last_tick", self.s.now())
+        # A copy outside the database: the watcher cannot see the line above while a transaction is open.
+        with contextlib.suppress(OSError):
+            new = self.home / "state" / "beat.new"
+            new.write_text(str(self.s.now()))
+            os.replace(new, new.with_name("beat"))
 
     def gh_error(self, where, e):
         if getattr(e, "secret", None):
@@ -709,7 +714,7 @@ class Engine:
     def finished(self, a, st, rd):
         code_file = rd / "exit"
         s = self.s
-        sweep(a["pid"])
+        sweep(a["pid"], rd)
         self.save_session(a, st)
         s.update(
             "attempt",
@@ -940,6 +945,26 @@ class Engine:
                 + prompts.fence("files", "\n".join(lost)),
             )
             return
+        if not sha and ctx.get("open_review") and ctx["open_review"] == head:
+            # The builder disputes the review and changed nothing, so the reviewer decides.
+            rows = repo.changed(repo.default, head)
+            facts = policy.facts(
+                job["full_name"],
+                [p for p, _ in rows],
+                sum(n for _, n in rows),
+                self.repo_cfg(job["full_name"]).get("protected", ()),
+                "high" if self.high_risk(job["full_name"]) else job["risk"],
+                claimed,
+            )
+            s.set_ctx(
+                job["id"],
+                facts=facts,
+                dispute=r["summary"][:4000],
+                open_review=None,
+                feedback=None,
+            )
+            s.move(job["id"], "verifying", "the builder disputes the review")
+            return
         if not sha:
             self.doctor(
                 job,
@@ -1130,6 +1155,7 @@ class Engine:
             job["id"],
             reviewed=ctx["head"],
             reviewed_patch=repo.patch_id(repo.default, ctx["head"]),
+            dispute=None,
         )
         if block:
             self.fix(
@@ -1137,6 +1163,7 @@ class Engine:
                 "The reviewer found problems. Fix each one and add a test that shows it, or explain in summary why it "
                 "is wrong:\n" + prompts.fence("review", json.dumps(block, indent=1)),
             )
+            s.set_ctx(job["id"], open_review=ctx["head"])
         else:
             s.move(job["id"], "merging", "review passed")
 
@@ -1298,7 +1325,12 @@ class Engine:
         s = self.s
         rounds = job["fix_rounds"] + (1 if count else 0)
         s.update("job", job["id"], fix_rounds=rounds)
-        s.set_ctx(job["id"], feedback=feedback[:12000], keep_files=drop or None)
+        s.set_ctx(
+            job["id"],
+            feedback=feedback[:12000],
+            keep_files=drop or None,
+            open_review=None,
+        )
         if rounds > self.cfg["max_fix_rounds"]:
             if job["ctx"].get("fresh_used"):
                 self.park(job, "still failing after a fresh builder: " + feedback[:300])
@@ -1597,10 +1629,10 @@ class Engine:
             )
         elif state == "pending":
             return
-        elif state == "failure":
-            _, main_bad = self.gh.ci(job["full_name"], repo.rev(repo.default))
+        elif state in ("failure", "cancelled"):
+            main_state, main_bad = self.gh.ci(job["full_name"], repo.rev(repo.default))
             names = {n for n, _ in bad}
-            if names <= {n for n, _ in main_bad}:
+            if main_state == "failure" and names <= {n for n, _ in main_bad}:
                 s.move(
                     job["id"],
                     "waiting",
@@ -1704,7 +1736,7 @@ class Engine:
             return
         if f.get("risk") == "high":
             s.set_ctx(job["id"], approved_patch=repo.patch_id(main, ctx["head"]))
-        if self.gh.ci(name, ctx["head"])[0] in ("pending", "failure"):
+        if self.gh.ci(name, ctx["head"])[0] in ("pending", "failure", "cancelled"):
             s.move(job["id"], "verifying", "CI changed after the review")
             return
         s.event("merge_try", job["id"], sha=ctx["head"])
@@ -1770,15 +1802,40 @@ class Engine:
         ):
             job = s.job(j["id"])
             state, bad = self.gh.ci(job["full_name"], job["ctx"]["merge_sha"])
+            if state == "cancelled":
+                state, bad = self.later_run(job)
             if state == "success":
                 s.set_ctx(job["id"], watch_until=None)
             elif state == "failure":
                 # Read everything first: a failed read must leave the job watched.
-                before = self.gh.ci(
+                before_state, before = self.gh.ci(
                     job["full_name"],
                     self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
-                )[1]
-                self.broke_main(job, bad, before)
+                )
+                self.broke_main(job, bad, before if before_state == "failure" else [])
+
+    def later_run(self, job):
+        """For a merge whose own run was cut short: the first later commit on the default branch with a result."""
+        repo, sha = self.repo(job), job["ctx"]["merge_sha"]
+        repo.fetch()
+        later = repo.m(
+            "rev-list", "--reverse", "--first-parent", f"{sha}..{repo.default}"
+        )
+        for commit in later.split()[:20]:
+            state, bad = self.gh.ci(job["full_name"], commit)
+            if state == "pending":
+                break
+            if state == "success":
+                return state, bad
+            if state == "failure":
+                # A later merge of Foreman's own has its own watch, so this one is not blamed for it.
+                other = self.s.val(
+                    "SELECT 1 FROM job WHERE id!=? AND json_extract(ctx_json,'$.merge_sha')=?",
+                    job["id"],
+                    commit,
+                )
+                return ("success" if other else state), bad
+        return "pending", []
 
     def broke_main(self, job, bad, before):
         s = self.s
@@ -2293,6 +2350,12 @@ class Engine:
                     "This is a follow-up review. Check only that each earlier finding is fixed and that the new changes are correct.\n"
                     + prompts.fence("earlier findings", found)
                 )
+                if ctx.get("dispute"):
+                    scope += (
+                        "\nThe builder changed nothing and gives the answer below. Drop each finding it answers and "
+                        "keep the rest.\n"
+                        + prompts.fence("builder answer", ctx["dispute"])
+                    )
                 diff, cap = (
                     repo.delta(old, ctx["head"], **limit),
                     self.cfg["token_cap"]["rereview"],
@@ -2441,9 +2504,10 @@ class Engine:
             self.launch("canary", p["name"], prompt, cwd)
 
 
-def sweep(pid):
+def sweep(pid, run_dir):
     """Kill whatever a finished worker left running, such as a server a test started."""
-    if pid:  # killpg(0) would be Foreman's own group
+    # killpg(0) would be Foreman's own group, and a reused number would be somebody else's.
+    if pid and not workers.reused(pid, run_dir):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pid, signal.SIGKILL)
 

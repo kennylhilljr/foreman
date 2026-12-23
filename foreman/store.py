@@ -102,6 +102,12 @@ class Store:
         return r[0] if r else None
 
     def insert(self, table, **kw):
+        if table == "job" and "id" not in kw:
+            # A dropped job's id is never given out again: messages already sent are remembered by it.
+            used = self.val(
+                "SELECT max(n) FROM (SELECT max(id) n FROM job UNION ALL SELECT max(job_id) FROM event)"
+            )
+            kw["id"] = (used or 0) + 1
         cols = ",".join(kw)
         cur = self.db.execute(
             f"INSERT INTO {table} ({cols}) VALUES ({','.join('?' * len(kw))})",
@@ -180,7 +186,9 @@ class Store:
                     raise BadMove(
                         f"job {job_id}: needs_decision needs an open question"
                     )
-                self.set_ctx(job_id, resume_state=old)
+                # A waiting job already records where it was before it started to wait.
+                if old != "waiting":
+                    self.set_ctx(job_id, resume_state=old)
             self.update(
                 "job",
                 job_id,

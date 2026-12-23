@@ -356,6 +356,7 @@ def failure(e, a, cls, why):
 
 def stop(e, gid):
     s = e.s
+    kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
     for j in s.all(
         "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
     ):
@@ -363,17 +364,22 @@ def stop(e, gid):
     s.update("goal", gid, state="parked", result="stopped by the owner")
 
 
-def kill_job(e, job_id, why):
+def kill_attempts(e, column, key, why):
+    """Stop the live workers of one job or goal. The column is job_id or goal_id."""
     from . import workers
 
-    s = e.s
-    for a in s.all(
-        "SELECT * FROM attempt WHERE job_id=? AND state IN ('starting','running')",
-        job_id,
+    for a in e.s.all(
+        f"SELECT * FROM attempt WHERE {column}=? AND state IN ('starting','running')",
+        key,
     ):
         if workers.alive(a["pid"], e.run_dir(a["id"])):
             workers.kill(a["pid"])
-        s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
+        e.s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
+
+
+def kill_job(e, job_id, why):
+    s = e.s
+    kill_attempts(e, "job_id", job_id, why)
     job = s.job(job_id)
     if job["state"] not in ("parked", "done"):
         e.park(job, why)

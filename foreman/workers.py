@@ -254,9 +254,49 @@ def spawn(cmd, cwd, run_dir, prompt, env):
     return p
 
 
+def stale(run_dir):
+    """Whether the pid on file was written before this boot, so the number may now mean anything."""
+    try:
+        written = (run_dir / "pid").stat().st_mtime
+    except OSError:
+        return False
+    # Time since boot, counting sleep: that is CLOCK_MONOTONIC on macOS and CLOCK_BOOTTIME on Linux.
+    since_boot = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+    return written < time.time() - time.clock_gettime(since_boot)
+
+
+def reused(pid, run_dir):
+    """Whether this number now belongs to something other than the worker and what it left running."""
+    if stale(run_dir):
+        return True
+    try:
+        os.waitpid(pid, os.WNOHANG)  # reap our own finished worker first
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False  # the leader is gone; its group may still hold what it started
+    except PermissionError:
+        return True
+    return not is_worker(pid)
+
+
+def is_worker(pid):
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout
+    except (
+        OSError
+    ):  # ps itself may be blocked; the pid answers, so the worker counts as alive
+        return True
+    return "worker" in out or not out
+
+
 def alive(pid, run_dir):
     """Whether the worker's process group still runs. The run folder guards against a reused pid."""
-    if not pid or (run_dir / "exit").exists():
+    if not pid or (run_dir / "exit").exists() or stale(run_dir):
         return False
     try:
         done, _ = os.waitpid(pid, os.WNOHANG)
@@ -268,15 +308,7 @@ def alive(pid, run_dir):
         os.kill(pid, 0)
     except (ProcessLookupError, PermissionError):
         return False
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True
-        ).stdout
-    except (
-        OSError
-    ):  # ps itself may be blocked; the pid answers, so the worker counts as alive
-        return True
-    return "worker" in out or not out
+    return is_worker(pid)
 
 
 def kill(pid, grace=5):

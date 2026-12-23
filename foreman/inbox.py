@@ -45,7 +45,7 @@ def drain(e):
             continue
         try:
             run(e, json.loads(path.read_text()))
-        except sqlite3.Error:
+        except sqlite3.OperationalError:
             raise  # the database is the problem, so the file stays for the next tick
         except Exception as x:  # one bad file must not block every later command
             e.s.event("bad_command", file=path.name, error=str(x)[:200])
@@ -72,7 +72,11 @@ def run(e, m):
             "ok": False,
             "text": f"GitHub did not accept it, so nothing changed. Try again. {x}",
         }
-    except (KeyError, TypeError, ValueError, LookupError) as x:
+    except sqlite3.OperationalError:
+        raise  # the command stays and runs again
+    except (
+        Exception
+    ) as x:  # anything else drops the file, so the sender has to hear of it
         out = {
             "ok": False,
             "text": f"{type(x).__name__}: {x}"
