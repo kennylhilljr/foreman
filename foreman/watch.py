@@ -28,6 +28,11 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
             return r[0] if r else None
 
         tick = int(val("SELECT v FROM meta WHERE k='last_tick'") or 0)
+        # Progress made inside a long transaction shows up only here.
+        try:
+            tick = max(tick, int((Path(home) / "state" / "beat").read_text()))
+        except (OSError, ValueError):
+            pass
         # A daemon that just started has not finished a loop yet. The first boot since the last
         # loop counts, so one that keeps restarting is still reported.
         boot = val("SELECT min(at) FROM event WHERE kind='boot' AND at>?", tick)

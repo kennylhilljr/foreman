@@ -5,6 +5,8 @@ import json
 import os
 import random
 import signal
+import sqlite3
+import subprocess
 import time
 import unittest
 from unittest import mock
@@ -909,6 +911,215 @@ class SecondReview(Fault):
             self.e.read_stream(a)
         st, _ = self.e.read_stream(a)
         self.assertEqual(st.result, {})
+
+
+class ThirdReview(Fault):
+    """Faults found in the third review."""
+
+    def test_a_slow_push_inside_apply_is_not_a_dead_loop(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        push, seen = Repo.push, []
+
+        def slow(repo, *args):
+            for _ in range(3):
+                self.clock.t += 100
+                repo.beat()  # git reports this while it runs
+            seen.extend(watch.problems(self.home, self.clock.t))
+            return push(repo, *args)
+
+        with mock.patch.object(Repo, "push", slow):
+            self.until(self.state_is(n, "done"))
+        self.assertEqual(seen, [])
+
+    def test_a_command_the_database_refuses_is_dropped_with_a_reply(self):
+        self.enable()
+        bad = self.command("goal", repo="demo", text=None)
+        self.assertFalse(bad["ok"])
+        self.assertNotIn("picked this up", bad["text"])
+        self.assertTrue(self.command("pause")["ok"])
+        self.assertEqual(list((self.home / "inbox").glob("*.json")), [])
+
+    def test_every_dropped_command_gets_a_reply(self):
+        def git_fails(e, m):
+            raise GitError("no such commit")
+
+        def locked(e, m):
+            raise sqlite3.OperationalError("database is locked")
+
+        for reply in (
+            self.command("park", job=99999999999999999999),
+            self.patched(git_fails),
+        ):
+            self.assertFalse(reply["ok"])
+            self.assertNotIn("picked this up", reply["text"])
+        with self.assertRaises(sqlite3.OperationalError):
+            self.patched(locked)
+        self.assertEqual(len(list((self.home / "inbox").glob("*.json"))), 1)
+
+    def patched(self, handler):
+        with mock.patch.dict(inbox.HANDLERS, {"pause": handler}):
+            return self.command("pause")
+
+    def test_a_question_asked_while_waiting_can_be_answered(self):
+        n = self.issue()
+        ask = {"action": "ask", "question": "Which?", "category": "breaking_api"}
+        self.plan("triage", {"result": ask})
+        self.until(lambda: self.calls("triage"))
+        self.gh.prs[(REPO, 900)] = {
+            "number": 900,
+            "title": "By hand",
+            "body": f"Fixes #{n}",
+            "state": "open",
+            "merged": False,
+            "author": "someone",
+            "head": {"ref": "by-hand", "sha": self.gh.sha(REPO)},
+        }
+        self.e.poll_at.pop("sync", None)
+        self.step()
+        self.assertEqual(self.job(n)["state"], "needs_decision")
+        reply = self.command("answer", decision=self.question()["id"], label="Go ahead")
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(self.job(n)["state"], "ready")
+
+    def merge_then(self, ci):
+        merge = self.gh.merge
+
+        def merged(*args):
+            sha = merge(*args)
+            self.gh.checks[sha] = ci
+            return sha
+
+        self.gh.merge = merged
+
+    def paused(self):
+        return self.s.val("SELECT paused FROM repo WHERE full_name=?", REPO)
+
+    def cancelled_merge(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        self.merge_then("cancelled")
+        self.until(self.state_is(n, "done"))
+        for _ in range(4):
+            self.step(70)
+        self.assertIsNone(self.paused())
+        self.assertIsNotNone(self.job(n)["ctx"].get("watch_until"))
+        return n
+
+    def test_a_cancelled_run_is_judged_by_a_later_commit_that_passes(self):
+        n = self.cancelled_merge()
+        self.gh.commit(REPO, {"later.txt": "1\n"})
+        self.until(lambda: not self.job(n)["ctx"].get("watch_until"), 10)
+        self.assertIsNone(self.paused())
+
+    def test_a_cancelled_run_is_judged_by_a_later_commit_that_fails(self):
+        self.cancelled_merge()
+        later = self.gh.commit(REPO, {"later.txt": "1\n"})
+        self.gh.checks[later] = "failure"
+        self.until(self.paused, 10)
+
+    def test_a_later_merges_failure_is_left_to_its_own_watch(self):
+        n = self.cancelled_merge()
+        later = self.gh.commit(REPO, {"later.txt": "1\n"})
+        self.gh.checks[later] = "failure"
+        theirs = self.s.insert(
+            "job",
+            repo_id=self.job(n)["repo_id"],
+            title="The later merge",
+            risk="normal",
+            state="done",
+            state_since=self.s.now(),
+        )
+        self.s.set_ctx(theirs, merge_sha=later)
+        self.until(lambda: not self.job(n)["ctx"].get("watch_until"), 10)
+        self.assertIsNone(self.paused())
+
+    def test_a_disputing_builder_cannot_drop_a_risk_it_now_claims(self):
+        n = self.issue()
+        result = {"summary": "Fine as it is.", "claimed_categories": ["migration"]}
+        self.plan("builder", BUILD, {"result": result})
+        changes = {"verdict": "changes", "findings": [blocker()]}
+        self.plan("reviewer", {"result": changes}, {})
+        self.until(self.state_is(n, "needs_decision", "done", "parked"), 90)
+        self.assertEqual((self.job(n)["state"], self.gh.merges), ("needs_decision", []))
+
+    def test_cancelled_ci_on_a_pull_request_does_not_count_as_passed(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        self.gh.default_ci = "cancelled"
+        for _ in range(8):
+            self.step()
+        self.assertEqual(self.gh.merges, [])
+        self.assertNotEqual(self.job(n)["state"], "reviewing")
+
+    def test_a_disputed_finding_goes_back_to_the_reviewer(self):
+        n = self.issue()
+        why = "Nothing to change: two is what the issue asks for."
+        self.plan("builder", BUILD, {"result": {"summary": why}})
+        changes = {"verdict": "changes", "findings": [blocker()]}
+        self.plan("reviewer", {"result": changes}, {})
+        self.until(self.state_is(n, "done", "parked"), 90)
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertIn(why, self.calls("reviewer")[1]["prompt"])
+        self.assertEqual(self.calls("doctor"), [])
+
+    def test_a_new_job_never_takes_a_dropped_jobs_id(self):
+        n = self.issue()
+        self.command("pause")
+        self.step()
+        first = self.job(n)["id"]
+        self.gh.issues[(REPO, n)]["labels"].append("bot:stop")
+        self.resync()
+        self.assertIsNone(self.s.job(first))
+        self.boot()  # the database as it is on disk
+        m = self.gh.issue(REPO, "Another")
+        self.resync()
+        self.assertNotEqual(self.job(m)["id"], first)
+        self.assertIn(
+            m, [number for _, number, added in self.gh.labels if "foreman" in added]
+        )
+
+    def resync(self):
+        self.e.poll_at.pop("sync", None)
+        self.step()
+
+    def stranger(self, *argv):
+        p = subprocess.Popen(argv, start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def reused_pid(self, p, rebooted):
+        """The worker is gone and its number now belongs to someone else's process group."""
+        self.plan("builder", {"hang": 30})
+        a = self.running("builder")
+        workers.kill(a["pid"], grace=1)
+        if rebooted:
+            os.utime(self.e.run_dir(a["id"]) / "pid", (1000, 1000))
+        self.s.update("attempt", a["id"], pid=p.pid)
+        self.e.tick()
+        self.assertNotEqual(self.attempt(a)["state"], "running")
+        self.pause_for(0.3)
+        self.assertIsNone(p.poll(), "an unrelated process was killed")
+
+    def test_a_reused_pid_is_not_swept(self):
+        self.issue()
+        self.reused_pid(self.stranger("sleep", "30"), rebooted=False)
+
+    def test_a_pid_from_before_a_reboot_is_not_trusted(self):
+        self.issue()
+        # Its command happens to look like a worker's.
+        p = self.stranger("/bin/sh", "-c", "sleep 30; :", "worker")
+        self.reused_pid(p, rebooted=True)
+
+    def test_stopping_a_goal_stops_its_planner(self):
+        self.enable()
+        self.command("goal", repo="demo", text="Do a thing")
+        self.plan("planner", {"hang": 30})
+        a = self.running("planner")
+        self.assertTrue(self.command("stop_goal", goal=1)["ok"])
+        self.assertEqual(self.live(), [])
+        self.assertFalse(workers.alive(a["pid"], self.e.run_dir(a["id"])))
 
 
 class Commands(Fault):

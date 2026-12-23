@@ -141,7 +141,7 @@ class GitHub:
         return found[0] if found else None
 
     def ci(self, repo, sha):
-        """("none"|"pending"|"success"|"failure", names of failed checks) for a commit."""
+        """("none"|"pending"|"success"|"failure"|"cancelled", names of the failed or cancelled checks) for a commit."""
         runs = self.read(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")[
             "check_runs"
         ]
@@ -162,15 +162,24 @@ class GitHub:
         bad = [
             (n, u)
             for n, s, u in states
-            if s not in ("success", "neutral", "skipped", "pending", None)
+            if s
+            not in (
+                "success",
+                "neutral",
+                "skipped",
+                "pending",
+                "cancelled",
+                "stale",
+                None,
+            )
         ]
         if bad:
             return "failure", bad
-        return (
-            "pending"
-            if any(s in ("pending", None) for _, s, _ in states)
-            else "success"
-        ), []
+        if any(s in ("pending", None) for _, s, _ in states):
+            return "pending", []
+        # A run that was cut short says nothing about the code, and is no pass either.
+        cut = [(n, u) for n, s, u in states if s in ("cancelled", "stale")]
+        return ("cancelled", cut) if cut else ("success", [])
 
     def parent(self, repo, sha):
         return self.read(f"repos/{repo}/commits/{sha}")["parents"][0]["sha"]

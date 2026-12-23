@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -270,6 +271,64 @@ class GitHubClient(unittest.TestCase):
         self.gh.read = lambda path: pages.pop(0)
         files = self.gh.pr_files("me/demo", 1)
         self.assertEqual((len(files), files[-2:]), (102, ["new", "old"]))
+
+
+class Install(unittest.TestCase):
+    """deploy/install.sh with every command that touches the system replaced."""
+
+    def install(self, version):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tools = tmp / "tools"
+            tools.mkdir()
+            stubs = {
+                "launchctl": f'echo "$@" >> "{tmp}/launchctl.log"',
+                "plutil": "exit 0",
+                "python": f"""[ "$1" = -c ] || exit 1
+exec "{sys.executable}" -c "import sys; sys.version_info = {version}; $2\"""",
+            }
+            for name, body in stubs.items():
+                (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+                (tools / name).chmod(0o755)
+            script = Path(__file__).resolve().parent.parent / "deploy" / "install.sh"
+            r = subprocess.run(
+                ["/bin/sh", str(script)],
+                env={
+                    "HOME": str(tmp),
+                    "FOREMAN_HOME": str(tmp / "foreman"),
+                    "FOREMAN_PYTHON": str(tools / "python"),
+                    "PATH": f"{tools}:/usr/bin:/bin",
+                },
+                capture_output=True,
+                text=True,
+            )
+            touched = (tmp / "foreman").exists() or (tmp / "launchctl.log").exists()
+            return r.returncode, r.stderr, touched
+
+    def test_an_old_python_is_refused_before_anything_is_touched(self):
+        code, said, touched = self.install((3, 9, 6))
+        self.assertEqual((code != 0, touched), (True, False), said)
+        self.assertIn("FOREMAN_PYTHON", said)
+
+    def test_a_new_enough_python_installs(self):
+        code, said, touched = self.install((3, 13, 0))
+        self.assertEqual((code, touched), (0, True), said)
+
+
+class CheckConclusions(unittest.TestCase):
+    def ci(self, *conclusions):
+        gh = github.GitHub.__new__(github.GitHub)
+        runs = [
+            {"name": f"c{i}", "status": "completed", "conclusion": c}
+            for i, c in enumerate(conclusions)
+        ]
+        gh.read = lambda path: {"check_runs": runs, "statuses": []}
+        return gh.ci("me/demo", "abc")[0]
+
+    def test_cancelled_and_stale_are_not_failures(self):
+        self.assertEqual(self.ci("success", "cancelled"), "cancelled")
+        self.assertEqual(self.ci("stale"), "cancelled")
+        self.assertEqual(self.ci("cancelled", "failure"), "failure")
 
 
 class Guards(Case):
