@@ -195,14 +195,15 @@ class FakeGitHub:
         self.boom("create_pr_after")
         return self.n
 
-    def merge(self, repo, number, sha, title):
+    def merge(self, repo, number, sha, title, message=None):
         self.boom("merge")
         p = self.prs[(repo, number)]
         if p["head"]["ref"] and self.sha(repo, p["head"]["ref"]) != sha:
             raise GitHubError("Head branch was modified", 409)
         g = ["--git-dir", self.repos[repo]]
         tree = git(*g, "merge-tree", "--write-tree", "main", sha).split()[0]
-        new = git(*g, "commit-tree", tree, "-p", "main", "-m", f"{title} (#{number})")
+        text = f"{title} (#{number})" + (f"\n\n{message}" if message else "")
+        new = git(*g, "commit-tree", tree, "-p", "main", "-m", text)
         git(*g, "update-ref", "refs/heads/main", new)
         p.update(state="closed", merged=True, merge_commit_sha=new)
         self.merges.append((repo, number, sha))
