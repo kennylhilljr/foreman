@@ -248,6 +248,8 @@ class Messages(Quiet):
                 self.clock.t += 3600
                 if hour == 48:
                     self.assertIsNone(self.confirmed("d1"))
+                    stuck = watch.problems(self.home, self.s.now())
+                    self.assertFalse(any("writes to" in p for p in stuck), stuck)
             self.assertIsNotNone(self.confirmed("d1"))
             self.assertEqual(sum("gave up on a write" in t for t in self.sent), 1)
             # Turning the repository off ends it at once.

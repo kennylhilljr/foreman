@@ -150,6 +150,7 @@ def deliver(e, limit=6):
         if not e.owns():
             return  # another Mac took over during this batch
         e.beat()  # a hung Slack send takes a minute
+        p = {}
         try:
             p = json.loads(m["payload_json"])
             ok = send(e, m, p)
@@ -160,9 +161,14 @@ def deliver(e, limit=6):
                 e.gh_error("outbox", x)
             s.event("outbox_error", target=m["target"], error=str(x)[:200])
             ok = hopeless(x, m["tries"])
-            if forbidden(x):
+            refused = forbidden(x)
+            if bool(p.get("refused")) != refused:
+                # The owner hears of a refusal below, so the watcher does not count it as a fault.
+                p["refused"] = refused
+                s.update("outbox", m["id"], payload_json=json.dumps(p))
+            if refused:
                 on = s.val("SELECT enabled FROM repo WHERE full_name=?", p["repo"])
-                # A repository that was deleted or turned off has no repair to wait for.
+                # A repository that was turned off has no repair to wait for.
                 ok = on == 0 or m["tries"] >= REFUSED_TRIES
                 if ok:
                     s.send(
@@ -173,12 +179,13 @@ def deliver(e, limit=6):
                     )
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
-            elif forbidden(x) and m["tries"] == 5:
+            elif refused and m["tries"] == 5:
                 s.send(
                     f"refused-{p['repo']}-{s.now() // 86400}",
                     "notify",
                     text=f"GitHub keeps refusing to let me write to {p['repo']}. Check the App's permissions "
-                    f"there. I try again every hour for three days. {str(x)[:200]}",
+                    f"there, or disable the repository if it is gone. I try again every hour for three days. "
+                    f"{str(x)[:200]}",
                 )
         if ok:
             s.update("outbox", m["id"], confirmed_at=s.now())
