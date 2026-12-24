@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="title desc">
+  <title id="title">Foreman</title>
+  <desc id="desc">Turns issues and goals into reviewed, merged code. The flow runs from Issue to Build, Review and Merge.</desc>
+  <rect width="1280" height="320" rx="24" fill="#070b15"/>
+
+  <!-- The mark from ui/favicon.svg, scaled up from 16 units. A lighter edge keeps the navy square visible. -->
+  <g transform="translate(56 64) scale(6)">
+    <rect width="16" height="16" rx="4" fill="#0e1629" stroke="#131d36" stroke-width="0.5"/>
+    <circle cx="8" cy="8" r="4" fill="#2be08a"/>
+  </g>
+  <text x="180" y="142" fill="#eef3ff" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="80" font-weight="700">Foreman</text>
+  <g fill="#a9b8da" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="32">
+    <text x="56" y="218">Turns issues and goals into</text>
+    <text x="56" y="260">reviewed, merged code</text>
+  </g>
+
+  <rect x="616" y="56" width="608" height="208" rx="20" fill="#0e1629" stroke="#131d36" stroke-width="2"/>
+  <path d="M692 136H1148" stroke="#4a5af0" stroke-width="6"/>
+  <g fill="#131d36">
+    <circle cx="692" cy="136" r="40"/>
+    <circle cx="844" cy="136" r="40"/>
+    <circle cx="996" cy="136" r="40"/>
+    <circle cx="1148" cy="136" r="40"/>
+  </g>
+  <!-- Green circle: ready or finished. Amber rotated square: a worker is on it. -->
+  <circle cx="692" cy="136" r="20" fill="#2be08a"/>
+  <rect x="827" y="119" width="34" height="34" rx="5" transform="rotate(45 844 136)" fill="#ffb800"/>
+  <rect x="979" y="119" width="34" height="34" rx="5" transform="rotate(45 996 136)" fill="#ffb800"/>
+  <circle cx="1148" cy="136" r="20" fill="#2be08a"/>
+  <g fill="#eef3ff" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="30" text-anchor="middle">
+    <text x="692" y="220">Issue</text>
+    <text x="844" y="220">Build</text>
+    <text x="996" y="220">Review</text>
+    <text x="1148" y="220">Merge</text>
+  </g>
+</svg>

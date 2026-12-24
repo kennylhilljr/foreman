@@ -1,3 +1,5 @@
+![Foreman turns issues and goals into reviewed, merged code](docs/header.svg)
+
 # Foreman
 
 Foreman is a controller for autonomous coding on one Mac. It turns GitHub issues and your goals into jobs, starts headless Claude and Codex workers, runs the tests itself, has the other model review the change, and merges low and normal risk work. Anything else becomes a question for you.
