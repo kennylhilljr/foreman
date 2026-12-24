@@ -109,7 +109,7 @@ The owner made these in the design or since. They are Decided.
 | FR-9 | Where the product is a web app, the acceptance tester shall use it in a browser. | P2 | Decided | Not built | `workers.claude_cmd` gives the tester file tools and a shell only |
 | FR-10 | When a repository has no ready work, a weekly scout shall propose issues for it. | P3 | Decided | Not built | No such role in `prompts/` or `workers.schema` |
 | FR-11 | Where a goal is for a new product, the planner may have a private repository created for it. | P3 | Decided | Not built | `github.py` has no call that creates a repository |
-| FR-12 | When every parked job of a parked goal has later finished, Foreman shall resume the goal and run its final check. | P2 | Proposed | Not built | `inbox.do_retry` revives the job only, and `goals.start` skips parked goals |
+| FR-12 | When every parked job of a parked goal has later finished, Foreman shall resume the goal and run its final check. | P2 | Proposed | Built and tested | `goals.revive`; flow `test_a_parked_goal_resumes_when_its_parked_job_is_retried`, `test_a_goal_the_owner_stopped_stays_stopped` |
 
 ### Running the work
 
@@ -198,6 +198,7 @@ The owner made these in the design or since. They are Decided.
 | FR-68 | Before a default model or prompt changes, a replay suite shall run past issues through planning and review and compare cost and findings. | P2 | Decided | Not built | `tests/` holds no replay suite |
 | FR-69 | When the move to the Mac Studio starts, after the end of February 2027, Foreman shall run there in watching mode for 48 hours before it takes over. | P1 | Decided | Not built | The README has manual steps; it does not include the 48 hours |
 | FR-70 | When the owner runs `deploy/install.sh`, it shall install and start three services, and shall refuse a Python older than 3.13. | P1 | Proposed | Built and tested | units class `Install` |
+| FR-71 | When a job or goal has no live worker, Foreman shall kill any process still running in its folder whose parent has ended. | P2 | Proposed | Built and tested | `engine.leftovers`, every 15 minutes; faults `test_processes_a_finished_job_detached_are_killed`, on a Mac only |
 
 ## 8. Non-functional requirements
 
@@ -216,10 +217,10 @@ The owner made these in the design or since. They are Decided.
 
 | Kind | Built and tested | Built but untested | Partly built | Not built | Total |
 | --- | --- | --- | --- | --- | --- |
-| Functional | 43 | 10 | 9 | 8 | 70 |
+| Functional | 45 | 10 | 9 | 7 | 71 |
 | Must never happen | 8 | 1 | 1 | 0 | 10 |
 | Non-functional | 5 | 1 | 1 | 1 | 8 |
-| All | 56 | 12 | 11 | 9 | 88 |
+| All | 58 | 12 | 11 | 8 | 89 |
 
 The full suite, `python3 -m unittest`, ran on 24 December 2026 in a fresh clone on a Mac: 268 tests passed in 340 seconds and none was skipped. An earlier run in a restricted shell, which did not allow a local port, had 24 errors and 1 failure.
 
