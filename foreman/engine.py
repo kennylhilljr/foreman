@@ -190,9 +190,12 @@ class Engine:
         name = job["full_name"]
         repo = self.repos.get(name)
         if not repo or repo.default != job["default_branch"]:
-            repo = self.repos[name] = Repo(
-                self.cfg, self.gh, name, job["default_branch"]
-            )
+            repo = Repo(self.cfg, self.gh, name, job["default_branch"])
+            # After a rename the mirror lacks the new branch, or is missing under the new name. A fetch that fails
+            # leaves nothing behind here, so the next call tries again.
+            if not repo.has(repo.default):
+                repo.fetch()
+            self.repos[name] = repo
         return repo
 
     def high_risk(self, name):

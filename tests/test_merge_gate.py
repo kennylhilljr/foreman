@@ -2,10 +2,11 @@
 
 import re
 import unittest
+from unittest import mock
 
 from foreman import github, goals, policy, prompts
 from foreman.engine import short
-from foreman.git import Repo
+from foreman.git import Repo, Unreachable
 
 from .harness import BUILD, REPO, git
 from .test_faults import Fault, blocker
@@ -132,9 +133,19 @@ class SameChange(Base):
 
     def test_a_renamed_default_branch_is_picked_up(self):
         job = {"full_name": REPO, "default_branch": "main"}
-        self.assertEqual(self.e.repo(job).default, "main")
+        head, bare = self.gh.sha(REPO), self.gh.repos[REPO]
+        self.assertEqual(self.e.repo(job).rev("main"), head)
+        git("--git-dir", bare, "branch", "-m", "main", "trunk")
         renamed = {**job, "default_branch": "trunk"}
-        self.assertEqual(self.e.repo(renamed).default, "trunk")
+        # The mirror needs a fetch before it knows the new name, and a failed one is tried again.
+        with mock.patch.object(Repo, "fetch", side_effect=Unreachable("later")):
+            with self.assertRaises(Unreachable):
+                self.e.repo(renamed)
+        repo = self.e.repo(renamed)
+        self.assertEqual((repo.default, repo.rev(repo.default)), ("trunk", head))
+        with mock.patch.object(Repo, "fetch") as fetch:
+            self.e.repo(renamed)
+        fetch.assert_not_called()
 
     def test_a_conflicted_file_with_an_unusual_name_keeps_its_name(self):
         name, bare = "docs/résumé.md", self.gh.repos[REPO]
