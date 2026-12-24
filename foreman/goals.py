@@ -130,7 +130,10 @@ def start_one(e, g, busy):
         return
     repo = Repo(e.cfg, e.gh, g["full_name"], g["default_branch"])
     work = e.home / "work" / f"goal-{g['id']}"
-    repo.checkout(work, repo.fetch(), "foreman/goal")
+    main = repo.fetch()
+    if work.exists():
+        e.kill_orphans({work.name}.__contains__)
+    repo.checkout(work, main, "foreman/goal")
     request = prompts.fence("owner request", g["prompt"])
     if role == "planner":
         text = prompts.render(

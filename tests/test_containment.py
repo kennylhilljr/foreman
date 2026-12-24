@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from foreman import daemon, workers
+from foreman import daemon, goals, web, workers
 from foreman.engine import PIP_FILTER, PIP_OFFLINE, PIP_ONLINE, setup_steps
 from foreman.git import GitError, Repo
 from foreman.verify_run import profile
@@ -257,6 +257,12 @@ class Jobs(Case):
             [{"folder": "work/check-99-x"}, {"folder": f"work/job-{jid}"}],
         )
         self.assertEqual(looked.call_count, 1)
+        rows = self.s.all(
+            "SELECT job_id FROM event WHERE kind='stuck_folder' ORDER BY id"
+        )
+        self.assertEqual([r["job_id"] for r in rows], [None, jid])
+        shown = web.state(self.cfg)["health"]["errors"]
+        self.assertIn("stuck_folder", [r["kind"] for r in shown])
 
     def test_a_finished_jobs_folders_are_removed_even_when_locked_or_swapped(self):
         jid = self.done_job()
@@ -291,6 +297,39 @@ class Jobs(Case):
                 remove()
                 self.assertFalse(work.exists())
         self.assertEqual(seen, [(True, True), (True, True)])
+
+    def test_what_runs_in_a_folder_is_killed_before_a_new_checkout_replaces_it(self):
+        job, _ = self.built()
+        work, seen = self.e.work_dir(job["id"]), []
+        (work / "old").write_text("x")
+        self.s.set_ctx(job["id"], checkout="old", keep_files=None)
+
+        def looked(doomed):
+            seen.append((doomed(work.name), (work / "old").exists()))
+
+        with mock.patch.object(self.e, "kill_orphans", looked):
+            self.e.ensure_checkout(self.s.job(job["id"]))
+        self.assertEqual(seen, [(True, True)])
+        self.assertFalse((work / "old").exists())
+
+    def test_what_runs_in_a_goals_folder_is_killed_before_it_is_replaced(self):
+        self.enable()
+        self.assertTrue(self.command("goal", repo="demo", text="Add x")["ok"])
+        gid = self.s.val("SELECT id FROM goal")
+        work, seen = self.home / "work" / f"goal-{gid}", []
+        work.mkdir(parents=True)
+        (work / "old").write_text("x")
+
+        def looked(doomed):
+            seen.append((doomed(work.name), (work / "old").exists()))
+
+        with (
+            mock.patch.object(self.e, "kill_orphans", looked),
+            mock.patch.object(self.e, "launch"),
+        ):
+            goals.start_one(self.e, goals.goal_row(self.s, gid), False)
+        self.assertEqual(seen, [(True, True)])
+        self.assertFalse((work / "old").exists())
 
     def test_a_rebuild_removes_a_cache_with_a_locked_folder(self):
         locked = self.home / "cache" / "verify" / "5" / "locked"
@@ -333,6 +372,11 @@ class Jobs(Case):
         bad = {"command": "t", "code": 1, "tail": f"token {token}"}
         self.e.on_verify(job, None, {"ok": False, "results": [bad]})
         self.assertNotIn(token, self.job(self.number)["ctx"]["feedback"])
+        # The line that gives a key away is cut off, and the key itself is not.
+        head = "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+        bad["tail"] = head + "k3y\n" * 1200
+        self.e.on_verify(job, None, {"ok": False, "results": [bad]})
+        self.assertNotIn("k3y", self.job(self.number)["ctx"]["feedback"])
 
 
 class Folders(unittest.TestCase):

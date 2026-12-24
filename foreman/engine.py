@@ -708,7 +708,11 @@ class Engine:
         for d, key in found.items():
             if not remove_tree(d):
                 self.stuck.add(key)
-                self.s.event("stuck_folder", folder=str(d.relative_to(self.home)))
+                n = re.match(r"(?:job-|check-)?(\d+)", d.name)
+                job = n and self.s.val("SELECT id FROM job WHERE id=?", int(n[1]))
+                self.s.event(
+                    "stuck_folder", job, folder=str(d.relative_to(self.home))
+                )
 
     def kill_orphans(self, doomed):
         """Kill the detached processes in the folders under work whose name doomed() accepts."""
@@ -1440,8 +1444,9 @@ class Engine:
                 for step in earlier
                 for line in step
                 if line.startswith(("foreman setup:", "ERROR:"))
-            )[-2000:]
-        if policy.leaked_secret(f"{setup}\n{tail}"):
+            )
+        # Looked for before anything is cut, since a pattern needs the start of the secret.
+        if policy.leaked_secret(f"{setup}\n{bad['tail']}"):
             # It would go on to the builder's model provider.
             setup, tail = "", "(left out: it held what looks like a secret)"
         self.fix(
@@ -1452,7 +1457,7 @@ class Engine:
             + prompts.fence("test output", tail)
             + (
                 "\nThe setup before it did not install everything, which the change may not have caused:\n"
-                + prompts.fence("setup output", setup)
+                + prompts.fence("setup output", setup[-2000:])
                 if setup
                 else ""
             ),
@@ -2773,6 +2778,9 @@ class Engine:
         if not work.exists() or (
             ctx.get("checkout") != at and not ctx.get("keep_files")
         ):
+            if work.exists():
+                # The checkout replaces the folder, and then nothing says who was in it.
+                self.kill_orphans({work.name}.__contains__)
             repo.checkout(work, at, job["branch"])
             s.set_ctx(job["id"], checkout=at)
         return work
