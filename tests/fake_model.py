@@ -48,6 +48,11 @@ def main():
                         "argv": argv,
                         "prompt": prompt,
                         "env": sorted(os.environ),
+                        "caches": {
+                            k: v
+                            for k, v in os.environ.items()
+                            if k.startswith("npm_config_")
+                        },
                         "cwd": os.getcwd(),
                         "pid": os.getpid(),
                     }

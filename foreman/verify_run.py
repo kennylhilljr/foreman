@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from foreman.workers import TOOLCHAINS  # noqa: E402
+from foreman.workers import TOOLCHAINS, cache_env  # noqa: E402
 
 # Local services of the owner that a test has no business reaching: Foreman's page and the OpenClaw gateway.
 PRIVATE_PORTS = (8790, 18789)
@@ -102,10 +102,7 @@ def main():
         os.environ,
         CI="1",
         TMPDIR=str(own),
-        XDG_CACHE_HOME=str(cache),
-        npm_config_cache=str(cache / "npm"),
-        PIP_CACHE_DIR=str(cache / "pip"),
-        UV_CACHE_DIR=str(cache / "uv"),
+        **cache_env(cache),
         PYTHONDONTWRITEBYTECODE="1",
     )
     say("start")

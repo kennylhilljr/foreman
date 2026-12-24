@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import ssl
 import subprocess
 import time
@@ -180,6 +181,28 @@ class GitHub:
         # A run that was cut short says nothing about the code, and is no pass either.
         cut = [(n, u) for n, s, u in states if s in ("cancelled", "stale")]
         return ("cancelled", cut) if cut else ("success", [])
+
+    def rerun(self, repo, urls):
+        """Run again the Actions jobs that were cut short, given their check URLs. A run that is already going again
+        is left alone, so asking twice is safe. Returns how many runs were asked for."""
+        runs = {}
+        for url in urls:
+            m = re.search(r"/actions/runs/(\d+)/job/(\d+)", url or "")
+            if m:
+                runs.setdefault(m[1], []).append(m[2])
+        asked = 0
+        for run_id, jobs in runs.items():
+            if (
+                self.read(f"repos/{repo}/actions/runs/{run_id}")["status"]
+                != "completed"
+            ):
+                continue
+            # One job is run alone; with several, the whole run is the one request that covers them all.
+            what = f"jobs/{jobs[0]}" if len(jobs) == 1 else f"runs/{run_id}"
+            tok = self.token(repo, actions="write")
+            self._call("POST", f"/repos/{repo}/actions/{what}/rerun", tok)
+            asked += 1
+        return asked
 
     def parent(self, repo, sha):
         return self.read(f"repos/{repo}/commits/{sha}")["parents"][0]["sha"]
