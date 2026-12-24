@@ -1475,7 +1475,7 @@ class Stuck(Fault):
     def test_processes_a_finished_job_detached_are_killed(self):
         work = self.home / "work"
         n = self.issue()
-        self.plan("builder", BUILD)
+        self.plan("builder", {"hang": 60})
         self.running("builder")
         mine = f"job-{self.job(n)['id']}"
         start = (
