@@ -1,9 +1,11 @@
 """Git with untrusted checkouts. Foreman keeps its own mirror of each repository and never runs git inside a worker's
 .git folder, so hooks or config a worker leaves behind can't run with a token."""
 
+import contextlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -213,8 +215,8 @@ class Repo:
         for sub in subs:
             if replaced(Path(checkout), sub):
                 raise GitError(
-                    f"the change removes or replaces the submodule {sub!r}, which Foreman cannot commit. "
-                    "Put it back as an empty folder."
+                    f"the change removes, replaces or puts files in the submodule {sub!r}, which Foreman cannot "
+                    "commit. Make it an empty folder again."
                 )
         skip = [f":(exclude,literal){sub}" for sub in subs]
         with self.private() as tmp:
@@ -223,7 +225,10 @@ class Repo:
                 "GIT_WORK_TREE": str(checkout),
             }
             self.m("read-tree", start, env=env)
-            self.m("add", "-A", "--", ".", *skip, env=env)
+            added = self.m("add", "-A", "--", ".", *skip, env=env, check=False)
+            # git only warns about a folder it cannot open, and leaves out what is in it.
+            if added.returncode or "could not open directory" in added.stderr:
+                raise GitError(f"git add: {added.stderr.strip()[:400]}")
             tree = self.m("write-tree", env=env).strip()
         if (
             tree == self.m("rev-parse", f"{parents[0]}^{{tree}}").strip()
@@ -376,15 +381,40 @@ def clear_temps(home):
     for path in (Path(home) / "git").glob("tmp-*"):
         if path.name.endswith(".git"):
             continue  # the mirror of a repository whose owner's name starts with tmp-
-        if path.is_symlink() or not path.is_dir():
+        remove_tree(path)
+
+
+def remove_tree(path):
+    """Delete a folder that a worker or test could write to, or whatever was left in its place. A link goes, not what
+    it points to. Returns whether nothing is left."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_dir():
+        with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-        else:
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            unlock(path)  # a test can leave a folder it made read-only
             shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
+def unlock(folder):
+    """Give the owner back what deleting a tree needs on each folder in it. No link is followed."""
+    todo = [str(folder)]
+    while todo:
+        path = todo.pop()
+        with contextlib.suppress(OSError):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | stat.S_IRWXU)
+                with os.scandir(path) as entries:
+                    todo += [e.path for e in entries]
 
 
 def replaced(work, sub):
-    """Whether a submodule's folder is gone, or holds something that is not a submodule. An empty one is how every clone
-    starts. Only the file system is read: git in there would run the folder's own settings."""
+    """Whether a submodule's folder is gone or holds anything. An empty one is how every clone starts, and what is put
+    in it would not be committed. Only the file system is read: git in there would run the folder's own settings."""
     path = work
     try:
         for part in sub.split("/"):
@@ -397,7 +427,7 @@ def replaced(work, sub):
         raise GitError(
             f"the submodule folder {sub!r} cannot be read ({e.strerror}). Put it back as an empty folder."
         ) from None
-    return bool(names) and ".git" not in names
+    return bool(names)
 
 
 def slug(text):

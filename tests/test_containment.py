@@ -33,7 +33,9 @@ class Checkouts(Case):
             git("push", "-q", "origin", "main", cwd=tmp)
         return first
 
-    def test_git_never_runs_a_command_from_a_submodule_folder(self):
+    # As if a process filled the folder after it was looked at: git add has to keep out of it by itself.
+    @mock.patch("foreman.git.replaced", return_value=False)
+    def test_git_never_runs_a_command_from_a_submodule_folder(self, _):
         inner = self.with_submodule()
         repo, head = self.repo()
         work, marker = self.tmp / "work", self.tmp / "ran"
@@ -72,6 +74,31 @@ class Checkouts(Case):
         (work / "lib" / "code.py").write_text("x = 1\n")
         with self.assertRaisesRegex(GitError, "submodule 'lib'"):
             repo.collect(work, [head], "plain files")
+
+    def test_work_committed_inside_a_submodule_folder_is_not_dropped(self):
+        self.with_submodule()
+        repo, head = self.repo()
+        work = self.tmp / "work"
+        repo.checkout(work, head, "foreman/1-x")
+        git("init", "-q", work / "lib")
+        (work / "lib" / "code.py").write_text("x = 1\n")
+        git("add", "code.py", cwd=work / "lib")
+        git("commit", "-q", "-m", "inside", cwd=work / "lib")
+        (work / "src/a.txt").write_text("two\n")
+        with self.assertRaisesRegex(GitError, "submodule 'lib'.*empty folder"):
+            repo.collect(work, [head], "change")
+
+    def test_a_new_folder_that_cannot_be_read_is_not_left_out(self):
+        repo, head = self.repo()
+        work = self.tmp / "work"
+        repo.checkout(work, head, "foreman/1-x")
+        (work / "new").mkdir()
+        (work / "new" / "code.py").write_text("x = 1\n")
+        (work / "src/a.txt").write_text("two\n")
+        (work / "new").chmod(0)
+        self.addCleanup((work / "new").chmod, 0o755)
+        with self.assertRaisesRegex(GitError, "could not open directory"):
+            repo.collect(work, [head], "change")
 
     def test_a_submodule_folder_that_cannot_be_read_is_refused(self):
         self.with_submodule()
@@ -207,17 +234,72 @@ class Jobs(Case):
         self.assertFalse(clone.exists())
         self.assertEqual(outside.stat().st_mode & 0o777, 0o555, "a link was followed")
 
-    def test_a_test_clone_that_stays_is_recorded_once_and_left_alone(self):
-        clone = self.home / "work" / "check-99-x"
-        clone.mkdir(parents=True)
+    def done_job(self):
+        number = self.gh.issue(REPO, "A")
+        self.enable()
+        jid = self.job(number)["id"]
+        self.s.db.execute("UPDATE job SET state='done' WHERE id=?", (jid,))
+        return jid
+
+    def test_a_folder_that_stays_is_recorded_once_and_left_alone(self):
+        jid = self.done_job()
+        for folder in (self.e.work_dir(jid), self.home / "work" / "check-99-x"):
+            folder.mkdir(parents=True)
         with (
-            mock.patch("foreman.engine.shutil.rmtree"),
+            mock.patch("foreman.git.shutil.rmtree"),
             mock.patch.object(self.e, "kill_orphans") as looked,
         ):
             self.e.tidy()
             self.e.tidy()
-        self.assertEqual(self.events("stuck_folder"), [{"folder": "check-99-x"}])
+            self.e.drop_folders(jid)
+        self.assertEqual(
+            self.events("stuck_folder"),
+            [{"folder": "work/check-99-x"}, {"folder": f"work/job-{jid}"}],
+        )
         self.assertEqual(looked.call_count, 1)
+
+    def test_a_finished_jobs_folders_are_removed_even_when_locked_or_swapped(self):
+        jid = self.done_job()
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x")
+        work, cache = self.e.work_dir(jid), self.e.job_cache(jid)
+        for folder in (work, cache):
+            (folder / "locked").mkdir(parents=True)
+            (folder / "locked" / "f").write_text("x")
+            (folder / "locked").chmod(0o555)
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.tmp)])
+        swapped = self.e.verify_cache(jid)
+        swapped.parent.mkdir(parents=True)
+        swapped.symlink_to(outside)
+        self.e.tidy()
+        for folder in (work, cache, swapped):
+            self.assertFalse(os.path.lexists(folder), folder)
+        self.assertTrue((outside / "keep").exists())
+        self.assertEqual(self.events("stuck_folder"), [])
+
+    def test_what_runs_in_a_job_folder_is_killed_before_it_is_removed(self):
+        jid = self.done_job()
+        work, seen = self.e.work_dir(jid), []
+
+        def looked(doomed):
+            seen.append((doomed(work.name), work.exists()))
+
+        with mock.patch.object(self.e, "kill_orphans", looked):
+            for remove in (self.e.tidy, lambda: self.e.drop_folders(jid)):
+                work.mkdir(parents=True)
+                remove()
+                self.assertFalse(work.exists())
+        self.assertEqual(seen, [(True, True), (True, True)])
+
+    def test_a_rebuild_removes_a_cache_with_a_locked_folder(self):
+        locked = self.home / "cache" / "verify" / "5" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "f").write_text("x")
+        locked.chmod(0o555)
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.tmp)])
+        self.assertTrue(self.command("rebuild")["ok"])
+        self.assertFalse((self.home / "cache" / "verify").exists())
 
     def test_the_builder_hears_what_setup_could_not_install(self):
         job, _ = self.built()
@@ -345,6 +427,18 @@ class Leftovers(unittest.TestCase):
         self.assertEqual(list((self.home / "git").iterdir()), [self.mirror])
         self.assertTrue((self.outside / "keep").exists())
 
+    def test_a_start_removes_a_private_folder_with_a_locked_folder(self):
+        locked = self.left / "new"
+        locked.mkdir()
+        (locked / "f").write_text("x")
+        locked.chmod(0o555)
+        self.addCleanup(
+            subprocess.run, ["chmod", "-R", "u+w", str(self.home)], capture_output=True
+        )
+        with self.assertRaisesRegex(RuntimeError, "far enough"):
+            self.start()
+        self.assertFalse(self.left.exists())
+
     def test_a_second_daemon_removes_nothing(self):
         held = daemon.lock(self.home)
         self.addCleanup(held.close)
@@ -430,6 +524,30 @@ class Requirements(unittest.TestCase):
         self.assertEqual(rows, ["six==1.16.0", "pytest>=8", "rich"])
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
+
+    def test_a_bare_folder_name_after_e_is_a_local_project(self):
+        (self.dir / "mypkg").mkdir()
+        self.write(
+            "mypkg/pyproject.toml",
+            '[project]\nname = "mypkg"\ndependencies = ["six"]\n'
+            '[project.optional-dependencies]\ndev = ["pytest"]\n',
+        )
+        for line in (
+            "-e mypkg",
+            "-emypkg",
+            "--editable mypkg",
+            "--editable=mypkg",
+            "--edit mypkg",
+            '-e "mypkg"',
+            "-e file:mypkg",
+            "file:./mypkg",
+            "./mypkg --config-settings a=b",
+        ):
+            self.assertEqual(self.filtered(line + "\n")[0], ["six"], line)
+        for line in ("-e mypkg[dev]", '-e "mypkg"[dev]'):
+            self.assertEqual(self.filtered(line + "\n")[0], ["six", "pytest"], line)
+        # Without -e, a bare name is a package from the index, whatever folders there are.
+        self.assertEqual(self.filtered("mypkg\n")[0], ["mypkg"])
 
     def test_a_project_file_cannot_break_or_leave_the_filter(self):
         outside = tempfile.TemporaryDirectory()

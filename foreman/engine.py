@@ -9,7 +9,6 @@ import shutil
 import signal
 import socket
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import budgets, goals, marker, policy, prompts, rebuild, workers
-from .git import Conflict, GitError, Repo, Unreachable, slug
+from .git import Conflict, GitError, Repo, Unreachable, remove_tree, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
@@ -48,7 +47,9 @@ from pathlib import Path
 PLAIN = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[^@/\\:;]*)?(;[^@/\\]*)?", re.A)
 ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
 HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
-LOCAL = re.compile(r"(?:(?:-e|--editable)[= ]*)?([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
+LOCAL = re.compile(r"([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
+# pip also takes the long option cut short.
+EDITABLE = re.compile(r"(?:-e|--ed(?:itable|itabl|itab|ita|it|i)?(?=[= ]))[= ]*")
 plain, hashed, pins, indexes, local = [], [], [], [], []
 seen = set()
 require = False
@@ -151,8 +152,14 @@ def walk(path, constraint):
             # Never the whole line: an address can hold a password.
             what = re.split(r"[= ]", line)[0] if line.startswith("-") else "a requirement naming a file or address"
             print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)
-            here = None if constraint else LOCAL.fullmatch(line)
-            if here and (here[1].startswith(".") or "/" in here[1]):
+            edit = EDITABLE.match(line)
+            # Without the options after it, and the quotes pip would take off as a shell does.
+            target = re.split(r"\s+--", line[edit.end() :] if edit else line)[0]
+            target = re.sub(r"^([\"'])(.*?)\1", r"\2", target)
+            target, url = re.subn(r"^file:(?!//)", "", target)
+            here = None if constraint else LOCAL.fullmatch(target)
+            # After -e or file: a bare name is a folder. On its own it is a package from the index.
+            if here and (edit or url or here[1].startswith(".") or "/" in here[1]):
                 # pip reads such a path from the folder it runs in, not from the file's.
                 project(here[1], (here[2] or "").split(","), f"{path.name} line {number}")
 
@@ -213,7 +220,7 @@ class Engine:
         store.last_run = max((int(n) for n in runs if n.isdecimal()), default=0)
         self.host = socket.gethostname().split(".")[0]
         self.streams = {}
-        self.stuck = set()  # test clones that could not be deleted
+        self.stuck = set()  # folders that could not be deleted
         self.offsets = {}
         self.poll_at = {}
         self.repos = {}
@@ -682,22 +689,26 @@ class Engine:
         return self.home / "cache" / "verify" / str(job_id)
 
     def drop_checks(self, job_id):
-        self.remove_checks(list(self.home.glob(f"work/check-{job_id}-*")))
+        self.remove(self.home.glob(f"work/check-{job_id}-*"))
 
-    def remove_checks(self, folders):
-        """Delete test clones, after what still runs in them: once a folder is gone, nothing says who was in it. One
-        that cannot be deleted is recorded once and then left alone until the daemon starts again."""
-        folders = [d for d in folders if d.name not in self.stuck]
-        if folders:
-            self.kill_orphans({d.name for d in folders}.__contains__)
+    def remove(self, folders):
+        """Delete job folders, test clones and caches, after what still runs in those under work: once a folder is
+        gone, nothing says who was in it. One that cannot be deleted is recorded once and then left alone until the
+        daemon starts again."""
+        found = {}
         for d in folders:
-            shutil.rmtree(d, ignore_errors=True)
-            if os.path.lexists(d):
-                unlock(d)  # a test can leave a folder it made read-only
-                shutil.rmtree(d, ignore_errors=True)
-            if os.path.lexists(d):
-                self.stuck.add(d.name)
-                self.s.event("stuck_folder", folder=d.name)
+            with contextlib.suppress(FileNotFoundError):
+                # By inode too: a new folder under the same name is not the one that stayed.
+                key = (d, os.lstat(d).st_ino)
+                if key not in self.stuck:
+                    found[d] = key
+        running = {d.name for d in found if d.parent == self.home / "work"}
+        if running:
+            self.kill_orphans(running.__contains__)
+        for d, key in found.items():
+            if not remove_tree(d):
+                self.stuck.add(key)
+                self.s.event("stuck_folder", folder=str(d.relative_to(self.home)))
 
     def kill_orphans(self, doomed):
         """Kill the detached processes in the folders under work whose name doomed() accepts."""
@@ -721,9 +732,9 @@ class Engine:
             )
 
     def drop_folders(self, job_id):
-        self.drop_checks(job_id)
-        for d in (self.work_dir, self.job_cache, self.verify_cache):
-            shutil.rmtree(d(job_id), ignore_errors=True)
+        checks = self.home.glob(f"work/check-{job_id}-*")
+        own = (self.work_dir, self.job_cache, self.verify_cache)
+        self.remove([*checks, *(d(job_id) for d in own)])
 
     def tidy(self):
         """Remove a test clone once its run is over, and everything a finished job left, however either ended."""
@@ -733,18 +744,17 @@ class Engine:
         testing = {a["job_id"] for a in live if a["role"] == "verify"}
         done = {r["id"] for r in self.s.all("SELECT id FROM job WHERE state='done'")}
         done -= {a["job_id"] for a in live}
-        self.remove_checks(
-            [
-                d
-                for d in self.home.glob("work/check-*")
-                if int(d.name.split("-")[1]) not in testing
-            ]
-        )
+        folders = [
+            d
+            for d in self.home.glob("work/check-*")
+            if int(d.name.split("-")[1]) not in testing
+        ]
         for pattern in ("work/job-*", "cache/jobs/*", "cache/verify/*"):
             for d in self.home.glob(pattern):
                 n = d.name.removeprefix("job-")
                 if n.isdecimal() and int(n) in done:
-                    shutil.rmtree(d, ignore_errors=True)
+                    folders.append(d)
+        self.remove(folders)
 
     def launch(
         self,
@@ -1688,7 +1698,7 @@ class Engine:
         if from_base and not job["pr_number"]:
             # Forgotten first: a removal cut off halfway must not leave a folder that counts as checked out.
             s.set_ctx(job["id"], checkout=None)
-            shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
+            self.remove([self.work_dir(job["id"])])
         # A question about the old attempt would be handed back in place of any new one.
         self.withdraw(job["id"])
         # A job never triaged has nothing to verify it with, so it goes back to triage. One with a pull request was
@@ -2990,19 +3000,6 @@ class Engine:
             cwd = self.home / "work" / "canary"
             cwd.mkdir(parents=True, exist_ok=True)
             self.launch("canary", p["name"], prompt, cwd)
-
-
-def unlock(folder):
-    """Give the owner back what deleting a tree needs on each folder in it. No link is followed."""
-    todo = [str(folder)]
-    while todo:
-        path = todo.pop()
-        with contextlib.suppress(OSError):
-            mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode):
-                os.chmod(path, stat.S_IMODE(mode) | stat.S_IRWXU)
-                with os.scandir(path) as entries:
-                    todo += [e.path for e in entries]
 
 
 def setup_steps(work):
