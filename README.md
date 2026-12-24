@@ -1,3 +1,5 @@
+<img src="docs/assets/readme-header.svg" alt="A foreman robot with a checklist stands between a Claude worker and a Codex worker in hard hats. Foreman turns GitHub issues into merged code, with one model building and the other reviewing." width="100%">
+
 # Foreman
 
 Foreman is a controller for autonomous coding on one Mac. It turns GitHub issues and your goals into jobs, starts headless Claude and Codex workers, runs the tests itself, has the other model review the change, and merges low and normal risk work. Anything else becomes a question for you.

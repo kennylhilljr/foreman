@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 600" role="img" aria-labelledby="title desc">
+  <title id="title">Foreman turns GitHub issues into merged code</title>
+  <desc id="desc">A mint green foreman robot in a yellow hard hat holds a checklist on a glowing platform, between an orange Claude worker and a blue Codex worker. A card with a git merge symbol and diff bars floats behind them.</desc>
+
+  <defs>
+    <radialGradient id="sky" cx="0.66" cy="0.45" r="0.85">
+      <stop offset="0" stop-color="#16204A"/>
+      <stop offset="0.55" stop-color="#0B1131"/>
+      <stop offset="1" stop-color="#05081C"/>
+    </radialGradient>
+    <linearGradient id="wordmark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0.2" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#C9D3FF"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5FD3A4"/>
+      <stop offset="1" stop-color="#1B7F58"/>
+    </linearGradient>
+    <linearGradient id="codex" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7C8CFF"/>
+      <stop offset="1" stop-color="#3B3BF5"/>
+    </linearGradient>
+    <radialGradient id="glow-mint">
+      <stop offset="0" stop-color="#3DDC97" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#3DDC97" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-orange">
+      <stop offset="0" stop-color="#D97745" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#D97745" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-blue">
+      <stop offset="0" stop-color="#7C8CFF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#7C8CFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Origin is the middle of the brim. -->
+    <g id="hard-hat">
+      <path d="M-68 0 C-68 -82 68 -82 68 0 Z" fill="#FFB82E"/>
+      <path d="M-13 -60 Q0 -66 13 -60 L13 -4 L-13 -4 Z" fill="#D9901A"/>
+      <path d="M-52 -14 Q-48 -40 -28 -50" fill="none" stroke="#FFE0A0" stroke-width="6" stroke-linecap="round"/>
+      <rect x="-86" y="-7" width="172" height="15" rx="7.5" fill="#FFB82E"/>
+    </g>
+  </defs>
+
+  <g id="background">
+    <rect width="1600" height="600" fill="url(#sky)"/>
+    <g id="grid" fill="none" stroke="#8C9BEF" stroke-width="1" opacity="0.09">
+      <path d="M0 330H1600 M0 353H1600 M0 385H1600 M0 428H1600 M0 484H1600 M0 556H1600"/>
+      <path d="M620 330L0 544 M680 330L60 600 M740 330L330 600 M800 330L600 600 M860 330L870 600"/>
+      <path d="M920 330L1140 600 M980 330L1410 600 M1040 330L1600 573 M1100 330L1600 484"/>
+    </g>
+    <g id="stars" fill="#C9D3FF" opacity="0.6">
+      <path d="M40 60h4v4h-4z M236 92h3v3h-3z M470 46h4v4h-4z M560 130h3v3h-3z M668 58h3v3h-3z"/>
+      <path d="M704 232h4v4h-4z M1010 36h3v3h-3z M1262 30h4v4h-4z M1486 62h3v3h-3z M1544 250h4v4h-4z"/>
+      <path d="M130 520h3v3h-3z M520 548h4v4h-4z M1530 470h3v3h-3z M646 392h3v3h-3z"/>
+    </g>
+  </g>
+
+  <g id="trails" fill="none" stroke-width="3" stroke-linecap="round">
+    <path d="M880 90 C820 80 750 55 735 0" stroke="#D97745" opacity="0.8"/>
+    <path d="M1300 90 C1330 40 1420 30 1470 0" stroke="#7C8CFF" opacity="0.7"/>
+    <path d="M1390 180 C1470 190 1510 110 1600 100" stroke="#7C8CFF" opacity="0.8"/>
+    <path d="M1390 300 C1480 290 1520 380 1600 385" stroke="#D97745" opacity="0.8"/>
+    <path d="M820 370 C700 410 650 500 690 600" stroke="#7C8CFF" opacity="0.6"/>
+  </g>
+
+  <g id="glows">
+    <circle cx="850" cy="380" r="180" fill="url(#glow-orange)"/>
+    <circle cx="1330" cy="380" r="180" fill="url(#glow-blue)"/>
+    <circle cx="1090" cy="320" r="250" fill="url(#glow-mint)"/>
+  </g>
+
+  <g id="card">
+    <rect x="780" y="70" width="620" height="320" rx="28" fill="#1F2A5E" stroke="#8C9BEF" stroke-width="2"/>
+    <g id="merge-symbol" fill="none" stroke="#C9D3FF" stroke-width="8" stroke-linecap="round">
+      <path d="M835 130 V194 M835 130 C835 164 865 174 899 174"/>
+      <g fill="#1F2A5E">
+        <circle cx="835" cy="118" r="13"/>
+        <circle cx="835" cy="206" r="13"/>
+        <circle cx="912" cy="174" r="13"/>
+      </g>
+    </g>
+    <g id="diff-bars" fill="#3DDC97">
+      <rect x="1225" y="112" width="140" height="13" rx="6.5"/>
+      <rect x="1245" y="138" width="96" height="13" rx="6.5"/>
+      <rect x="1245" y="164" width="120" height="13" rx="6.5" fill="#FF5C6C"/>
+      <rect x="1245" y="190" width="72" height="13" rx="6.5"/>
+      <rect x="1225" y="216" width="112" height="13" rx="6.5"/>
+    </g>
+    <g id="card-check">
+      <circle cx="1398" cy="72" r="32" fill="#3DDC97"/>
+      <path d="M1383 72 L1394 83 L1414 61" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <g id="platform">
+    <ellipse cx="1090" cy="505" rx="440" ry="56" fill="#1F2A5E" opacity="0.75"/>
+    <ellipse cx="1090" cy="505" rx="440" ry="56" fill="none" stroke="#8C9BEF" stroke-width="12" opacity="0.2"/>
+    <ellipse cx="1090" cy="505" rx="440" ry="56" fill="none" stroke="#8C9BEF" stroke-width="3"/>
+    <ellipse cx="1090" cy="505" rx="360" ry="40" fill="none" stroke="#8C9BEF" stroke-width="1.5" opacity="0.4"/>
+  </g>
+
+  <g id="claude-worker">
+    <g id="claude-body" fill="#D97745">
+      <ellipse cx="822" cy="494" rx="27" ry="13"/>
+      <ellipse cx="878" cy="494" rx="27" ry="13"/>
+      <path d="M806 400 Q774 420 778 456 M894 400 Q926 420 922 456" fill="none" stroke="#D97745" stroke-width="22" stroke-linecap="round"/>
+      <circle cx="850" cy="428" r="62"/>
+      <circle cx="793" cy="320" r="17"/>
+      <circle cx="907" cy="320" r="17"/>
+      <circle cx="850" cy="320" r="58"/>
+    </g>
+    <ellipse cx="850" cy="325" rx="43" ry="36" fill="#FFF1DC"/>
+    <g id="claude-face" fill="#2A1B1A">
+      <circle cx="834" cy="317" r="6"/>
+      <circle cx="866" cy="317" r="6"/>
+      <path d="M834 336 Q850 350 866 336" fill="none" stroke="#2A1B1A" stroke-width="4" stroke-linecap="round"/>
+    </g>
+    <rect x="820" y="405" width="60" height="42" rx="12" fill="#FFF1DC"/>
+    <path d="M838 417 L829 426 L838 435 M862 417 L871 426 L862 435 M854 415 L846 437" fill="none" stroke="#8A3F1C" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <use href="#hard-hat" transform="translate(850 279) scale(0.76)"/>
+  </g>
+
+  <g id="codex-worker">
+    <g id="codex-body" fill="url(#codex)">
+      <rect x="1290" y="472" width="34" height="34" rx="6"/>
+      <rect x="1336" y="472" width="34" height="34" rx="6"/>
+      <rect x="1248" y="388" width="26" height="72" rx="7"/>
+      <rect x="1386" y="388" width="26" height="72" rx="7"/>
+      <rect x="1272" y="376" width="116" height="104" rx="14"/>
+      <rect x="1272" y="270" width="116" height="100" rx="14"/>
+    </g>
+    <rect x="1284" y="291" width="92" height="66" rx="9" fill="#0B1131"/>
+    <g id="codex-face" fill="#EEF3FF">
+      <rect x="1304" y="312" width="16" height="16" rx="2"/>
+      <rect x="1340" y="312" width="16" height="16" rx="2"/>
+    </g>
+    <rect x="1300" y="406" width="60" height="42" rx="6" fill="#0B1131"/>
+    <path d="M1318 418 L1309 427 L1318 436 M1342 418 L1351 427 L1342 436 M1334 416 L1326 438" fill="none" stroke="#EEF3FF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <use href="#hard-hat" transform="translate(1330 281) scale(0.76)"/>
+  </g>
+
+  <g id="foreman-robot">
+    <g id="robot-body" fill="url(#mint)">
+      <rect x="1034" y="440" width="40" height="62" rx="10"/>
+      <rect x="1106" y="440" width="40" height="62" rx="10"/>
+      <rect x="1020" y="490" width="62" height="26" rx="13"/>
+      <rect x="1098" y="490" width="62" height="26" rx="13"/>
+      <rect x="1068" y="286" width="44" height="30"/>
+      <rect x="1004" y="308" width="172" height="146" rx="36"/>
+      <rect x="1018" y="196" width="144" height="100" rx="34"/>
+    </g>
+    <rect x="1038" y="220" width="104" height="56" rx="24" fill="#0B1131"/>
+    <g id="robot-face" fill="#B9FFE0">
+      <circle cx="1068" cy="243" r="9"/>
+      <circle cx="1112" cy="243" r="9"/>
+      <path d="M1074 261 Q1090 271 1106 261" fill="none" stroke="#B9FFE0" stroke-width="4" stroke-linecap="round"/>
+    </g>
+    <circle cx="1048" cy="358" r="13" fill="#FFB82E"/>
+    <path d="M1010 340 Q968 376 990 430" fill="none" stroke="#35A77B" stroke-width="28" stroke-linecap="round"/>
+    <circle cx="991" cy="434" r="19" fill="#5FD3A4"/>
+    <g id="clipboard" transform="rotate(5 1140 395)">
+      <rect x="1094" y="340" width="92" height="116" rx="10" fill="#8A5A2B"/>
+      <rect x="1102" y="352" width="76" height="96" rx="4" fill="#FFF8E8"/>
+      <rect x="1120" y="333" width="40" height="18" rx="5" fill="#C9D3FF"/>
+      <path d="M1110 373l5 5 9-10 M1110 398l5 5 9-10 M1110 423l5 5 9-10" fill="none" stroke="#1B7F58" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M1132 374h36 M1132 399h28 M1132 424h34" stroke="#59618C" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <path d="M1170 340 Q1218 372 1188 412" fill="none" stroke="#35A77B" stroke-width="28" stroke-linecap="round"/>
+    <circle cx="1184" cy="415" r="19" fill="#5FD3A4"/>
+    <use href="#hard-hat" transform="translate(1090 210)"/>
+  </g>
+
+  <g id="text-column" font-family="Inter, Helvetica Neue, Arial, sans-serif">
+    <text x="64" y="242" font-size="118" font-weight="bold" fill="url(#wordmark)">Foreman</text>
+    <text x="66" y="311" font-size="29" fill="#EEF3FF">Turns GitHub issues into merged code</text>
+    <text x="66" y="354" font-size="25" fill="#9FA8DA">One model builds, the other reviews</text>
+    <g id="pills" font-size="18" font-weight="600" text-anchor="middle">
+      <g fill="none" stroke-width="1.5">
+        <rect x="64" y="392" width="174" height="44" rx="22" stroke="#3DDC97"/>
+        <rect x="250" y="392" width="136" height="44" rx="22" stroke="#7C8CFF"/>
+        <rect x="398" y="392" width="180" height="44" rx="22" stroke="#FFB82E"/>
+      </g>
+      <text x="151" y="420" fill="#3DDC97">Issue to merge</text>
+      <text x="318" y="420" fill="#7C8CFF">Tests first</text>
+      <text x="488" y="420" fill="#FFB82E">Claude + Codex</text>
+    </g>
+  </g>
+</svg>
