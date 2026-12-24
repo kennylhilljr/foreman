@@ -119,12 +119,12 @@ GITHUB = ("claim", "comment", "pickup", "delete_branch")
 
 
 def hopeless(x, tries):
-    """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it."""
+    """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it.
+    A 403 is left out: the owner can repair a missing permission, and then the message still has to go out."""
     if not isinstance(x, GitHubError):
         return False
-    # A 403 that asks for a pause is a rate limit, and clears by itself.
     return bool(getattr(x, "secret", None)) or (
-        x.status in (403, 404, 410, 422) and not x.retry_at and tries >= 5
+        x.status in (404, 410, 422) and not x.retry_at and tries >= 5
     )
 
 
@@ -154,13 +154,18 @@ def deliver(e, limit=6):
             ok = hopeless(x, m["tries"])
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
-                if getattr(x, "status", 0) == 403:
-                    s.send(
-                        f"refused-{p['repo']}-{s.now() // 86400}",
-                        "notify",
-                        text=f"GitHub keeps refusing to let me write to {p['repo']}, so I gave up on a "
-                        f"{m['target'].replace('_', ' ')}. Check the App's permissions there. {str(x)[:200]}",
-                    )
+            elif (
+                isinstance(x, GitHubError)
+                and x.status == 403
+                and not x.retry_at  # a rate limit clears by itself
+                and m["tries"] == 5
+            ):
+                s.send(
+                    f"refused-{p['repo']}-{s.now() // 86400}",
+                    "notify",
+                    text=f"GitHub keeps refusing to let me write to {p['repo']}. Check the App's permissions "
+                    f"there. I try again every hour, so nothing is lost. {str(x)[:200]}",
+                )
         if ok:
             s.update("outbox", m["id"], confirmed_at=s.now())
         else:

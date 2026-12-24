@@ -181,19 +181,32 @@ class Messages(Quiet):
         outbox.daily(self.e)
         self.assertIn("1 merged", self.queued("daily-%")[0])
 
-    def test_a_write_github_refuses_is_dropped_and_reported(self):
-        self.gh.fail["comment"] = [GitHubError("not accessible", 403)] * 20
+    def refuse(self, status):
+        """Twelve hours of refusals of one comment. Returns what the owner was told about them."""
+        self.gh.fail["comment"] = [GitHubError("no", status)] * 20
         self.s.send("k", "comment", repo=REPO, number=1, body="x")
-        for _ in range(8):
+        for _ in range(12):
             outbox.deliver(self.e)
             self.clock.t += 3600
-        self.assertIsNotNone(
-            self.s.val("SELECT confirmed_at FROM outbox WHERE idem_key='k'")
-        )
-        self.assertTrue(any("refusing" in t for t in self.sent))
+        return [t for t in self.sent if "refusing" in t]
+
+    def confirmed(self):
+        return self.s.val("SELECT confirmed_at FROM outbox WHERE idem_key='k'")
+
+    def test_a_write_that_cannot_work_is_dropped(self):
+        self.refuse(410)
+        self.assertIsNotNone(self.confirmed())
+        self.assertEqual(len(self.gh.fail["comment"]), 14, "six tries, then no more")
+
+    def test_a_missing_permission_is_reported_and_the_write_waits_for_it(self):
+        self.assertEqual(len(self.refuse(403)), 1)
+        self.assertIsNone(self.confirmed())
+        self.gh.fail["comment"] = []  # the owner repairs the permission
+        outbox.deliver(self.e)
+        self.assertIsNotNone(self.confirmed())
 
     def test_a_rate_limit_is_not_a_refusal(self):
-        limit = GitHubError("slow down", 403, retry_at=self.s.now() + 60)
+        limit = GitHubError("slow down", 410, retry_at=self.s.now() + 60)
         self.assertFalse(outbox.hopeless(limit, 9))
 
     def test_a_message_id_counts_even_when_the_sender_then_failed(self):
