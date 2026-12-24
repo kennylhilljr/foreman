@@ -377,6 +377,10 @@ class Jobs(Case):
         bad["tail"] = head + "k3y\n" * 1200
         self.e.on_verify(job, None, {"ok": False, "results": [bad]})
         self.assertNotIn("k3y", self.job(self.number)["ctx"]["feedback"])
+        # verify_run.py keeps only the end of a log, which can start inside the key.
+        bad["tail"] = "k3y\n" * 100 + head.replace("BEGIN", "END") + "Traceback\n"
+        self.e.on_verify(job, None, {"ok": False, "results": [bad]})
+        self.assertNotIn("k3y", self.job(self.number)["ctx"]["feedback"])
 
 
 class Folders(unittest.TestCase):
@@ -568,6 +572,15 @@ class Requirements(unittest.TestCase):
         self.assertEqual(rows, ["six==1.16.0", "pytest>=8", "rich"])
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
+
+    def test_the_build_tools_of_a_local_project_are_installed_apart(self):
+        tools = '[build-system]\nrequires = ["poetry-core>=1", "x @ https://host/x"]\n'
+        for rest, wheels in (("", []), ('[project]\ndependencies = ["six"]\n', ["six"])):
+            self.write("pyproject.toml", tools + rest)
+            rows, said = self.filtered("-e .\n")
+            self.assertEqual((rows, self.rows("build.txt")), (wheels, ["poetry-core>=1"]))
+            self.assertIn("a build tool that is not a plain package", said)
+        self.assertIn('-r "$TMPDIR/build.txt"', PIP_ONLINE)
 
     def test_a_bare_folder_name_after_e_is_a_local_project(self):
         (self.dir / "mypkg").mkdir()

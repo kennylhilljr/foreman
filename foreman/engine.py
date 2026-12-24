@@ -50,7 +50,7 @@ HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
 LOCAL = re.compile(r"([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
 # pip also takes the long option cut short.
 EDITABLE = re.compile(r"(?:-e|--ed(?:itable|itabl|itab|ita|it|i)?(?=[= ]))[= ]*")
-plain, hashed, pins, indexes, local = [], [], [], [], []
+plain, hashed, pins, indexes, local, build = [], [], [], [], [], []
 seen = set()
 require = False
 
@@ -59,6 +59,12 @@ def named(text):
     # Whether this asks an index for a package and nothing else.
     name = re.match(r"[\w.-]*", text)[0].lower()
     return bool(PLAIN.fullmatch(text)) and not re.search(r"\s-", text) and not name.endswith(ARCHIVE)
+
+
+def usable(dep):
+    # Whether an entry from a project's own file can go on a line of its own in a requirements file.
+    dep = dep.strip()
+    return len(dep) < 500 and dep.isprintable() and named(dep)
 
 
 def norm(name):
@@ -72,7 +78,7 @@ def items(value):
 
 
 def project(folder, extras, where):
-    # The static dependencies of a project in the checkout, read as data. Nothing of it is run, and the file is the
+    # The build tools and static dependencies of a project in the checkout, read as data. Nothing of it is run, and the file is the
     # change's own, so it may hold anything.
 
     def note(why):
@@ -93,7 +99,13 @@ def project(folder, extras, where):
             raw = f.read(1_000_001)
         if len(raw) > 1_000_000:
             return note("pyproject.toml is too large to read, so the dependencies are not installed")
-        table = tomllib.loads(raw.decode())["project"]
+        table = tomllib.loads(raw.decode())
+        for dep in items(table.get("build-system", {}).get("requires", [])):
+            if usable(dep):
+                build.append(dep.strip())
+            else:
+                note("a build tool that is not a plain package from an index is not installed")
+        table = table["project"]
         dynamic = items(table.get("dynamic", []))
         optional = {norm(k): items(v) for k, v in table.get("optional-dependencies", {}).items()}
         own, queue, done = norm(table.get("name", "")), list(items(table.get("dependencies", []))), set()
@@ -115,7 +127,7 @@ def project(folder, extras, where):
             me = re.match(r"([\w.-]+)\s*\[([\w., -]*)\]", dep)
             if me and norm(me[1]) == own:
                 want(me[2].split(","))
-            elif len(dep) < 500 and dep.isprintable() and named(dep):
+            elif usable(dep):
                 local.append(dep)
             else:
                 note("a dependency that is not a plain package from an index is not installed")
@@ -169,7 +181,8 @@ if require:
     plain, hashed = [], hashed + plain
 # After the above: a project's own dependencies carry no hashes.
 plain += [dep for dep in dict.fromkeys(local) if dep not in plain]
-for name, rows in (("wheels", plain), ("hashed", hashed), ("constraints", pins)):
+build = list(dict.fromkeys(build))
+for name, rows in (("build", build), ("wheels", plain), ("hashed", hashed), ("constraints", pins)):
     head = indexes if rows and name != "constraints" else []
     Path(sys.argv[2], name + ".txt").write_text("".join(row + "\n" for row in head + rows))
 """
@@ -180,6 +193,9 @@ PIP_ONLINE = (
     'python3 -m venv "$TMPDIR/venv" && { "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
     "setuptools wheel hatchling editables || true; for f in requirements*.txt; do "
     f'python3 -I -c {shlex.quote(PIP_FILTER)} "$f" "$TMPDIR" || continue; '
+    # First and on their own, so that a clash with the project's own packages costs neither.
+    '[ ! -s "$TMPDIR/build.txt" ] || "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
+    '-r "$TMPDIR/build.txt" || true; '
     # Apart, because one hash in an install makes pip demand one for everything in it.
     f'[ ! -s "$TMPDIR/hashed.txt" ] || {PIP_WHEELS} --require-hashes -r "$TMPDIR/hashed.txt" || true; '
     f'[ ! -s "$TMPDIR/wheels.txt" ] || {PIP_WHEELS} -r "$TMPDIR/wheels.txt" || true; done; }}'
@@ -1445,7 +1461,7 @@ class Engine:
                 for line in step
                 if line.startswith(("foreman setup:", "ERROR:"))
             )
-        # Looked for before anything is cut, since a pattern needs the start of the secret.
+        # Looked for before this is cut further, since a pattern needs the start of the secret.
         if policy.leaked_secret(f"{setup}\n{bad['tail']}"):
             # It would go on to the builder's model provider.
             setup, tail = "", "(left out: it held what looks like a secret)"
