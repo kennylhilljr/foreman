@@ -2279,7 +2279,10 @@ class Engine:
         """A revert job can end without merging anything, and only its merge lifts the pause by itself."""
         for j in self.s.all(
             "SELECT job.id, full_name FROM job JOIN repo ON repo.id=repo_id WHERE state='done' AND paused=? "
-            "AND json_extract(ctx_json,'$.revert') IS NOT NULL AND json_extract(ctx_json,'$.merge_sha') IS NULL",
+            "AND json_extract(ctx_json,'$.revert') IS NOT NULL AND json_extract(ctx_json,'$.merge_sha') IS NULL "
+            # Only a revert of this break: an older one says nothing about it.
+            "AND state_since>=(SELECT coalesce(max(asked_at),0) FROM decision "
+            "WHERE category='main_broken' AND decision.repo_id=repo.id)",
             BROKE,
         ):
             self.s.send(

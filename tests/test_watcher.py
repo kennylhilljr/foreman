@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest import mock
 
-from foreman import cli, config, daemon, outbox, rollout, watch, workers
+from foreman import cli, config, daemon, marker, outbox, rollout, watch, workers
 from foreman.engine import BROKE
 from foreman.github import GitHubError
 
@@ -259,6 +259,23 @@ class Workers(Quiet):
         self.command("park", job=a["job_id"])
         self.assertGreater(self.tokens(a), 200_000)
 
+    def test_time_the_mac_slept_is_not_charged_as_tokens(self):
+        a = self.codex_triage()
+        self.clock.t += 3600
+        self.e.tick()
+        self.assertEqual(self.s.val("SELECT state FROM attempt WHERE id=?", a["id"]), "running")
+        self.clock.t += 60
+        self.command("park", job=a["job_id"])
+        cap = int(self.s.meta(f"cap:{a['id']}"))
+        self.assertGreater(self.tokens(a), 0)
+        self.assertLess(self.tokens(a), cap // 4)
+
+    def test_a_codex_worker_stopped_by_standing_by_still_counts_its_tokens(self):
+        a = self.codex_triage()
+        self.clock.t += 300
+        marker.stand_by(self.e, "another Mac holds the owner marker")
+        self.assertGreater(self.tokens(a), 200_000)
+
 
 class Silence(Quiet):
     def test_a_job_that_keeps_failing_after_the_canary_passes_is_parked(self):
@@ -286,6 +303,16 @@ class Silence(Quiet):
         self.s.db.execute("UPDATE repo SET paused=?", (BROKE,))
         self.e.limits()
         self.assertIn("foreman resume demo", self.queued("revert-closed-%")[0])
+
+    def test_an_old_revert_says_nothing_about_a_new_break(self):
+        self.enable()
+        self.add_job("done", revert="abc")
+        self.clock.t += 1000
+        repo = self.s.val("SELECT id FROM repo")
+        self.s.ask("It broke", [], "", "main_broken", {}, repo_id=repo)
+        self.s.db.execute("UPDATE repo SET paused=?", (BROKE,))
+        self.e.limits()
+        self.assertEqual(self.queued("revert-closed-%"), [])
 
     def test_a_revert_that_parks_again_is_reported_again(self):
         self.enable()

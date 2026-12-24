@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 
-from . import outbox, workers
+from . import budgets, outbox, workers
 from .github import GitHubError
 
 # Seconds between reads, how long an earlier answer counts while GitHub cannot be reached, and how long a Mac that
@@ -134,6 +134,7 @@ def leave(e):
         rd = e.run_dir(a["id"])
         if rd.exists() and workers.alive(a["pid"], rd):
             workers.kill(a["pid"])
+            budgets.estimate_killed(s, e.cfg, a)
         # Ended here, so it does not count later as a failure of its provider.
         s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
     if not noted(e, "standby"):
