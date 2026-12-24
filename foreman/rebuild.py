@@ -88,10 +88,10 @@ def run(e):
         text += f" Not recovered: {'; '.join(failed)}."
     if again:
         text += (
-            f" Run foreman rebuild again before you turn on {', '.join(sorted(again))}: until then a job there "
-            "starts over, although it has a pull request."
+            f" Run foreman rebuild again before you turn on any repository. A job in {', '.join(sorted(again))} does "
+            "not know its pull request yet, and once any job has started, a rebuild is refused. If it fails again, "
+            "close that pull request by hand, and its job starts over."
         )
-    names -= again
     if parked:
         text += (
             f" Parked, because the pull request names no checks to run: {', '.join(parked)}. Add checks for the "
@@ -108,7 +108,7 @@ def run(e):
             f" Only some open pull requests were read in {', '.join(more)}. Close or merge the old ones by hand: "
             "a job whose pull request was not read starts over."
         )
-    if names:
+    if names and not again:
         text += (
             " No repository was turned on. These have pull requests by Foreman: "
             f"{', '.join(sorted(names))}. Turn each one on with: foreman enable <name>"
@@ -140,6 +140,7 @@ def adopt(e, job, p):
         branch=p["branch"],
         base_sha=main,
         acceptance_json=json.dumps(commands),
+        files_json=json.dumps([path for path, _ in rows]),
         risk="high",
     )
     s.set_ctx(jid, head=p["sha"], facts=facts, ci_since=s.now())

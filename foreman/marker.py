@@ -61,12 +61,16 @@ def owns(e):
 
 
 def check(e):
-    """Take a marker nobody holds, and never one another Mac holds. Read during a pause as well: that is when
+    """Take a marker nobody holds, and never one another Mac holds or held last. Read during a pause as well: that is when
     another Mac may take over, and the pause is often about a different limit."""
     s, repo, me = e.s, e.cfg["marker_repo"], e.machine
     e.unsure, broken = False, False
     try:
         holder, version = e.gh.marker(repo)
+        if holder is None and noted(e, "marker") not in (None, me):
+            # Another Mac held it, and may trust its last answer for a while. So the owner decides who works.
+            broken = True
+            raise ValueError("it is gone, and another Mac held it. To run Foreman here: foreman own")
         if holder is None:
             e.gh.set_marker(repo, me, version)
             holder = me

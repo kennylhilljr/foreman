@@ -313,6 +313,26 @@ class Marker(Started):
             self.e.hold()
         self.assertFalse(self.e.owns())
 
+    def test_a_standby_does_not_claim_a_marker_that_vanished(self):
+        self.gh.holder = "other-mac"
+        self.e.tick()
+        self.gh.holder = None
+        self.clock.t += 61
+        self.e.tick()
+        self.assertFalse(self.e.owns())
+        self.assertIsNone(self.gh.holder)
+        self.assertIn("foreman own", self.s.meta("standby"))
+        # The same for a restored database that names the Mac it came from.
+        self.e.noted.clear()
+        self.s.meta("marker", "other-mac")
+        self.clock.t += 61
+        self.assertFalse(self.e.owns())
+        self.assertIsNone(self.gh.holder)
+        self.assertTrue(self.command("own")["ok"])
+        self.assertFalse(self.e.owns(), "the other Mac gets time to stop")
+        self.clock.t += marker.HANDOVER
+        self.assertTrue(self.e.owns())
+
     def test_the_marker_is_read_during_a_pause(self):
         self.e.tick()
         self.s.meta("github_pause", self.s.now() + 600)
@@ -550,6 +570,7 @@ class Rebuild(Case):
         job = self.job(n)
         self.assertEqual((job["state"], job["pr_number"]), ("verifying", pr))
         self.assertEqual(job["acceptance"], ["test -d src"])
+        self.assertEqual(job["files"], ["src/a.txt"])
         self.assertEqual(self.job(other)["state"], "ready")
         self.assertEqual(self.s.val("SELECT enabled FROM repo"), 0)
         # The worker's own claims about risk are gone, so the owner decides on the merge.
@@ -688,7 +709,7 @@ class Rebuild(Case):
         self.lose_everything()
         with mock.patch.object(Repo, "fetch", side_effect=Unreachable("no answer")):
             text = self.command("rebuild")["text"]
-        self.assertIn("Run foreman rebuild again", text)
+        self.assertIn("rebuild again before you turn on any repository", text)
         self.assertNotIn("foreman enable", text)
         self.assertEqual(self.s.val("SELECT enabled FROM repo"), 0)
         self.assertIn("foreman enable", self.command("rebuild")["text"])
