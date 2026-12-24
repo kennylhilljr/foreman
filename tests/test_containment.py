@@ -53,6 +53,25 @@ class Checkouts(Case):
         self.assertEqual(repo.m("show", f"{sha}:src/a.txt"), "two\n")
         self.assertIn(f"160000 commit {inner}\tlib", repo.m("ls-tree", sha))
 
+    def test_removing_or_replacing_a_submodule_is_refused(self):
+        self.with_submodule()
+        repo, head = self.repo()
+        work = self.tmp / "work"
+        repo.checkout(work, head, "foreman/1-x")
+        (work / "src/a.txt").write_text("two\n")
+        self.assertTrue(repo.collect(work, [head], "an empty submodule is fine"))
+        (work / "lib").rmdir()
+        with self.assertRaisesRegex(GitError, "submodule 'lib'"):
+            repo.collect(work, [head], "deleted")
+        (work / "lib").write_text("a file now\n")
+        with self.assertRaisesRegex(GitError, "submodule 'lib'"):
+            repo.collect(work, [head], "a file")
+        (work / "lib").unlink()
+        (work / "lib").mkdir()
+        (work / "lib" / "code.py").write_text("x = 1\n")
+        with self.assertRaisesRegex(GitError, "submodule 'lib'"):
+            repo.collect(work, [head], "plain files")
+
     def test_a_link_in_place_of_the_job_folder_is_not_committed(self):
         repo, head = self.repo()
         outside, work = self.tmp / "outside", self.tmp / "work"
@@ -144,6 +163,26 @@ class Jobs(Case):
         self.e.drop_folders(job["id"])
         self.assertFalse(work.exists())
 
+    def test_clones_and_caches_go_when_a_job_ends_without_a_merge(self):
+        number = self.gh.issue(REPO, "A")
+        self.enable()
+        # A migration is tested and reviewed, then waits for the owner.
+        risky = {"extra_files": ["migrations/**"]}
+        self.plan("builder", {"files": {"migrations/1.sql": "x\n"}, "result": risky})
+        self.until(self.state_is(number, "needs_decision"))
+        self.step()
+        job = self.job(number)["id"]
+        self.assertTrue(self.job(number)["ctx"]["verified"])
+        folders = (self.e.work_dir(job), self.e.verify_cache(job))
+        self.assertEqual(list(self.home.glob("work/check-*")), [])
+        self.assertTrue(folders[1].exists())
+        del self.gh.issues[(REPO, number)]
+        self.until(self.state_is(number, "done"))
+        self.step()
+        for folder in (*folders, self.e.job_cache(job)):
+            self.assertFalse(folder.exists(), folder)
+        self.assertEqual(self.gh.merges, [])
+
     def test_a_link_in_place_of_the_job_folder_is_removed(self):
         job, _ = self.built()
         outside, work = self.tmp / "outside", self.e.work_dir(job["id"])
@@ -225,37 +264,83 @@ class Profile(unittest.TestCase):
 
 
 class Requirements(unittest.TestCase):
+    INDEX = "--extra-index-url https://index.example/simple"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+
+    def write(self, name, text):
+        (self.dir / name).write_text(text)
+
+    def rows(self, name):
+        return (self.dir / name).read_text().splitlines()
+
     def test_nothing_local_is_built_while_the_network_is_on(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "more.txt").write_text(
-                "-e .\nrich==13.0 \\\n  --hash=sha256:ab\n"
-            )
-            (Path(tmp) / "requirements.txt").write_text(
-                ".\n-e .\n./pkg\npkg/\n-e git+https://host/x\nx @ file:///tmp/x\nx.tar.gz\nx.whl\n"
-                "--no-binary :all:\npytest -e .\n-r more.txt\n"
-                "pytest>=8  # tests\nuvicorn[standard]\nsix; python_version < '4'\n"
-                "--extra-index-url https://index.example/simple\n"
-            )
-            r = subprocess.run(
-                [sys.executable, "-I", "-c", PIP_FILTER, "requirements.txt"],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(
-                r.stdout.splitlines(),
-                [
-                    "rich==13.0",
-                    "pytest>=8",
-                    "uvicorn[standard]",
-                    "six; python_version < '4'",
-                    "--extra-index-url https://index.example/simple",
-                ],
-            )
-            self.assertEqual(setup_steps(Path(tmp)), ([PIP_ONLINE], [PIP_OFFLINE]))
-        self.assertNotIn('-r "$f" || true; done; }', PIP_ONLINE)
+        self.write("more.txt", "-e .\nrich==13.0 \\\n  --hash=sha256:ab\n")
+        self.write("pins.txt", "six==1.16.0\n./local\n")
+        self.write(
+            "requirements.txt",
+            ".\n-e .\n./pkg\npkg/\n-e git+https://host/x\nx @ file:///tmp/x\nx.tar.gz\nx.whl\n"
+            "evil.tar.gz[x]\nx.zip [extra]\nx.tar.gz[x]>=1\n"
+            "--no-binary :all:\npytest -e .\n-r more.txt\n-c pins.txt\n"
+            f"pytest>=8  # tests\nuvicorn[standard]\nsix; python_version < '4'\n{self.INDEX}\n",
+        )
+        r = subprocess.run(
+            [sys.executable, "-I", "-c", PIP_FILTER, "requirements.txt", "."],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            self.rows("wheels.txt"),
+            [
+                self.INDEX,
+                "pytest>=8",
+                "uvicorn[standard]",
+                "six; python_version < '4'",
+            ],
+        )
+        self.assertEqual(
+            self.rows("hashed.txt"), [self.INDEX, "rich==13.0 --hash=sha256:ab"]
+        )
+        self.assertEqual(self.rows("constraints.txt"), ["six==1.16.0"])
+        self.assertIn("requirements.txt line 12: --no-binary", r.stderr)
+        self.assertIn("more.txt line 1: -e", r.stderr)
+        self.assertNotIn("host/x", r.stderr)
+        self.assertEqual(setup_steps(self.dir), ([PIP_ONLINE], [PIP_OFFLINE]))
         self.assertIn("--no-index", PIP_OFFLINE)
+
+    def test_pins_and_hashes_reach_the_online_install(self):
+        # A python3 whose new environment holds a pip that only notes what it was asked to install.
+        pip = (
+            '#!/bin/sh\necho "call $*" >> "$TMPDIR/log"\n'
+            'while [ $# -gt 0 ]; do case "$1" in -r|-c) cat "$2" >> "$TMPDIR/log";; esac; shift; done\n'
+        )
+        self.write("pip", pip)
+        self.write(
+            "python3",
+            '#!/bin/sh\nif [ "$1" = -m ]; then mkdir -p "$3/bin"; cp "$TMPDIR/pip" "$3/bin/pip"; '
+            f'chmod +x "$3/bin/pip"; else exec "{sys.executable}" "$@"; fi\n',
+        )
+        (self.dir / "python3").chmod(0o755)
+        self.write("pins.txt", "six==1.16.0\n")
+        self.write(
+            "requirements.txt", "-c pins.txt\nsix\nrich==13.0 --hash=sha256:ab\n"
+        )
+        env = {"PATH": f"{self.dir}:{os.environ['PATH']}", "TMPDIR": str(self.dir)}
+        subprocess.run(
+            ["/bin/bash", "-c", PIP_ONLINE], cwd=self.dir, env=env, check=True
+        )
+        calls = (self.dir / "log").read_text().split("call ")[2:]  # not the build tools
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--require-hashes", calls[0])
+        self.assertIn("rich==13.0 --hash=sha256:ab", calls[0])
+        self.assertNotIn("--require-hashes", calls[1])
+        for call in calls:
+            self.assertIn("six==1.16.0", call)
 
 
 if __name__ == "__main__":

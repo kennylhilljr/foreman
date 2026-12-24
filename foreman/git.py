@@ -202,11 +202,18 @@ class Repo:
         start = base or parents[0]
         # git runs status inside a submodule folder, with the settings it finds there, which the worker wrote. So no
         # submodule is looked at, and each stays as the starting commit has it.
-        skip = [
-            f":(exclude,literal){row.split(chr(9), 1)[1]}"
+        subs = [
+            row.split("\t", 1)[1]
             for row in self.m("ls-tree", "-r", "-z", start).split("\0")
             if row.startswith("160000 ")
         ]
+        for sub in subs:
+            if replaced(Path(checkout), sub):
+                raise GitError(
+                    f"the change removes or replaces the submodule {sub!r}, which Foreman cannot commit. "
+                    "Put it back as an empty folder."
+                )
+        skip = [f":(exclude,literal){sub}" for sub in subs]
         with self.private() as tmp:
             env = {
                 "GIT_INDEX_FILE": str(Path(tmp) / "index"),
@@ -357,6 +364,18 @@ class Repo:
             ):
                 return True
         return False
+
+
+def replaced(work, sub):
+    """Whether a submodule's folder is gone, or holds something that is not a submodule. An empty one is how every clone
+    starts. Only the file system is read: git in there would run the folder's own settings."""
+    path = work
+    for part in sub.split("/"):
+        path = path / part
+        if path.is_symlink() or not path.is_dir():
+            return True
+    names = os.listdir(path)
+    return bool(names) and ".git" not in names
 
 
 def slug(text):

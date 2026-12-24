@@ -46,33 +46,58 @@ from pathlib import Path
 
 PLAIN = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[^@/\\:;]*)?(;[^@/\\]*)?", re.A)
 ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
+HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
+plain, hashed, pins, indexes = [], [], [], []
 seen = set()
+require = False
 
 
-def walk(path):
-    if path in seen or not path.is_file():
+def walk(path, constraint):
+    global require
+    if (path, constraint) in seen or not path.is_file():
         return
-    seen.add(path)
-    for line in path.read_text(errors="replace").replace("\\\n", " ").splitlines():
-        line = re.sub(r"\s--hash[= ]\S+", "", re.split(r"(?:^|\s)#", line)[0]).strip()
-        more = re.match(r"(?:-r|--requirement)[= ]*(\S+)$", line)
+    seen.add((path, constraint))
+    text = path.read_text(errors="replace").replace("\\\n", " ")
+    for number, line in enumerate(text.splitlines(), 1):
+        line = re.split(r"(?:^|\s)#", line)[0].strip()
+        hashes = re.findall(HASH, line)
+        line = re.sub(r"\s+" + HASH, "", line).strip()
+        more = re.match(r"(-r|--requirement|-c|--constraint)[= ]*(\S+)$", line)
+        # pip takes a name ending like an archive for a file here, with or without extras after it.
+        name = re.match(r"[\w.-]*", line)[0].lower()
+        if not line:
+            continue
         if more:
-            walk(path.parent / more[1])
-        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://\S+$", line) or (
-            PLAIN.fullmatch(line)
-            and not re.search(r"\s-", line)
-            and not line.split(";")[0].strip().lower().endswith(ARCHIVE)
-        ):
-            print(line)
+            walk(path.parent / more[2], constraint or more[1] in ("-c", "--constraint"))
+        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://\S+$", line):
+            indexes.append(line)
+        elif line == "--require-hashes":
+            require = True
+        elif PLAIN.fullmatch(line) and not re.search(r"\s-", line) and not name.endswith(ARCHIVE):
+            (pins if constraint else hashed if hashes else plain).append(" ".join([line, *hashes]))
+        else:
+            # Never the whole line: an address can hold a password.
+            what = re.split(r"[= ]", line)[0] if line.startswith("-") else "a requirement naming a file or address"
+            print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)
 
 
-walk(Path(sys.argv[1]))
+walk(Path(sys.argv[1]), False)
+if require:
+    plain, hashed = [], hashed + plain
+for name, rows in (("wheels", plain), ("hashed", hashed), ("constraints", pins)):
+    head = indexes if rows and name != "constraints" else []
+    Path(sys.argv[2], name + ".txt").write_text("".join(row + "\n" for row in head + rows))
 """
+PIP_WHEELS = (
+    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -c "$TMPDIR/constraints.txt"'
+)
 PIP_ONLINE = (
     'python3 -m venv "$TMPDIR/venv" && { "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
     "setuptools wheel hatchling editables || true; for f in requirements*.txt; do "
-    f'python3 -I -c {shlex.quote(PIP_FILTER)} "$f" > "$TMPDIR/wheels.txt"; '
-    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$TMPDIR/wheels.txt" || true; done; }'
+    f'python3 -I -c {shlex.quote(PIP_FILTER)} "$f" "$TMPDIR" || continue; '
+    # Apart, because one hash in an install makes pip demand one for everything in it.
+    f'[ ! -s "$TMPDIR/hashed.txt" ] || {PIP_WHEELS} --require-hashes -r "$TMPDIR/hashed.txt" || true; '
+    f'[ ! -s "$TMPDIR/wheels.txt" ] || {PIP_WHEELS} -r "$TMPDIR/wheels.txt" || true; done; }}'
 )
 PIP_OFFLINE = (
     'for f in requirements*.txt; do "$TMPDIR/venv/bin/pip" install -q --no-index --no-build-isolation '
@@ -129,6 +154,7 @@ class Engine:
             self.wake,
             self.advance,
             self.limits,
+            self.tidy,
             self.start_work,
         )
         if not marker.owns(self):
@@ -562,6 +588,23 @@ class Engine:
         self.drop_checks(job_id)
         for d in (self.work_dir, self.job_cache, self.verify_cache):
             shutil.rmtree(d(job_id), ignore_errors=True)
+
+    def tidy(self):
+        """Remove a test clone once its run is over, and everything a finished job left, however either ended."""
+        live = self.s.all(
+            "SELECT job_id, role FROM attempt WHERE state IN ('starting','running')"
+        )
+        testing = {a["job_id"] for a in live if a["role"] == "verify"}
+        done = {r["id"] for r in self.s.all("SELECT id FROM job WHERE state='done'")}
+        done -= {a["job_id"] for a in live}
+        for d in self.home.glob("work/check-*"):
+            if int(d.name.split("-")[1]) not in testing:
+                shutil.rmtree(d, ignore_errors=True)
+        for pattern in ("work/job-*", "cache/jobs/*", "cache/verify/*"):
+            for d in self.home.glob(pattern):
+                n = d.name.removeprefix("job-")
+                if n.isdecimal() and int(n) in done:
+                    shutil.rmtree(d, ignore_errors=True)
 
     def launch(
         self,
@@ -1062,7 +1105,12 @@ class Engine:
             )
             lost = self.lost_merge(repo, parents[0], prepared, conflicts, sha)
         except GitError as e:
-            self.fix(job, f"The controller could not accept the files: {e}")
+            # It can name a path or quote git, both the repository's text.
+            self.fix(
+                job,
+                "The controller could not accept the files:\n"
+                + prompts.fence("error", str(e)),
+            )
             return
         if lost:
             # The folder is made again, with the default branch's changes back in it.
