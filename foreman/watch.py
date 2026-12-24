@@ -135,8 +135,23 @@ def main(home=None):
     tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(state_file)
-    heartbeat(cfg, ok=not found)
+    # A Mac that only watches must not hide that the one at work has died.
+    heartbeat(cfg, ok=not found and not standing_by(home))
     return found
+
+
+def standing_by(home):
+    path = Path(home) / "state" / "foreman.db"
+    if not path.exists():
+        return False
+    db = connect(path, readonly=True)
+    try:
+        r = db.execute("SELECT v FROM meta WHERE k='standby'").fetchone()
+        return bool(r and r[0])
+    except sqlite3.OperationalError:
+        return True  # it cannot say that it works, so it does not
+    finally:
+        db.close()
 
 
 def heartbeat(cfg, ok):

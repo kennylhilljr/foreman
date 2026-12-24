@@ -177,7 +177,7 @@ On the new Mac:
 4. Clone this repository, copy `config.json` and the latest daily backup into `~/.foreman` (the backup goes to `state/foreman.db`), then run `sh deploy/install.sh`.
 5. Check `foreman status`, and start with 4 workers. Raise `max_workers` to 8 after two clean days.
 
-Keep the old Mac as a standby. Test a restore there and one pulled plug.
+Keep the old Mac as a standby. Its services may run, because it only watches and sends no heartbeat. Test a restore there and one pulled plug.
 
 ## Turn it off and return to the old pipeline
 

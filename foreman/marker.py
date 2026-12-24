@@ -31,14 +31,28 @@ def machine(cfg):
     return hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
+def note(e, key, value):
+    """Save what a check found, in memory too: the check can run inside a transaction that is undone later."""
+    e.noted[key] = str(value)
+    e.s.meta(key, value)
+
+
+def noted(e, key):
+    return e.noted[key] if key in e.noted else e.s.meta(key)
+
+
 def owns(e):
     """Whether this Mac may act now. Read again every minute, so a Mac that lost the marker soon stops."""
     if not e.cfg["marker_repo"]:
         return True
+    if not e.s.depth:
+        for key, value in e.noted.items():
+            if e.s.meta(key) != value:
+                e.s.meta(key, value)
     if e.due("marker", CHECK):
         e.owner = False  # until this check says otherwise
         e.owner = check(e)
-    return e.owner and e.s.now() >= int(e.s.meta("marker_from") or 0)
+    return e.owner and e.s.now() >= int(noted(e, "marker_from") or 0)
 
 
 def check(e):
@@ -51,7 +65,7 @@ def check(e):
         if holder is None:
             e.gh.set_marker(repo, me, version)
             holder = me
-            s.meta("marker", me)  # it was free, so there is nobody to wait for
+            note(e, "marker", me)  # it was free, so there is nobody to wait for
             s.event("marker_claimed")
     except (
         GitHubError,
@@ -63,22 +77,23 @@ def check(e):
     ) as x:
         if not isinstance(x, GitHubError):
             x = GitHubError(f"{type(x).__name__}: {x}")
-        if s.meta("marker") == me and s.now() - int(s.meta("marker_at") or 0) < TRUST:
+        at = int(noted(e, "marker_at") or 0)
+        if noted(e, "marker") == me and s.now() - at < TRUST:
             return True
         e.gh_error("marker", x)
         stand_by(e, f"the owner marker could not be checked: {x}")
         return False
     if holder != me:
-        s.meta("marker", "")
+        note(e, "marker", "")
         stand_by(e, "another Mac holds the owner marker")
         return False
-    if s.meta("marker") != me:
+    if noted(e, "marker") != me:
         # This Mac did not hold it at the last check, so another one may still be at work. The wait starts here
         # and not in take(), because GitHub's answer there can be lost after the marker has moved.
-        s.meta("marker_from", s.now() + HANDOVER)
-    s.meta("marker", me)
-    s.meta("marker_at", s.now())
-    s.meta("standby", "")
+        note(e, "marker_from", s.now() + HANDOVER)
+    note(e, "marker", me)
+    note(e, "marker_at", s.now())
+    note(e, "standby", "")
     return True
 
 
@@ -92,10 +107,10 @@ def stand_by(e, why):
             workers.kill(a["pid"])
         # Ended here, so it does not count later as a failure of its provider.
         s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
-    if not s.meta("standby"):
+    if not noted(e, "standby"):
         s.event("standby", why=why)
         outbox.notice(f"Foreman is only watching: {why}")
-    s.meta("standby", why[:300])
+    note(e, "standby", why[:300])
 
 
 def take(e):
@@ -106,6 +121,8 @@ def take(e):
     holder, version = e.gh.marker(repo)
     if holder == e.machine:
         return "This Mac already holds the owner marker."
+    # The next check then starts the wait, even if this Mac is the last holder its own database knows of.
+    note(e, "marker", "")
     e.gh.set_marker(repo, e.machine, version)
     s.event("marker_taken")
     e.poll_at.pop("marker", None)

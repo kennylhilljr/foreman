@@ -45,23 +45,31 @@ def run(e):
             more.append(f"{r['full_name']} ({len(r['prs'])} of {r['pr_count']})")
         for p in r["prs"]:
             m = re.match(r"foreman/(\d+)-", p["branch"])
-            if not m or p["author"] != BOT:
+            if p["author"] != BOT or not p["branch"].startswith("foreman/"):
                 continue
+            where = f"{r['full_name']} PR #{p['number']}"
             names.add(r["full_name"])
             jid = s.val(
                 "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE full_name=? AND issue_number=? AND "
                 "state='ready' AND pr_number IS NULL",
                 r["full_name"],
-                int(m[1]),
+                int(m[1]) if m else None,
             )
             if not jid:
+                known = s.val(
+                    "SELECT 1 FROM job JOIN repo ON repo.id=repo_id WHERE full_name=? AND pr_number=?",
+                    r["full_name"],
+                    p["number"],
+                )
+                if not known:
+                    failed.append(f"{where} (it has no open issue to go with it)")
                 continue
             try:
                 with s.tx():
                     adopt(e, s.job(jid), p)
                 found += 1
             except (GitError, GitHubError, OSError) as x:
-                failed.append(f"{r['full_name']} PR #{p['number']} ({str(x)[:100]})")
+                failed.append(f"{where} ({str(x)[:100]})")
     jobs = s.val("SELECT count(*) FROM job WHERE state!='done'")
     s.event("rebuilt", jobs=jobs, prs=found, failed=failed)
     text = f"Rebuilt {jobs} jobs, {found} of them with an open pull request."

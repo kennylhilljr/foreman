@@ -7,7 +7,16 @@ import subprocess
 import unittest
 from unittest import mock
 
-from foreman import budgets, daemon, marker, outbox, rebuild, watch, workers
+from foreman import (
+    budgets,
+    daemon,
+    inbox,
+    marker,
+    outbox,
+    rebuild,
+    watch,
+    workers,
+)
 from foreman.git import Repo
 from foreman.github import BOT, GitHub, GitHubError
 
@@ -111,6 +120,14 @@ class Spike(Case):
         self.assertIn("rest of today", self.command("resume")["text"])
         self.until(self.state_is(n, "done"))
 
+    def test_a_resume_right_after_a_restart_counts(self):
+        self.week()
+        self.use(0, 95_000_000)
+        self.boot()
+        self.assertIn("rest of today", self.command("resume")["text"])
+        self.e.check_spike()
+        self.assertIsNone(self.e.spike)
+
     def test_work_under_way_still_finishes(self):
         n = self.gh.issue(REPO, "Change one to two")
         self.enable()
@@ -195,6 +212,51 @@ class Marker(Started):
         self.assertIn("three minutes", self.command("pause")["text"])
         self.clock.t += marker.HANDOVER
         self.assertTrue(self.e.owns())
+
+    def test_a_command_during_the_wait_does_not_end_it(self):
+        self.gh.holder = "other-mac"
+        self.e.tick()
+        for cmd in ("own", "pause"):
+            inbox.put(self.home, cmd, "owner", "cli")
+        inbox.drain(self.e)
+        self.assertEqual(self.gh.holder, "this-mac")
+        self.assertFalse(self.e.owns())
+        self.assertIsNone(self.s.meta("paused"))
+        self.clock.t += marker.HANDOVER
+        self.assertTrue(self.e.owns())
+
+    def test_what_a_check_found_outlives_an_undone_transaction(self):
+        self.e.tick()
+        self.gh.holder = "other-mac"
+        self.clock.t += 61
+        with self.assertRaises(GitHubError), self.s.tx():
+            self.e.hold()
+        self.assertFalse(self.e.owns())
+        self.assertEqual(self.s.meta("marker"), "")
+        self.gh.fail["marker"] = [GitHubError("down")]
+        self.clock.t += 61
+        self.assertFalse(self.e.owns(), "an outage must not give the role back")
+
+    def test_a_mac_that_held_it_before_waits_too(self):
+        self.e.tick()
+        self.boot()
+        self.gh.holder = "other-mac"
+        self.assertTrue(self.command("own")["ok"])
+        self.assertFalse(self.e.owns())
+        self.clock.t += marker.HANDOVER
+        self.assertTrue(self.e.owns())
+
+    def test_a_standby_sends_no_heartbeat(self):
+        for holder, ok in (("this-mac", True), ("other-mac", False)):
+            self.gh.holder = holder
+            self.clock.t += 61
+            self.e.tick()
+            with (
+                mock.patch.object(watch, "heartbeat") as beat,
+                mock.patch.object(watch.time, "time", self.clock),
+            ):
+                self.assertEqual(watch.main(self.home), [])
+            self.assertEqual(beat.call_args.kwargs, {"ok": ok})
 
     def test_a_role_lost_in_the_middle_of_a_tick_stops_the_merge(self):
         n = self.gh.issue(REPO, "Change one to two")
@@ -377,6 +439,22 @@ class Rebuild(Case):
         (old / "left").write_text("x")
         self.command("rebuild")
         self.assertFalse((old / "left").exists())
+
+    def test_a_pull_request_without_an_open_issue_is_named(self):
+        n = self.open_pr()
+        pr = self.job(n)["pr_number"]
+        self.lose_everything()
+        self.gh.issues.clear()
+        self.assertIn(f"Not recovered: {REPO} PR #{pr}", self.command("rebuild")["text"])
+
+    def test_time_while_a_repository_is_off_counts_against_no_limit(self):
+        n = self.open_pr()
+        self.lose_everything()
+        self.command("rebuild")
+        self.clock.t += 20_000
+        self.assertTrue(self.command("enable", repo=REPO)["ok"])
+        self.e.sync()
+        self.assertEqual(self.job(n)["state_since"], self.s.now())
 
     def test_unread_pull_requests_are_named(self):
         self.open_pr()

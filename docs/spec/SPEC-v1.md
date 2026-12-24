@@ -242,7 +242,7 @@ This starts after the end of February 2027. The design's steps are Decided; the 
 1. Done: the owner marker (FR-66). A second Mac watches while the first one works.
 2. Set up the new Mac, restore the database there, and run in watching mode for 48 hours.
 3. Take a last backup on the old Mac, copy it over, and run `foreman own` on the new Mac with 4 workers. Go to 8 after two clean days.
-4. Keep the old Mac as a standby with its services stopped.
+4. Keep the old Mac as a standby. Its services may run, because it only watches and sends no heartbeat.
 
 The gate is 7 days on the new Mac, one pulled plug with a remote unlock and full recovery, one rehearsed restore onto the old Mac, and one received heartbeat alarm.
 
