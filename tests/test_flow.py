@@ -338,6 +338,34 @@ class Goals(Case):
         self.plan("builder", {"result": {"status": "blocked", "summary": "no"}})
         self.until(lambda: self.s.val("SELECT state FROM goal") == "parked", 80)
 
+    def test_a_parked_goal_resumes_when_its_parked_job_is_retried(self):
+        self.enable()
+        self.command("goal", repo="demo", text="Add x and y")
+        self.plan("planner", {"result": {"issues": self.ISSUES}})
+        self.plan(
+            "builder",
+            {"result": {"status": "blocked", "summary": "no"}},
+            {"files": {"src/x.txt": "x\n"}},
+            {"files": {"src/y.txt": "y\n"}},
+        )
+        self.until(lambda: self.s.val("SELECT state FROM goal") == "parked", 80)
+        self.step()
+        self.assertEqual(self.s.val("SELECT state FROM goal"), "parked")
+        first = self.s.val("SELECT min(id) FROM job")
+        self.command("retry", job=first, switch=True)
+        self.until(lambda: self.s.val("SELECT state FROM goal") == "done", 120)
+        self.assertEqual(self.gh.show(REPO, "src/y.txt"), "y")
+
+    def test_a_goal_the_owner_stopped_stays_stopped(self):
+        self.enable()
+        self.command("goal", repo="demo", text="Add x and y")
+        self.plan("planner", {"result": {"issues": self.ISSUES}})
+        self.until(lambda: self.s.val("SELECT count(*) FROM job") == 2)
+        self.command("stop_goal", goal=1)
+        self.s.db.execute("UPDATE job SET state='done'")
+        self.step()
+        self.assertEqual(self.s.val("SELECT state FROM goal"), "parked")
+
     def test_stop_goal(self):
         self.enable()
         self.command("goal", repo="demo", text="Add x and y")

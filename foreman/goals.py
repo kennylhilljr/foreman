@@ -6,6 +6,8 @@ from . import budgets, policy, prompts
 from .git import GitError, Repo
 from .github import GitHubError
 
+JOBS_PARKED = " of its jobs are parked"
+
 
 def create(e, repo_name, text, source, by):
     s = e.s
@@ -75,8 +77,20 @@ def open_issues(e, repo_name):
     return prompts.fence("open issues", "\n".join(lines) or "none")
 
 
+def revive(s):
+    """Go on with a goal that stopped only because jobs were parked, once none of them is."""
+    for g in s.all(
+        "SELECT id FROM goal WHERE state='parked' AND result LIKE ? AND NOT EXISTS "
+        "(SELECT 1 FROM job WHERE goal_id=goal.id AND state='parked')",
+        "%" + JOBS_PARKED,
+    ):
+        s.update("goal", g["id"], state="active", result=None)
+        s.event("goal_resumed", goal=g["id"])
+
+
 def start(e, busy):
     s = e.s
+    revive(s)
     for row in s.all(
         "SELECT id FROM goal WHERE state IN ('specifying','testing','active') ORDER BY id"
     ):
@@ -338,7 +352,7 @@ def finish_check(e, g):
     if not states or set(states) - {"done", "parked"}:
         return
     if states.get("parked"):
-        park(e, g, f"{states['parked']} of its jobs are parked")
+        park(e, g, f"{states['parked']}{JOBS_PARKED}")
         return
     s.update("goal", g["id"], state="testing")
 
