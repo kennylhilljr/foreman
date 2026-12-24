@@ -81,7 +81,9 @@ foreman pause ctxd
 foreman resume ctxd
 ```
 
-`foreman pause` stops new workers, test runs and every merge, Dependabot updates included. Workers that are already running finish. Pausing one repository stops its merges and new jobs there, though jobs already building carry on up to the merge. To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
+`foreman pause` stops new workers, test runs and every merge, Dependabot updates included. Workers that are already running finish. Pausing one repository stops its merges and new jobs there, though jobs already building carry on up to the merge. If a day (UTC) uses three times the tokens of the last week's daily average, Foreman starts no new builds until the next day and tells you; `foreman resume` lets it go on.
+
+To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
 
 `foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model. A job that only waits on CI looks at CI again without a builder. CI that GitHub cancels is run again with growing waits, and you are told if it keeps happening.
 
@@ -155,19 +157,29 @@ sh deploy/install.sh
 
 Anything that happened after the backup is missing from the database, so look over open pull requests afterwards.
 
+If no backup is left, start with an empty database and rebuild what GitHub still knows:
+
+```sh
+foreman rebuild
+```
+
+It makes jobs from the open issues and joins them to Foreman's own open pull requests. Those are tested and reviewed again, and you are asked before each merge. Taught rules, goals, answers, spending and the order between issues of one plan are not in GitHub, so only a backup brings them back. A goal that was filed as an issue is parked, because planning it again could file its issues twice. No repository is turned on; the reply lists the ones to enable. After a lost database Foreman first waits about three minutes, in case another Mac was at work, so a rebuild before that is refused. If the reply says to rebuild again, run the command once more before you turn any repository on. The command can take several minutes.
+
 ## Move to a Mac Studio
 
-Only one Mac may run Foreman at a time, and nothing enforces that yet. Stop the services on the old Mac first and leave them stopped.
+Only one Mac may run Foreman at a time. A small file on the `foreman/owner-marker` branch of this repository says which one, by an id that does not name the Mac. A second Mac only watches: it reads GitHub and shows its status, and starts no work. The two databases do not follow each other. So stop the old Mac before you copy its database, as in the steps below. Work it does after the copy is unknown to the new Mac, which then builds it again. If the old Mac is gone, [restore](#back-up-and-restore) its latest backup and run `foreman own`. A Mac that loses the role stops its workers within about a minute, and the new one waits a few minutes before it starts. An old Mac that cannot reach GitHub may keep its workers for up to an hour, but it pushes, merges and starts nothing until it has read the file again. The GitHub App needs write access to the repository that `marker_repo` in `config.json` names.
 
 On the new Mac:
 
 1. Turn off sleep and have it restart after a power cut: `sudo pmset -a sleep 0 disksleep 0 womp 1 autorestart 1`. Keep FileVault on, and turn on Remote Login so you can unlock it after a restart.
 2. Install Python 3.13, `git`, `gh`, `claude`, `codex` and `openclaw`. Sign in to `gh`, `claude` and `codex`.
 3. Add the GitHub App private key to the Keychain under the service name `openclaw-ops-assist/private-key`, stored as base64.
-4. Clone this repository, copy `config.json` and the latest daily backup into `~/.foreman` (the backup goes to `state/foreman.db`), then run `sh deploy/install.sh`.
-5. Check `foreman status`, and start with 4 workers. Raise `max_workers` to 8 after two clean days.
+4. On the old Mac, run `sh deploy/install.sh remove` in this repository. That stops Foreman there and leaves its files in place.
+5. On the new Mac, clone this repository. Copy `config.json` and every file named `state/foreman.db*` from the old Mac's `~/.foreman` into the same places, then run `sh deploy/install.sh`.
+6. Run `foreman own` on the new Mac.
+7. Check `foreman status`, and start with 4 workers. Raise `max_workers` to 8 after two clean days.
 
-Keep the old Mac as a standby with its services stopped. Test a restore there and one pulled plug.
+Keep the old Mac as a standby. Once the new one works, you may install its services again, because it only watches and sends no heartbeat. Test a restore there and one pulled plug.
 
 ## Turn it off and return to the old pipeline
 

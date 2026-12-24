@@ -955,7 +955,7 @@ class ThirdReview(Fault):
         self.enable()
         bad = self.command("goal", repo="demo", text=None)
         self.assertFalse(bad["ok"])
-        self.assertNotIn("picked this up", bad["text"])
+        self.assertNotIn("not answered yet", bad["text"])
         self.assertTrue(self.command("pause")["ok"])
         self.assertEqual(list((self.home / "inbox").glob("*.json")), [])
 
@@ -971,7 +971,7 @@ class ThirdReview(Fault):
             self.patched(git_fails),
         ):
             self.assertFalse(reply["ok"])
-            self.assertNotIn("picked this up", reply["text"])
+            self.assertNotIn("not answered yet", reply["text"])
         with self.assertRaises(sqlite3.OperationalError):
             self.patched(locked)
         self.assertEqual(len(list((self.home / "inbox").glob("*.json"))), 1)

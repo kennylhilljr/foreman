@@ -357,7 +357,8 @@ def alive(pid, run_dir):
 
 
 def tree(pid):
-    """(process ids, memory in MB) of a worker, everything in its group and everything those started."""
+    """(process ids, memory in MB) of a worker, everything in its group and everything those started.
+    None when it could not be measured."""
     try:
         out = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,pgid=,rss="],
@@ -366,8 +367,10 @@ def tree(pid):
             timeout=10,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return [], 0
+        return None
     rows = [[int(x) for x in line.split()] for line in out.splitlines()]
+    if not rows:
+        return None
     mine = {r[0] for r in rows if pid in (r[0], r[2])}
     while more := {r[0] for r in rows if r[1] in mine} - mine:
         mine |= more

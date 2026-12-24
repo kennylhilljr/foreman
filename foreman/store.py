@@ -240,6 +240,13 @@ class Store:
             )
         return aid, fence
 
+    def restart_clocks(self, repo_id=None):
+        """Time in which a job could not run counts against no limit. Without a repository, this covers every job."""
+        self.db.execute(
+            f"UPDATE job SET state_since=? WHERE state IN ({','.join('?' * len(WORK))}) AND (? IS NULL OR repo_id=?)",
+            (self.now(), *WORK, repo_id, repo_id),
+        )
+
     def finish_attempt(self, attempt_id, fence, state, error_class=None, result=None):
         """False when the result is stale: the attempt already ended, or a newer one exists."""
         with self.tx():

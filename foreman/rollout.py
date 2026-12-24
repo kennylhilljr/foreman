@@ -180,10 +180,12 @@ def advance(e, why):
     s.meta("stage", n)
     s.meta("stage_since", s.now())
     for name in {2: FIRST, 3: FIRST + SECOND}.get(n, []):
-        s.db.execute(
-            f"UPDATE repo SET enabled=1 WHERE full_name LIKE ? AND NOT {OFF}",
-            (f"%/{name}",),
-        )
+        for r in s.all(
+            f"SELECT id FROM repo WHERE enabled=0 AND full_name LIKE ? AND NOT {OFF}",
+            f"%/{name}",
+        ):
+            s.restart_clocks(r["id"])
+            s.update("repo", r["id"], enabled=1)
     write_owned(e)
     s.event("stage", stage=n, why=why)
     text = f"Foreman moved to phase {n}, {NAMES[n]}, because {why}."
@@ -206,6 +208,7 @@ def add_group(e):
     if rows:
         s.meta("group_at", s.now())
         for r in rows:
+            s.restart_clocks(r["id"])
             s.update("repo", r["id"], enabled=1)
         s.event("group", repos=[r["full_name"] for r in rows])
 

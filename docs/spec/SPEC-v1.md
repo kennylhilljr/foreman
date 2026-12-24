@@ -74,6 +74,8 @@ flowchart LR
 | `policy.py` | Risk from paths, protected paths, secret patterns, taught rules |
 | `git.py`, `github.py` | Mirrors, checkouts and pushes; GitHub reads and writes |
 | `inbox.py`, `outbox.py`, `popup.py` | Commands in; messages out; the Mac question window |
+| `marker.py` | The file in GitHub that says which Mac runs Foreman |
+| `rebuild.py` | Jobs from GitHub after the database was lost |
 | `rollout.py` | Phases and their gates |
 | `cli.py`, `web.py`, `watch.py`, `daemon.py`, `config.py`, `prompts.py` | Entry points, settings and prompt loading |
 
@@ -142,6 +144,8 @@ These are defaults from `config.py`. The settings file can change them.
 | Time in a state | ready 4 h, building 2 h, verifying 90 min, reviewing 60 min, fixing 2 h, merging 90 min |
 | Time for one worker | builder 90 min; planner and tester 60 min; test commands 45 min; reviewer and triage 20 min; decider and doctor 15 min; canary 5 min |
 | No first event, or silence | 90 seconds, or 10 minutes |
+| Memory for one worker and its children | 6,144 MB, sampled about every 10 seconds |
+| Token spike | New builds pause for the UTC day at three times the last 7 days' average, once the day has used 50 million |
 | Tokens for one worker | builder 12 million; planner and tester 6 million; reviewer and triage 1.5 million; a second review 600,000; decider and doctor 800,000; canary 200,000 |
 | Workers at once | 4 in all, 2 for each repository, 2 test runs; Claude 4, Codex 2, OpenAI 2 |
 | Tokens for a UTC day | Claude 400 million, Codex 60 million, OpenAI 20 million |
@@ -200,7 +204,7 @@ The last row applies to repositories whose hosting service deploys each push to 
 
 ### Command line
 
-The parser in `cli.py` defines `status`, `questions`, `rules`, `goal`, `stop-goal`, `answer`, `teach`, `rule`, `pause`, `resume`, `enable`, `disable`, `retry`, `park`, `rollout`, `canary` and `open`, plus `daemon`, `web` and `watch` for the services. The [README](../../README.md) shows how to use them. A command that changes something writes one JSON file to the inbox and waits for the reply.
+The parser in `cli.py` defines `status`, `questions`, `rules`, `goal`, `stop-goal`, `answer`, `teach`, `rule`, `pause`, `resume`, `enable`, `disable`, `retry`, `park`, `rollout`, `canary`, `own`, `rebuild` and `open`, plus `daemon`, `web` and `watch` for the services. The [README](../../README.md) shows how to use them. A command that changes something writes one JSON file to the inbox and waits for the reply.
 
 ### Page
 
@@ -235,16 +239,16 @@ The quality checks ask for 99% of workers confirmed within 90 seconds, a median 
 
 This starts after the end of February 2027. The design's steps are Decided; the order around the owner marker is Proposed.
 
-1. Build the owner marker (FR-66). It has to let a second Mac watch while the first one works, because the next step needs both.
+1. Done: the owner marker (FR-66). A second Mac watches while the first one works.
 2. Set up the new Mac, restore the database there, and run in watching mode for 48 hours.
-3. Stop the services on the old Mac, take a last backup, and start the new Mac with 4 workers. Go to 8 after two clean days.
-4. Keep the old Mac as a standby with its services stopped.
+3. Stop the services on the old Mac, copy its database over, and run `foreman own` on the new Mac with 4 workers. Go to 8 after two clean days.
+4. Keep the old Mac as a standby. Its services may run, because it only watches and sends no heartbeat.
 
 The gate is 7 days on the new Mac, one pulled plug with a remote unlock and full recovery, one rehearsed restore onto the old Mac, and one received heartbeat alarm.
 
 ### Backup and restore
 
-`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. No test runs either one, and nothing leaves the Mac yet.
+`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. No test runs either one, and nothing leaves the Mac yet. After a restore, new attempts are numbered above the highest run folder on disk, so they never pick up an old worker's files. `foreman rebuild` covers the case with no backup. It reads each job's checks from a hidden last line in the pull request, and parks a job whose pull request has none.
 
 ### AWS
 
@@ -261,6 +265,7 @@ The suite uses `unittest`, with fake models and a fake GitHub, a real SQLite dat
 | `tests/test_units.py` | Rules, limits, rollout gates, the watcher and the installer |
 | `tests/test_openai.py` | Reviews through the API and the dollar cap |
 | `tests/test_web.py` | Sign-in, commands and page data |
+| `tests/test_safety.py` | The memory limit, the token spike, the owner marker and the rebuild |
 | `tests/test_sandbox.py` | Sandbox settings and, where the system allows it, real escapes |
 
 CI runs the suite on macOS 15 and Ubuntu 24.04 for each pull request and each push to `main`. Both jobs passed on `c13d8a4`.
@@ -284,8 +289,7 @@ A change to `engine.py`, `github.py`, `verify_run.py` and `workers.py` is being 
 | 3 | Test `daemon.backup` and a restore | A test restores a copy and finds the same jobs | FR-64 |
 | 4 | Test the worker limits and the 80% and 100% daily caps | Four tests fail when the matching check is removed | FR-15, FR-21 |
 | 5 | Resume a parked goal when its jobs finish | A test retries the parked job, and the goal reaches its final check | FR-12 |
-| 6 | Add the owner marker | A second daemon with another host name refuses to act, but can watch | FR-66 |
-| 7 | Encrypt and upload backups | A test decrypts an uploaded copy from a fake `aws` command. Needs answers to questions 3 and 4 | FR-65 |
+| 6 | Encrypt and upload backups | A test decrypts an uploaded copy from a fake `aws` command. Needs answers to questions 3 and 4 | FR-65 |
 
 Splitting `engine.py` waits for question 7 and for the work in progress to merge.
 
@@ -297,7 +301,7 @@ Splitting `engine.py` waits for question 7 and for the work in progress to merge
 - Slack questions are answered by text through OpenClaw, with no buttons.
 - Time limits are longer than designed. Building has 2 hours (90 minutes in the design), and reviewing has 60 minutes (20 in the design).
 - The OpenAI reviewer, its dollar cap, and the handling of Dependabot updates were added later.
-- The scout, repository creation, offered rules, usage spike pause, memory limit, owner marker, rebuild command and replay suite are not built.
+- The scout, repository creation, offered rules and the replay suite are not built.
 
 ## 14. Commands in these documents
 
@@ -311,8 +315,6 @@ Splitting `engine.py` waits for question 7 and for the work in progress to merge
 | `wc -l foreman/*.py` | For the module sizes | Ran |
 | `sh deploy/install.sh` | README | Read |
 | `foreman` subcommands in section 9 | README, `foreman/cli.py` | Read |
-
-`foreman rebuild` appears in the requirements as something not built. It does not exist.
 
 ## 15. Owner decisions
 
