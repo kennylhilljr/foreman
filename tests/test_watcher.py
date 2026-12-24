@@ -10,7 +10,7 @@ from unittest import mock
 
 from foreman import cli, config, daemon, marker, outbox, rollout, watch, workers
 from foreman.engine import BROKE
-from foreman.github import GitHubError
+from foreman.github import GitHub, GitHubError
 
 from .harness import REPO, Case
 
@@ -204,6 +204,38 @@ class Messages(Quiet):
         self.gh.fail["comment"] = []  # the owner repairs the permission
         outbox.deliver(self.e)
         self.assertIsNotNone(self.confirmed())
+
+    def test_a_refused_token_counts_as_a_missing_permission(self):
+        """GitHub refuses the token, with a 422 or a 404, before any write is tried."""
+        gh, refused, wrote = GitHub(self.cfg), ["access_tokens", 422], []
+
+        def call(method, path, auth, body=None):
+            if path.endswith(refused[0]):
+                raise GitHubError("no", refused[1])
+            if "/issues/" in path or "/git/" in path:
+                wrote.append(path)
+            return {"id": 1, "token": "t"}
+
+        gh._call, gh._jwt, gh.comments = call, lambda: "j", lambda repo, n: []
+        self.gh.comment, self.gh.delete_branch = gh.comment, gh.delete_branch
+        for kind in (["access_tokens", 422], ["installation", 404]):
+            refused[:], key = kind, kind[0]
+            told = len([t for t in self.sent if "refusing" in t])
+            self.s.send(f"c-{key}", "comment", repo=REPO, number=1, body="x")
+            self.s.send(f"d-{key}", "delete_branch", repo=REPO, branch="foreman/x")
+            for _ in range(12):
+                outbox.deliver(self.e)
+                self.clock.t += 3600
+            self.assertEqual(wrote, [])
+            self.assertEqual(
+                len([t for t in self.sent if "refusing" in t]) - told, 1, kind
+            )
+            refused[:] = ["nothing", 0]  # the owner repairs it
+            outbox.deliver(self.e)
+            self.assertEqual(len(wrote), 2, kind)
+            wrote.clear()
+            gh.tokens.clear()
+            self.clock.t += 86400  # the owner is told at most once a day
 
     def test_a_rate_limit_is_not_a_refusal(self):
         limit = GitHubError("slow down", 410, retry_at=self.s.now() + 60)

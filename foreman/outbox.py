@@ -118,10 +118,17 @@ def question_text(e, d):
 GITHUB = ("claim", "comment", "pickup", "delete_branch")
 
 
+def forbidden(x):
+    """Whether the App lacks a permission. The owner can repair that, and then the message still has to go out."""
+    # A 403 that asks for a pause is a rate limit, and clears by itself.
+    return isinstance(x, GitHubError) and (
+        getattr(x, "permission", False) or (x.status == 403 and not x.retry_at)
+    )
+
+
 def hopeless(x, tries):
-    """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it.
-    A 403 is left out: the owner can repair a missing permission, and then the message still has to go out."""
-    if not isinstance(x, GitHubError):
+    """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it."""
+    if not isinstance(x, GitHubError) or forbidden(x):
         return False
     return bool(getattr(x, "secret", None)) or (
         x.status in (404, 410, 422) and not x.retry_at and tries >= 5
@@ -154,12 +161,7 @@ def deliver(e, limit=6):
             ok = hopeless(x, m["tries"])
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
-            elif (
-                isinstance(x, GitHubError)
-                and x.status == 403
-                and not x.retry_at  # a rate limit clears by itself
-                and m["tries"] == 5
-            ):
+            elif forbidden(x) and m["tries"] == 5:
                 s.send(
                     f"refused-{p['repo']}-{s.now() // 86400}",
                     "notify",
