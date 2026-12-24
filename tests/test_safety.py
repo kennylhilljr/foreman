@@ -19,7 +19,7 @@ from foreman import (
     watch,
     workers,
 )
-from foreman.git import Repo
+from foreman.git import Repo, Unreachable
 from foreman.github import BOT, GitHub, GitHubError
 
 from .harness import BUILD, REPO, Case
@@ -80,6 +80,26 @@ class Memory(Started):
                 return True
 
         self.wait_for(gone)
+
+    def test_a_failed_measurement_is_recorded(self):
+        self.gh.issue(REPO, "Hide from ps")
+        self.enable()
+        self.plan("triage", {"hang": 60})
+        self.start_one()
+        with mock.patch("foreman.workers.tree", return_value=None):
+            for _ in range(2):
+                self.clock.t += 20
+                self.e.tick()
+        self.assertEqual(len(self.live()), 1)
+        self.assertEqual(len(self.events("memory_unknown")), 1)
+
+    def test_no_answer_from_ps_is_not_zero_memory(self):
+        for effect in (
+            subprocess.TimeoutExpired("ps", 10),
+            [subprocess.CompletedProcess([], 1, "", "")],
+        ):
+            with mock.patch("foreman.workers.subprocess.run", side_effect=effect):
+                self.assertIsNone(workers.tree(10))
 
     def wait_for(self, test):
         end = time.time() + 20
@@ -156,6 +176,17 @@ class Spike(Case):
         self.assertIn("rest of today", self.command("resume")["text"])
         self.e.check_spike()
         self.assertIsNone(self.e.spike)
+
+    def test_a_goal_is_planned_only_after_a_resume(self):
+        self.week()
+        self.use(0, 95_000_000)
+        self.enable()
+        self.command("goal", repo=REPO, text="Do a thing")
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.calls("planner"), [])
+        self.command("resume")
+        self.until(lambda: self.calls("planner"))
 
     def test_work_under_way_still_finishes(self):
         n = self.gh.issue(REPO, "Change one to two")
@@ -265,6 +296,76 @@ class Marker(Started):
         self.gh.fail["marker"] = [GitHubError("down")]
         self.clock.t += 61
         self.assertFalse(self.e.owns(), "an outage must not give the role back")
+
+    def test_an_old_answer_is_not_enough_to_push_or_merge(self):
+        self.e.tick()
+        self.gh.fail["marker"] = [GitHubError("down"), GitHubError("down")]
+        self.clock.t += 61
+        self.assertTrue(self.e.owns(), "its workers carry on")
+        with self.assertRaises(GitHubError):
+            self.e.hold()
+        self.e.hold()  # read again, and still this Mac
+        self.gh.fail["marker"] = [GitHubError("down")]
+        self.clock.t += 61
+        self.assertTrue(self.e.owns())
+        self.gh.holder = "other-mac"
+        with self.assertRaises(GitHubError):
+            self.e.hold()
+        self.assertFalse(self.e.owns())
+
+    def test_a_standby_does_not_claim_a_marker_that_vanished(self):
+        self.gh.holder = "other-mac"
+        self.e.tick()
+        self.gh.holder = None
+        self.clock.t += 61
+        self.e.tick()
+        self.assertFalse(self.e.owns())
+        self.assertIsNone(self.gh.holder)
+        self.assertIn("foreman own", self.s.meta("standby"))
+        # The same for a restored database that names the Mac it came from.
+        self.e.noted.clear()
+        self.s.meta("marker", "other-mac")
+        self.clock.t += 61
+        self.assertFalse(self.e.owns())
+        self.assertIsNone(self.gh.holder)
+        self.assertTrue(self.command("own")["ok"])
+        self.assertFalse(self.e.owns(), "the other Mac gets time to stop")
+        self.clock.t += marker.HANDOVER
+        self.assertTrue(self.e.owns())
+
+    def test_the_marker_is_read_during_a_pause(self):
+        self.e.tick()
+        self.s.meta("github_pause", self.s.now() + 600)
+        self.gh.holder = "other-mac"
+        self.clock.t += 61
+        self.assertFalse(self.e.owns())
+
+    def test_a_marker_that_breaks_is_reported_at_once(self):
+        self.e.tick()
+        self.gh.holder = ""
+        self.clock.t += 61
+        self.assertFalse(self.e.owns())
+        self.assertIn("foreman own", self.s.meta("standby"))
+        self.assertEqual(self.events("github_error")[-1]["where"], "marker")
+
+    def test_workers_stopped_after_an_undone_transaction_blame_nobody(self):
+        self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("triage", {"hang": 60})
+        self.start_one()
+        a = self.live()[0]
+        starts = self.s.meta(f"starts:{a['provider']}")
+        self.gh.holder = "other-mac"
+        self.clock.t += 61
+        with self.assertRaises(GitHubError), self.s.tx():
+            self.e.hold()
+        self.assertTrue(workers.alive(a["pid"], self.e.run_dir(a["id"])))
+        self.e.watch_attempts()
+        self.assertFalse(workers.alive(a["pid"], self.e.run_dir(a["id"])))
+        now = self.s.one("SELECT * FROM attempt WHERE id=?", a["id"])
+        self.assertEqual((now["state"], now["error_class"]), ("killed", "stopped"))
+        self.assertEqual(self.s.meta(f"starts:{a['provider']}"), starts)
+        self.assertEqual(len(self.events("standby")), 1)
 
     def test_a_mac_that_held_it_before_waits_too(self):
         self.e.tick()
@@ -386,6 +487,15 @@ class Marker(Started):
         self.e.tick()
         self.assertIn("owner marker", watch.problems(self.home, self.clock.t)[0])
 
+    def test_a_failed_lookup_does_not_make_another_id(self):
+        slow = subprocess.TimeoutExpired("ioreg", 30)
+        with (
+            mock.patch.object(marker.subprocess, "run", side_effect=slow),
+            mock.patch.object(marker.sys, "platform", "darwin"),
+            self.assertRaises(SystemExit),
+        ):
+            marker.machine({"marker_repo": REPO})
+
     def test_the_id_names_no_machine(self):
         self.assertRegex(marker.machine({}), r"^[0-9a-f]{16}$")
 
@@ -460,6 +570,7 @@ class Rebuild(Case):
         job = self.job(n)
         self.assertEqual((job["state"], job["pr_number"]), ("verifying", pr))
         self.assertEqual(job["acceptance"], ["test -d src"])
+        self.assertEqual(job["files"], ["src/a.txt"])
         self.assertEqual(self.job(other)["state"], "ready")
         self.assertEqual(self.s.val("SELECT enabled FROM repo"), 0)
         # The worker's own claims about risk are gone, so the owner decides on the merge.
@@ -547,6 +658,42 @@ class Rebuild(Case):
         self.assertIn("Parked, because", self.command("rebuild")["text"])
         self.assertEqual(self.job(n)["state"], "parked")
 
+    def lose_all_but_an_old_body(self):
+        """A pull request from before Foreman wrote the checks into its last line."""
+        n = self.open_pr()
+        for p in self.gh.prs.values():
+            p["body"] = "no list here"
+        self.lose_everything()
+        return n
+
+    def test_a_retry_after_adding_checks_runs_them(self):
+        n = self.lose_all_but_an_old_body()
+        built = len(self.calls("builder"))
+        self.command("rebuild")
+        self.cfg["repos"] = {REPO: {"checks": ["test -d src"]}}
+        self.boot()
+        self.enable()
+        self.assertTrue(self.command("retry", job=self.job(n)["id"])["ok"])
+        self.until(self.state_is(n, "reviewing", "needs_decision"))
+        self.assertEqual(len(self.calls("builder")), built)
+
+    def test_a_rebuilt_job_that_keeps_failing_gets_a_fresh_builder(self):
+        n = self.lose_all_but_an_old_body()
+        self.cfg["repos"] = {REPO: {"checks": ["false"]}}
+        self.command("rebuild")
+        self.enable()
+        more = [{"files": {"src/a.txt": f"{i}\n"}} for i in range(9)]
+        self.plan("builder", *more)
+        self.until(self.state_is(n, "parked"))
+        self.assertIn("after a fresh builder", self.job(n)["wait_reason"])
+
+    def test_a_long_rebuild_tells_the_watcher_it_moves(self):
+        self.open_pr()
+        self.lose_everything()
+        with mock.patch.object(self.e, "beat") as beat:
+            self.command("rebuild")
+        beat.assert_called()
+
     def test_checks_from_the_config_are_enough(self):
         n = self.open_pr()
         for p in self.gh.prs.values():
@@ -555,6 +702,18 @@ class Rebuild(Case):
         self.cfg["repos"] = {REPO: {"checks": ["test -d src"]}}
         self.command("rebuild")
         self.assertEqual(self.job(n)["state"], "verifying")
+
+    def test_a_pull_request_that_could_not_be_read_is_joined_by_a_second_run(self):
+        n = self.open_pr()
+        pr = self.job(n)["pr_number"]
+        self.lose_everything()
+        with mock.patch.object(Repo, "fetch", side_effect=Unreachable("no answer")):
+            text = self.command("rebuild")["text"]
+        self.assertIn("rebuild again before you turn on any repository", text)
+        self.assertNotIn("foreman enable", text)
+        self.assertEqual(self.s.val("SELECT enabled FROM repo"), 0)
+        self.assertIn("foreman enable", self.command("rebuild")["text"])
+        self.assertEqual(self.job(n)["pr_number"], pr)
 
     def test_a_database_with_history_is_refused(self):
         self.open_pr()

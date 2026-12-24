@@ -47,6 +47,7 @@ def run(e):
     for g in planned:
         s.update("goal", g["id"], state="parked", result="found again by a rebuild")
     found, failed, names, more, parked = 0, [], set(), [], []
+    again = set()  # repositories where a job does not know its pull request yet
     for r in e.snap["repos"]:
         if r["pr_count"] > len(r["prs"]):
             more.append(f"{r['full_name']} ({len(r['prs'])} of {r['pr_count']})")
@@ -54,6 +55,7 @@ def run(e):
             m = re.match(r"foreman/(\d+)-", p["branch"])
             if p["author"] != BOT or not p["branch"].startswith("foreman/"):
                 continue
+            e.beat()  # the watcher restarts a loop that says nothing for four minutes
             where = f"{r['full_name']} PR #{p['number']}"
             names.add(r["full_name"])
             jid = s.val(
@@ -78,15 +80,22 @@ def run(e):
                 found += 1
             except (GitError, GitHubError, OSError) as x:
                 failed.append(f"{where} ({str(x)[:100]})")
+                again.add(r["full_name"])
     jobs = s.val("SELECT count(*) FROM job WHERE state!='done'")
     s.event("rebuilt", jobs=jobs, prs=found, failed=failed)
     text = f"Rebuilt {jobs} jobs, {found} of them with an open pull request."
     if failed:
         text += f" Not recovered: {'; '.join(failed)}."
+    if again:
+        text += (
+            f" Run foreman rebuild again before you turn on any repository. A job in {', '.join(sorted(again))} does "
+            "not know its pull request yet, and once any job has started, a rebuild is refused. If it fails again, "
+            "close that pull request by hand, and its job starts over."
+        )
     if parked:
         text += (
             f" Parked, because the pull request names no checks to run: {', '.join(parked)}. Add checks for the "
-            "repository under repos in config.json, then: foreman retry <job>."
+            "repository under repos in config.json, restart Foreman with sh deploy/install.sh, then: foreman retry <job>."
         )
     if planned:
         goals = ", ".join(f"{g['full_name']} #{g['source'][6:]}" for g in planned)
@@ -99,7 +108,7 @@ def run(e):
             f" Only some open pull requests were read in {', '.join(more)}. Close or merge the old ones by hand: "
             "a job whose pull request was not read starts over."
         )
-    if names:
+    if names and not again:
         text += (
             " No repository was turned on. These have pull requests by Foreman: "
             f"{', '.join(sorted(names))}. Turn each one on with: foreman enable <name>"
@@ -131,6 +140,7 @@ def adopt(e, job, p):
         branch=p["branch"],
         base_sha=main,
         acceptance_json=json.dumps(commands),
+        files_json=json.dumps([path for path, _ in rows]),
         risk="high",
     )
     s.set_ctx(jid, head=p["sha"], facts=facts, ci_since=s.now())
