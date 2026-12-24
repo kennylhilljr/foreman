@@ -190,8 +190,8 @@ class Messages(Quiet):
             self.clock.t += 3600
         return [t for t in self.sent if "refusing" in t]
 
-    def confirmed(self):
-        return self.s.val("SELECT confirmed_at FROM outbox WHERE idem_key='k'")
+    def confirmed(self, key="k"):
+        return self.s.val("SELECT confirmed_at FROM outbox WHERE idem_key=?", key)
 
     def test_a_write_that_cannot_work_is_dropped(self):
         self.refuse(410)
@@ -236,6 +236,27 @@ class Messages(Quiet):
             wrote.clear()
             gh.tokens.clear()
             self.clock.t += 86400  # the owner is told at most once a day
+
+    def test_a_refusal_that_never_ends_is_given_up(self):
+        self.enable()
+        gone = GitHubError("no installation", 404)
+        gone.permission = True
+        with mock.patch.object(self.gh, "delete_branch", side_effect=gone):
+            self.s.send("d1", "delete_branch", repo=REPO, branch="foreman/x")
+            for hour in range(80):
+                outbox.deliver(self.e)
+                self.clock.t += 3600
+                if hour == 48:
+                    self.assertIsNone(self.confirmed("d1"))
+            self.assertIsNotNone(self.confirmed("d1"))
+            self.assertEqual(sum("gave up on a write" in t for t in self.sent), 1)
+            # Turning the repository off ends it at once.
+            self.s.db.execute("UPDATE repo SET enabled=0")
+            self.s.send("d2", "delete_branch", repo=REPO, branch="foreman/y")
+            outbox.deliver(self.e)
+            self.assertIsNotNone(self.confirmed("d2"))
+        found = watch.problems(self.home, self.s.now())
+        self.assertFalse(any("writes to" in p for p in found), found)
 
     def test_a_rate_limit_is_not_a_refusal(self):
         limit = GitHubError("slow down", 410, retry_at=self.s.now() + 60)

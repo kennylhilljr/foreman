@@ -116,6 +116,7 @@ def question_text(e, d):
 
 
 GITHUB = ("claim", "comment", "pickup", "delete_branch")
+REFUSED_TRIES = 72  # hourly after the first few, so about three days
 
 
 def forbidden(x):
@@ -159,6 +160,17 @@ def deliver(e, limit=6):
                 e.gh_error("outbox", x)
             s.event("outbox_error", target=m["target"], error=str(x)[:200])
             ok = hopeless(x, m["tries"])
+            if forbidden(x):
+                on = s.val("SELECT enabled FROM repo WHERE full_name=?", p["repo"])
+                # A repository that was deleted or turned off has no repair to wait for.
+                ok = on == 0 or m["tries"] >= REFUSED_TRIES
+                if ok:
+                    s.send(
+                        f"gave-up-{p['repo']}-{s.now() // 86400}",
+                        "notify",
+                        text=f"I gave up on a write to {p['repo']} ({m['target'].replace('_', ' ')}), "
+                        "because GitHub kept refusing it. Others waiting there end the same way.",
+                    )
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
             elif forbidden(x) and m["tries"] == 5:
@@ -166,7 +178,7 @@ def deliver(e, limit=6):
                     f"refused-{p['repo']}-{s.now() // 86400}",
                     "notify",
                     text=f"GitHub keeps refusing to let me write to {p['repo']}. Check the App's permissions "
-                    f"there. I try again every hour, so nothing is lost. {str(x)[:200]}",
+                    f"there. I try again every hour for three days. {str(x)[:200]}",
                 )
         if ok:
             s.update("outbox", m["id"], confirmed_at=s.now())
