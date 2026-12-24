@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import goals, marker, policy, rebuild
+from . import budgets, goals, marker, policy, rebuild
 from .github import GitHubError
 
 
@@ -57,12 +57,19 @@ def run(e, m):
     s, cid = e.s, Path(str(m["id"])).name
     if s.meta(f"cmd:{cid}"):
         return
+    if m["cmd"] == "own":
+        e.poll_at.pop("marker", None)  # who holds it now, not a minute ago
+    mine = marker.owns(e)  # before the transaction, so a refused command undoes none of it
     try:
         with s.tx():
             if not is_owner(e, m):
                 raise ValueError("only the owner can do that")
-            if m["cmd"] != "own" and not marker.owns(e):
-                why = s.meta("standby") or "it just took over"
+            if m["cmd"] != "own" and not mine:
+                why = s.meta("standby")
+                if not why:
+                    raise ValueError(
+                        "this Mac just took over and gives the other one time to stop. Try again in three minutes"
+                    )
                 raise ValueError(
                     f"this Mac is only watching: {why}. To run Foreman here: foreman own"
                 )
@@ -239,8 +246,9 @@ def do_resume(e, m, repo=None):
         e.s.update("repo", repo_id(e.s, repo), paused=None)
         return f"{repo} is running again."
     e.s.meta("paused", "")
-    if e.spike:
-        e.s.meta("spike_ok", e.s.now() // 86400)
+    # Counted now: what the last tick found is gone after a restart and may be a day old after a pause.
+    if budgets.spike(e.s, e.cfg):
+        e.s.meta("spike_ok", e.s.now() // budgets.DAY)
         e.spike = None
         return "Foreman is running again, and token use will not pause it for the rest of today."
     return "Foreman is running again."
@@ -259,6 +267,8 @@ def do_enable(e, m, repo, on=True):
 
     rid = repo_id(e.s, repo)
     name = e.s.val("SELECT full_name FROM repo WHERE id=?", rid)
+    if on and not e.s.val("SELECT enabled FROM repo WHERE id=?", rid):
+        e.s.restart_clocks(rid)
     e.s.update("repo", rid, enabled=1 if on else 0)
     # An owner's "disable" holds against the rollout until they enable it again.
     if on:

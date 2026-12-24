@@ -29,6 +29,8 @@ Write prose, comments and UI text in plain words and sentence case, with no emoj
 | `foreman/outbox.py`, `popup.py` | Slack, popups, notifications, daily summary |
 | `foreman/web.py`, `ui/` | Local page and API |
 | `foreman/watch.py` | Independent health check and heartbeat |
+| `foreman/marker.py` | Which Mac runs Foreman, and the switch to only watching |
+| `foreman/rebuild.py` | Jobs from GitHub after the database was lost |
 | `foreman/rollout.py` | Phases, gates, which repositories are run |
 | `foreman/config.py`, `prompts.py` | Defaults and prompt loading |
 | `prompts/`, `schemas/` | Role prompts and the JSON each role must return |
