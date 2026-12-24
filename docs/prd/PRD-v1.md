@@ -170,7 +170,7 @@ The owner made these in the design or since. They are Decided.
 | FR-50 | Foreman shall show each question in a Mac window and send it to Slack when that is set, and shall retry until a channel confirms delivery. | P1 | Decided | Built and tested | faults `test_slack_down_falls_back_to_a_popup`; units `test_without_slack_a_mac_notification_is_delivery` |
 | FR-51 | While a question is unanswered, Foreman shall remind the owner after 4 hours and then daily. | P2 | Decided | Built but untested | `engine.limits` |
 | FR-52 | When the owner answers, teaches, pauses, starts a goal or asks for status in Slack, OpenClaw shall pass it to Foreman, which shall accept it only for a listed owner id. | P2 | Decided | Partly built | The `--slack-user` option and `inbox.is_owner` exist without a test; the chat tools are not in this repository |
-| FR-53 | For each 17:00 local time, Foreman shall send one summary of merges, parked jobs, decisions made alone and token use since the last one, at its next run if it was not running then, unless nothing happened. | P2 | Decided | Built but untested | `outbox.daily` |
+| FR-53 | For each 17:00 local time, Foreman shall send one summary of merges, parked jobs, decisions made alone and token use since the last one, at its next run if it was not running then, unless nothing happened. | P2 | Decided | Built and tested | `outbox.daily`; watcher tests `test_a_missed_summary_is_sent_at_the_next_run` and `test_a_summary_covers_everything_since_the_last_one` |
 
 ### Web page and command line
 
@@ -191,7 +191,7 @@ The owner made these in the design or since. They are Decided.
 | FR-61 | While another bot or person already works on an issue, Foreman shall leave it alone. | P1 | Decided | Built and tested | flow `test_work_owned_by_another_pull_request_is_left_alone`; faults class `Handoff` |
 | FR-62 | If the main loop stops or the database is missing, then a separate watcher shall restart the daemon, at most three times in 30 minutes, and alert the owner if that fails. | P1 | Decided | Built and tested | units class `Watcher`; the limit of three restarts has no test |
 | FR-63 | While Foreman is healthy, the watcher shall send a heartbeat to AWS each minute, and AWS shall email the owner after 10 minutes without one. | P1 | Decided | Built but untested | `watch.heartbeat`, `deploy/aws/main.tf`. The module has not been validated, per its own README |
-| FR-64 | Foreman shall copy its database every hour, and shall keep 24 hourly and 30 daily copies. | P1 | Decided | Built but untested | `daemon.backup`; neither the copy nor the restore steps in the README have a test |
+| FR-64 | Foreman shall copy its database every hour, and shall keep 24 hourly and 30 daily copies. | P1 | Decided | Built but untested | `daemon.backup`; the copy has a test, `test_a_backup_cut_short_does_not_count_as_the_days_copy`. The restore steps in the README and the limits of 24 and 30 copies have none |
 | FR-65 | Foreman shall encrypt each backup and upload it to S3. | P1 | Decided | Partly built | The bucket is defined in `deploy/aws/main.tf`; no code encrypts or uploads |
 | FR-66 | When Foreman starts, it shall check an owner marker in GitHub, and shall not run if another Mac holds it. | P1 | Decided | Built and tested | `marker.py`; safety class `Marker`. A Mac without the marker watches and starts nothing. `daemon.lock` still covers one Mac (units `test_two_daemons_cannot_run_together`) |
 | FR-67 | If the database is lost, then `foreman rebuild` shall recreate jobs from GitHub. | P2 | Decided | Built and tested | `rebuild.py`; safety class `Rebuild`. Rules, goals and spending come only from a backup |
@@ -216,10 +216,10 @@ The owner made these in the design or since. They are Decided.
 
 | Kind | Built and tested | Built but untested | Partly built | Not built | Total |
 | --- | --- | --- | --- | --- | --- |
-| Functional | 43 | 10 | 9 | 8 | 70 |
+| Functional | 44 | 9 | 9 | 8 | 70 |
 | Must never happen | 8 | 1 | 1 | 0 | 10 |
 | Non-functional | 5 | 1 | 1 | 1 | 8 |
-| All | 56 | 12 | 11 | 9 | 88 |
+| All | 57 | 11 | 11 | 9 | 88 |
 
 The full suite, `python3 -m unittest`, ran on 24 December 2026 in a fresh clone on a Mac: 268 tests passed in 340 seconds and none was skipped. An earlier run in a restricted shell, which did not allow a local port, had 24 errors and 1 failure.
 

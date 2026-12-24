@@ -2237,6 +2237,8 @@ class Engine:
             why = s.meta(f"why:{j['id']}") or "no reason recorded"
             s.event("late", j["id"], state=j["state"], limit=limit, why=why)
             job = s.job(j["id"])
+            # Waiting for a CI system to run cut-short checks is not the job's fault, however long it takes.
+            cut = s.meta(f"cut:{job['full_name']}@{job['ctx'].get('head')}")
             if j["state"] == "ready":
                 s.send(
                     f"late-{j['id']}-{j['state_since']}",
@@ -2247,15 +2249,15 @@ class Engine:
                 j["state"] in ("verifying", "merging")
                 and not job["ctx"].get("pending")
                 and not self.working(job["id"])
-                # Waiting for GitHub to run cut-short CI is not the job's fault, however long it takes.
-                and not s.meta(f"cut:{job['full_name']}@{job['ctx'].get('head')}")
+                and not cut
             ):
                 self.doctor(
                     job,
                     "late",
                     f"{j['state']} took more than {limit // 60} minutes. {why}",
                 )
-            elif j["state"] != "ready":
+            # The owner knows of a pause, and cut_short tells of the other.
+            elif j["state"] != "ready" and not cut and not s.meta("paused"):
                 # No doctor for this one, so the owner hears of it, once a day.
                 s.send(
                     f"late-{j['id']}-{j['state']}-{now // budgets.DAY}",

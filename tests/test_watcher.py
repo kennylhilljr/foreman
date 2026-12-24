@@ -297,6 +297,25 @@ class Silence(Quiet):
         self.e.limits()
         self.assertIn("has been fixing", self.queued("late-%")[0])
 
+    def test_a_pause_is_not_reported_as_a_late_job(self):
+        self.enable()
+        self.add_job("fixing")
+        self.command("pause")
+        self.clock.t += 7300
+        self.e.limits()
+        self.command("resume")
+        self.clock.t += 61
+        self.e.limits()
+        self.assertEqual(self.queued("late-%"), [])
+
+    def test_a_job_waiting_for_cut_short_ci_is_not_reported_as_late(self):
+        self.enable()
+        self.add_job("verifying", head="abc")
+        self.s.meta(f"cut:{REPO}@abc", '{"n": 1}')
+        self.clock.t += 7300
+        self.e.limits()
+        self.assertEqual(self.queued("late-%"), [])
+
     def test_a_revert_closed_without_a_merge_is_reported(self):
         self.enable()
         self.add_job("done", revert="abc")

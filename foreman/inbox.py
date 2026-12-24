@@ -245,6 +245,8 @@ def do_resume(e, m, repo=None):
     if repo:
         e.s.update("repo", repo_id(e.s, repo), paused=None)
         return f"{repo} is running again."
+    if e.s.meta("paused"):
+        e.s.restart_clocks()
     e.s.meta("paused", "")
     # Counted now: what the last tick found is gone after a restart and may be a day old after a pause.
     if budgets.spike(e.s, e.cfg):
