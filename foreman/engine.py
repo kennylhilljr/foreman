@@ -51,6 +51,7 @@ SEES_ONLY = (
 )
 ASKED = "an earlier question to you is still open on this issue"
 BUSY = "another bot may still be working on this"
+BEHIND_PARKED = ", which is parked"
 # Labels that keep Foreman off an issue. bot:no-code marks steps only the owner can take.
 HANDS_OFF = {"bot:stop", "bot:no-code", "wontfix", "question"}
 OLD_BOT = {
@@ -98,6 +99,7 @@ class Engine:
             self.wake,
             self.advance,
             self.limits,
+            self.leftovers,
             self.start_work,
         )
         watching = (self.commands, self.sync)
@@ -1659,8 +1661,12 @@ class Engine:
     def wake(self):
         s = self.s
         budgets.refresh(s)
+        # A job behind a parked one wakes as soon as nothing it needs is parked, not only when its hour is up.
         for j in s.all(
-            "SELECT id FROM job WHERE state='waiting' AND wake_at<=?", s.now()
+            "SELECT id FROM job WHERE state='waiting' AND (wake_at<=? OR (wait_reason LIKE ? AND NOT EXISTS "
+            "(SELECT 1 FROM job_dep JOIN job d ON d.id=needs_job_id WHERE job_id=job.id AND d.state='parked')))",
+            s.now(),
+            "%" + BEHIND_PARKED,
         ):
             job = s.job(j["id"])
             s.move(j["id"], job["ctx"].get("resume_state", "ready"), "wait is over")
@@ -2237,6 +2243,30 @@ class Engine:
 
     # ---------- starting work ----------
 
+    def leftovers(self):
+        """Kill what jobs left running in their folders, outside their worker's process group."""
+        if not self.due("leftovers", 900):
+            return
+        found = workers.orphans(self.home / "work")
+        live = {
+            f"job-{a['job_id']}" if a["job_id"] else f"goal-{a['goal_id']}"
+            for a in self.s.all(
+                "SELECT job_id, goal_id FROM attempt WHERE state IN ('starting','running')"
+            )
+        }
+        dead = {
+            pid: where
+            for pid, where in found.items()
+            if re.fullmatch(r"(job|goal)-\d+", where) and where not in live
+        }
+        for pid in dead:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        if dead:
+            self.s.event(
+                "leftovers", killed=len(dead), folders=sorted(set(dead.values()))
+            )
+
     def host_busy(self):
         if os.getloadavg()[1] > self.cfg["load_factor"] * (os.cpu_count() or 4):
             return "the Mac is under heavy load"
@@ -2414,7 +2444,7 @@ class Engine:
                 job["id"],
             )
             if parked:
-                why += ", which is parked"
+                why += BEHIND_PARKED
                 s.move(job["id"], "waiting", why, wake_at=s.now() + 3600)
             return why
         if (
