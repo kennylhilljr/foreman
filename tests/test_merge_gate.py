@@ -408,8 +408,21 @@ class BrokenMain(Base):
         self.assertTrue(any("A later commit passes" in t for t in self.sent))
 
     def test_a_late_look_still_pauses_a_branch_that_fails(self):
-        self.late_look("failure")
+        # Another check fails there, so the one the merge broke may not have run.
+        self.late_look(("failure", [("build", None)]))
         self.assertTrue(self.paused())
+
+    def test_a_known_failure_is_told_when_the_rest_cannot_be_read(self):
+        n = self.merged()
+        self.gh.checks[self.job(n)["ctx"]["merge_sha"]] = "failure"
+        self.clock.t += 5 * 3600
+        with mock.patch.object(Repo, "fetch", side_effect=Unreachable("no route")):
+            for _ in range(7):
+                self.step(70)
+        self.assertNotIn("watch_until", self.job(n)["ctx"])
+        self.assertTrue(
+            any("failed (test)" in t and "no route" in t for t in self.sent), self.sent
+        )
 
     def test_a_watch_with_no_result_ends_with_a_word_to_the_owner(self):
         n = self.merged()

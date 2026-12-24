@@ -2113,12 +2113,12 @@ class Engine:
                     raise
                 # One repository GitHub no longer serves must not hide the others.
                 self.gh_error("watch_main", e)
-                self.missed_look(s.job(j["id"]))
+                self.missed_look(s.job(j["id"]), e)
             except (GitError, OSError, subprocess.SubprocessError, ValueError) as e:
                 s.event("step_error", j["id"], step="watch_main", error=str(e)[:400])
-                self.missed_look(s.job(j["id"]))
+                self.missed_look(s.job(j["id"]), e)
 
-    def missed_look(self, job):
+    def missed_look(self, job, error):
         """A look that failed. Once the watch is over, a few more are tried, since the network may only just be back
         after sleep, and then the owner is told."""
         if self.s.now() < job["ctx"].get("watch_until", float("inf")):
@@ -2126,15 +2126,20 @@ class Engine:
         n = job["ctx"].get("watch_misses", 0) + 1
         self.s.set_ctx(job["id"], watch_misses=n)
         if n >= 5:
-            self.stop_watching(job)
+            bad = job["ctx"].get("watch_failed")
+            self.stop_watching(
+                job,
+                (f"failed ({bad}), and I could not read" if bad else "could not be read, nor")
+                + f" whether the default branch is broken now: {str(error)[:200]}. I did not pause merges",
+            )
 
-    def stop_watching(self, job):
+    def stop_watching(self, job, what="had no result after two hours"):
         self.s.set_ctx(job["id"], watch_until=None)
         self.s.send(
             f"unwatched-{job['id']}",
             "notify",
-            text=f"CI on the merge of {job['full_name']} PR #{job['pr_number']} had no result after two "
-            "hours, so I stopped watching it. Check the default branch.",
+            text=f"CI on the merge of {job['full_name']} PR #{job['pr_number']} {what}. I stopped watching it. "
+            "Check the default branch.",
         )
 
     def check_merge(self, job):
@@ -2146,14 +2151,13 @@ class Engine:
         if state in ("success", "skipped"):
             s.set_ctx(job["id"], watch_until=None)
         elif state == "failure":
+            s.set_ctx(job["id"], watch_failed=", ".join(n for n, _ in bad)[:120])
             # Read everything first: a failed read must leave the job watched.
             before_state, before = self.gh.ci(
                 job["full_name"],
                 self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
             )
-            fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(
-                job, bad
-            )
+            fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job)
             self.broke_main(
                 job, bad, before if before_state == "failure" else [], fixed
             )
@@ -2209,8 +2213,9 @@ class Engine:
                 return ("success" if other else state), bad
         return "pending", []
 
-    def fixed_since(self, job, bad):
-        """Whether the checks a merge broke have stopped failing. The newest later commit with a result decides."""
+    def fixed_since(self, job):
+        """Whether the default branch passes again. The newest later commit with a result decides. One that fails
+        another check is no proof: the check this merge broke may not have run on it."""
         repo = self.repo(job)
         repo.fetch()
         later = repo.m(
@@ -2219,11 +2224,9 @@ class Engine:
             f"{job['ctx']['merge_sha']}..{repo.default}",
         )
         for commit in later.split()[:20]:
-            state, now = self.gh.ci(job["full_name"], commit)
-            if state == "success":
-                return True
-            if state == "failure":
-                return not {n for n, _ in bad} & {n for n, _ in now}
+            state = self.gh.ci(job["full_name"], commit)[0]
+            if state in ("success", "failure"):
+                return state == "success"
         return False
 
     def broke_main(self, job, bad, before, fixed=False):
