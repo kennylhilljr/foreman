@@ -159,7 +159,7 @@ def take(e):
     e.poll_at.pop("marker", None)
     return (
         "This Mac now holds the owner marker. It starts work in about three minutes, which gives the other Mac "
-        "time to notice and stop. This Mac does not know what the other one did. If the other Mac's latest backup "
-        "is not restored here, do that now, or work that already has a pull request is built again. The steps are "
-        "in the README under Back up and restore."
+        "time to notice and stop. If you stopped the other Mac and then copied its database here, nothing more is "
+        "needed. Only if that Mac is gone, restore its latest backup now, or work that already has a pull request "
+        "is built again. The steps are in the README under Move to a Mac Studio."
     )

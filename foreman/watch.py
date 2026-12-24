@@ -46,7 +46,7 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
     path = Path(home) / "state" / "foreman.db"
     if not path.exists():
         return [MISSING]
-    db = None
+    db, out = None, []
     try:
         db = connect(path, readonly=True)
 
@@ -63,7 +63,6 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
         boot = val("SELECT min(at) FROM event WHERE kind='boot' AND at>?", tick)
         if boot and now - boot < GRACE:
             return []
-        out = []
         if now - tick > 240:
             out.append(f"the main loop last ran {int(now - tick)} s ago")
         if val("SELECT v FROM meta WHERE k='standby'"):
@@ -106,13 +105,16 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
         if late and not val("SELECT 1 FROM meta WHERE k='paused' AND v!=''"):
             out.append(f"{late} jobs are past their time limit and nobody was told")
         return out
-    except Exception as x:  # a damaged database must end in an alert, not a traceback
+    # A damaged database must end in an alert, not a traceback.
+    except sqlite3.Error as x:
         if isinstance(x, sqlite3.OperationalError):
             if "no such table" in str(x):
                 return [MISSING]
             if "locked" in str(x) and now - beat_at(home) <= 240:
                 return []  # busy, and the loop is moving
         return [f"the database cannot be read: {type(x).__name__}: {x}"[:300]]
+    except Exception as x:  # a bad setting or a bug, which a restart would not repair
+        return out + [f"the watcher's check failed: {type(x).__name__}: {x}"[:300]]
     finally:
         if db:
             db.close()

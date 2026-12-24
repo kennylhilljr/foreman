@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -103,6 +104,52 @@ class Watcher(Quiet):
             found, run = self.check()
         self.assertEqual(found, [])
         run.assert_not_called()
+
+    def test_a_bad_setting_alerts_without_a_restart(self):
+        self.enable()
+        self.add_job("ready")
+        self.s.meta("last_tick", self.s.now())
+        (self.home / "config.json").write_text('{"state_limit": {"ready": "4h"}}')
+        found, run = self.check()
+        self.assertIn("the watcher's check failed", found[0])
+        run.assert_not_called()
+        self.assertTrue(any("check failed" in t for t in self.sent))
+        # A loop that has stopped is still seen, and restarted, beside the bad setting.
+        self.s.meta("last_tick", self.s.now() - 1000)
+        (self.home / "state" / "beat").unlink(missing_ok=True)
+        found, run = self.check()
+        self.assertIn("main loop", found[0])
+        self.assertIn("kickstart", run.call_args_list[0].args[0])
+
+    def test_a_locked_database_is_left_alone_while_the_loop_moves(self):
+        beat = self.home / "state" / "beat"
+        beat.parent.mkdir(parents=True, exist_ok=True)
+        locked = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(watch, "connect", side_effect=locked):
+            beat.write_text(str(self.s.now()))
+            found, run = self.check()
+            self.assertEqual(found, [])
+            run.assert_not_called()
+            beat.write_text(str(self.s.now() - 1000))
+            found, run = self.check()
+        self.assertIn("database is locked", found[0])
+        self.assertIn("kickstart", run.call_args_list[0].args[0])
+
+    def test_a_rebuild_waits_long_only_while_foreman_runs(self):
+        beat = self.home / "state" / "beat"
+        beat.parent.mkdir(parents=True, exist_ok=True)
+        beat.unlink(missing_ok=True)
+        answer = {"ok": True, "text": "done"}
+        with (
+            mock.patch.object(config, "HOME", self.home),
+            mock.patch.object(cli.inbox, "reply", return_value=answer) as reply,
+            mock.patch("builtins.print"),
+        ):
+            for age, wait in ((None, 20), (1000, 20), (0, 1800)):
+                if age is not None:
+                    beat.write_text(str(int(time.time()) - age))
+                self.assertEqual(cli.main(["rebuild"]), 0)
+                self.assertEqual(reply.call_args.args[2], wait, age)
 
 
 class Messages(Quiet):
@@ -263,7 +310,9 @@ class Workers(Quiet):
         a = self.codex_triage()
         self.clock.t += 3600
         self.e.tick()
-        self.assertEqual(self.s.val("SELECT state FROM attempt WHERE id=?", a["id"]), "running")
+        self.assertEqual(
+            self.s.val("SELECT state FROM attempt WHERE id=?", a["id"]), "running"
+        )
         self.clock.t += 60
         self.command("park", job=a["job_id"])
         cap = int(self.s.meta(f"cap:{a['id']}"))
@@ -274,6 +323,18 @@ class Workers(Quiet):
         a = self.codex_triage()
         self.clock.t += 300
         marker.stand_by(self.e, "another Mac holds the owner marker")
+        self.assertGreater(self.tokens(a), 200_000)
+
+    def test_a_codex_worker_that_disappears_still_counts_its_tokens(self):
+        a = self.codex_triage()
+        self.clock.t += 300
+        pid = self.s.val("SELECT pid FROM attempt WHERE id=?", a["id"])
+        workers.kill(pid, grace=1)
+        self.assertFalse((self.e.run_dir(a["id"]) / "exit").exists())
+        self.e.watch_attempts()
+        self.assertEqual(
+            self.s.val("SELECT state FROM attempt WHERE id=?", a["id"]), "lost"
+        )
         self.assertGreater(self.tokens(a), 200_000)
 
 
