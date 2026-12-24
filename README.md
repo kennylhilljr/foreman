@@ -122,6 +122,22 @@ Spending is capped at `cap_usd` (130) for each period from the 13th to the 13th 
 
 When the API cannot give a verdict (cap reached, no key, errors, refusal, a diff over `max_input_chars`), Claude or Codex reviews that commit as before. After a key, sign-in or credit problem, `foreman canary openai` tries it again.
 
+## Compare a new model or prompt
+
+Before you change a default model or a prompt, run past issues through triage and review again and compare.
+
+```sh
+foreman replay
+foreman replay --candidate provider=codex,model=gpt-5.6-sol --yes
+foreman replay --cases ~/.foreman/replay/STAMP/cases.json --candidate prompts=~/new-prompts --yes
+```
+
+Without `--yes` it only lists the cases and how many model runs it would start. These runs spend real tokens from your plan, and they don't count against Foreman's daily caps.
+
+It picks up to 10 merged jobs that a model reviewed, newest first and at most 3 from a repository (`--limit` changes the 10). Each runs under the current config and under every `--candidate`, which takes `provider=`, `model=` (with a provider) and `prompts=`, a folder holding `triage.md` and `reviewer.md`. The report is in `~/.foreman/replay/STAMP/report.md` and `report.json`, with tokens, minutes, triage action and risk, review verdict, and how many of the first review's blocking findings were found again (same file, within 10 lines). `cases.json` beside it lets a later run use the same cases.
+
+It reads the database and Foreman's local mirrors without fetching, and writes nothing to the database, GitHub or Slack. It does not build or test anything, never calls the paid OpenAI API, and does not judge whether a new finding is right. The end of each report lists what else it leaves out.
+
 ## Phases and gates
 
 Foreman starts by only watching, and moves forward by itself when every check for the current phase passes. Moving forward turns on more repositories, so it can begin merging without another word from you. It sends a message each time. `foreman rollout` shows the current checks. `foreman rollout --advance` skips them.

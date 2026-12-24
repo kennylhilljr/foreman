@@ -195,7 +195,7 @@ The owner made these in the design or since. They are Decided.
 | FR-65 | Foreman shall encrypt each backup and upload it to S3. | P1 | Decided | Partly built | The bucket is defined in `deploy/aws/main.tf`; no code encrypts or uploads |
 | FR-66 | When Foreman starts, it shall check an owner marker in GitHub, and shall not run if another Mac holds it. | P1 | Decided | Built and tested | `marker.py`; safety class `Marker`. A Mac without the marker watches and starts nothing. `daemon.lock` still covers one Mac (units `test_two_daemons_cannot_run_together`) |
 | FR-67 | If the database is lost, then `foreman rebuild` shall recreate jobs from GitHub. | P2 | Decided | Built and tested | `rebuild.py`; safety class `Rebuild`. Rules, goals and spending come only from a backup |
-| FR-68 | Before a default model or prompt changes, a replay suite shall run past issues through planning and review and compare cost and findings. | P2 | Decided | Not built | `tests/` holds no replay suite |
+| FR-68 | Before a default model or prompt changes, a replay suite shall run past issues through planning and review and compare cost and findings. | P2 | Decided | Built and tested | `replay.py`, `foreman replay`: tests in `tests/test_replay.py` with fake models. The owner starts it; nothing makes them before a change. Not run against real models. Triage stands for planning, and OpenAI API reviews are not replayed |
 | FR-69 | When the move to the Mac Studio starts, after the end of February 2027, Foreman shall run there in watching mode for 48 hours before it takes over. | P1 | Decided | Not built | The README has manual steps; it does not include the 48 hours |
 | FR-70 | When the owner runs `deploy/install.sh`, it shall install and start three services, and shall refuse a Python older than 3.13. | P1 | Proposed | Built and tested | units class `Install` |
 | FR-71 | When a job or goal has no live worker, Foreman shall kill any process still running in its folder whose parent has ended. | P2 | Proposed | Built and tested | `engine.leftovers`, every 15 minutes; faults `test_processes_a_finished_job_detached_are_killed`, on a Mac only |
@@ -217,10 +217,10 @@ The owner made these in the design or since. They are Decided.
 
 | Kind | Built and tested | Built but untested | Partly built | Not built | Total |
 | --- | --- | --- | --- | --- | --- |
-| Functional | 46 | 9 | 9 | 7 | 71 |
+| Functional | 47 | 9 | 9 | 6 | 71 |
 | Must never happen | 8 | 1 | 1 | 0 | 10 |
 | Non-functional | 5 | 1 | 1 | 1 | 8 |
-| All | 59 | 11 | 11 | 8 | 89 |
+| All | 60 | 11 | 11 | 7 | 89 |
 
 The full suite, `python3 -m unittest`, ran on 24 December 2026 in a fresh clone on a Mac: 268 tests passed in 340 seconds and none was skipped. An earlier run in a restricted shell, which did not allow a local port, had 24 errors and 1 failure.
 

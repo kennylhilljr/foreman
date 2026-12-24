@@ -77,6 +77,7 @@ flowchart LR
 | `marker.py` | The file in GitHub that says which Mac runs Foreman |
 | `rebuild.py` | Jobs from GitHub after the database was lost |
 | `rollout.py` | Phases and their gates |
+| `replay.py` | Past issues run again through triage and review, to compare models and prompts |
 | `cli.py`, `web.py`, `watch.py`, `daemon.py`, `config.py`, `prompts.py` | Entry points, settings and prompt loading |
 
 Prompts for the model roles are in `prompts/`, the JSON schemas for their answers in `schemas/`, and the page in `ui/`.
@@ -204,7 +205,9 @@ The last row applies to repositories whose hosting service deploys each push to 
 
 ### Command line
 
-The parser in `cli.py` defines `status`, `questions`, `rules`, `goal`, `stop-goal`, `answer`, `teach`, `rule`, `pause`, `resume`, `enable`, `disable`, `retry`, `park`, `rollout`, `canary`, `own`, `rebuild` and `open`, plus `daemon`, `web` and `watch` for the services. The [README](../../README.md) shows how to use them. A command that changes something writes one JSON file to the inbox and waits for the reply.
+The parser in `cli.py` defines `status`, `questions`, `rules`, `goal`, `stop-goal`, `answer`, `teach`, `rule`, `pause`, `resume`, `enable`, `disable`, `retry`, `park`, `rollout`, `canary`, `own`, `rebuild`, `replay` and `open`, plus `daemon`, `web` and `watch` for the services. The [README](../../README.md) shows how to use them. A command that changes something writes one JSON file to the inbox and waits for the reply.
+
+`replay` reads the database and the local mirrors, starts only triage and reviewer workers, and writes only under `replay/` in the Foreman home folder. It runs from the terminal only, and starts nothing without `--yes`.
 
 ### Page
 
@@ -301,7 +304,8 @@ Splitting `engine.py` waits for question 7 and for the work in progress to merge
 - Slack questions are answered by text through OpenClaw, with no buttons.
 - Time limits are longer than designed. Building has 2 hours (90 minutes in the design), and reviewing has 60 minutes (20 in the design).
 - The OpenAI reviewer, its dollar cap, and the handling of Dependabot updates were added later.
-- The scout, repository creation, offered rules and the replay suite are not built.
+- The scout, repository creation and offered rules are not built.
+- The replay suite (`foreman replay`) stands triage in for planning and does not replay OpenAI API reviews.
 
 ## 14. Commands in these documents
 

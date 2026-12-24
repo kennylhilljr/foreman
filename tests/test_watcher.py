@@ -473,6 +473,28 @@ class Silence(Quiet):
             self.step(1000)
         self.assertEqual(sum("has failed" in t for t in self.sent), 1)
 
+    def test_a_default_branch_that_breaks_again_is_reported_again(self):
+        self.enable()
+
+        def red(*checks):
+            self.e.red_main(REPO, set(checks))
+            return len(self.queued("red-main-%"))
+
+        def hours(n, *checks):
+            for _ in range(n):
+                self.clock.t += 3600
+                count = red(*checks)
+            return count
+
+        self.assertEqual(red("lint"), 0)
+        self.assertEqual(hours(4, "lint", "test"), 1)
+        self.assertEqual(hours(4, "docs"), 1)  # other checks: the count starts again
+        self.assertEqual(hours(1, "docs"), 2)
+        repo = {**self.gh.snapshot()["repos"][0], "issues": [], "prs": []}
+        self.e.sync_repo({**repo, "main_ci": "success"})
+        self.assertEqual(hours(4, "docs"), 2)  # fixed in between, so a new spell
+        self.assertEqual(hours(1, "docs"), 3)
+
     def test_one_canary_runs_while_github_is_paused(self):
         self.s.db.execute("UPDATE provider SET breaker='half_open' WHERE name='claude'")
         self.s.meta("github_pause", self.s.now() + 100_000)

@@ -41,6 +41,8 @@ PIP_ONLINE = (
     '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
 )
 BROKE = "the default branch broke after a merge"
+REOPENED = "the issue was reopened"
+FIRST_REVIEW = "This is the first review. It covers the whole change."
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
     "You cannot open the repository or run anything. You see only what is in this message: the diff and, below it, "
@@ -268,6 +270,8 @@ class Engine:
             main_ci=r["main_ci"],
             synced_at=s.now(),
         )
+        if r["main_ci"] == "success":
+            s.db.execute("DELETE FROM meta WHERE k=?", (f"red:{r['full_name']}",))
         # When Foreman first read this repository as its own, for the handoff from the old pipelines.
         key, owned = f"owned_at:{r['full_name']}", None
         if repo["enabled"]:
@@ -366,7 +370,7 @@ class Engine:
                 (s.now(), key),
             )
         note = "This issue was closed and then reopened, so the earlier work was not enough."
-        s.move(jid, "ready", "the issue was reopened")
+        s.move(jid, "ready", REOPENED)
         s.update(
             "job",
             jid,
@@ -951,15 +955,8 @@ class Engine:
         if job["state"] in ("done", "parked"):
             return
         # Checked before the failure count is cleared, so a second useless answer is not retried forever.
-        if role == "triage" and not usable_triage(result):
-            self.failed(a, "bad_output", "triage gave no usable plan")
-            return
-        if (
-            role == "reviewer"
-            and result["verdict"] == "changes"
-            and not blocking(result)
-        ):
-            self.failed(a, "bad_output", "the review asked for changes and named none")
+        if why := useless(role, result):
+            self.failed(a, "bad_output", why)
             return
         self.s.set_ctx(job["id"], tries=None, bad=None)
         getattr(self, "on_" + role)(self.s.job(job["id"]), a, result)
@@ -1759,7 +1756,7 @@ class Engine:
             main_state, main_bad = self.gh.ci(name, repo.rev(repo.default))
             names = {n for n, _ in bad}
             if main_state == "failure" and names <= {n for n, _ in main_bad}:
-                self.red_main(name, names)
+                self.red_main(name, {n for n, _ in main_bad})
                 s.move(
                     job["id"],
                     "waiting",
@@ -1796,10 +1793,11 @@ class Engine:
     def red_main(self, name, checks):
         """Tell the owner once when jobs have waited hours behind the same red default branch."""
         s, now, key = self.s, self.s.now(), f"red:{name}"
-        first, last = map(int, (s.meta(key) or f"{now} {now}").split())
-        if now - last > 7200:  # jobs look hourly, so a longer quiet means a new spell
+        first, last, before = json.loads(s.meta(key) or "[0, 0, []]")
+        # Jobs look hourly, so a longer quiet means a new spell. So do other failing checks.
+        if now - last > 7200 or not checks & set(before):
             first = now
-        s.meta(key, f"{first} {now}")
+        s.meta(key, json.dumps([first, now, sorted(checks)]))
         if now - first >= 14400:
             s.send(
                 f"red-main-{name}-{first}",
@@ -2634,49 +2632,25 @@ class Engine:
                 self.cfg["token_cap"]["rereview"],
             )
         else:
-            scope, diff = (
-                "This is the first review. It covers the whole change.",
-                repo.diff(repo.default, ctx["head"], **limit),
-            )
-        fields = {
-            "repo": job["full_name"],
-            "title": title,
-            "issue": issue,
-            "scope": scope,
-        }
+            scope, diff = FIRST_REVIEW, repo.diff(repo.default, ctx["head"], **limit)
+        fields = review_fields(job, title, issue, scope)
         if api:
             return self.api_review(job, repo, fields, diff), cap
-        text = prompts.render(
-            "reviewer", **fields, access=CAN_READ, diff=prompts.fence("diff", diff)
-        )
-        return text, cap
+        return reviewer_text(fields, diff), cap
 
     def start_model(self, job, role, provider):
         s, ctx, name = self.s, job["ctx"], job["full_name"]
-        issue = prompts.fence(f"issue {job['issue_number'] or ''}", job["body"])
-        session, resume, cap, risk = None, False, None, job["risk"]
-        if (ctx.get("facts") or {}).get("risk") == "high":
-            risk = "high"
+        title, issue = quoted(job)
+        session, resume, cap, risk = None, False, None, worker_risk(job)
         work = self.ensure_checkout(job)
         ctx = s.job(job["id"])["ctx"]
-        title = prompts.fence("title", job["title"])
         if role == "triage":
             others = s.all(
                 "SELECT issue_number, title FROM job WHERE repo_id=? AND id!=? AND state!='done' LIMIT 40",
                 job["repo_id"],
                 job["id"],
             )
-            text = prompts.render(
-                "triage",
-                repo=name,
-                number=job["issue_number"] or "",
-                title=title,
-                issue=issue + "\n" + (ctx.get("notes") or ""),
-                others=prompts.fence(
-                    "other issues",
-                    "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
-                ),
-            )
+            text = triage_text(job, ctx.get("notes"), others)
         elif role == "builder":
             if job["state"] == "ready":
                 s.move(job["id"], "building", "a worker is free")
@@ -2869,6 +2843,53 @@ def sweep(pid, run_dir):
             os.killpg(pid, signal.SIGKILL)
 
 
+# The replay suite builds its prompts with these too, so it compares what Foreman would really send.
+
+
+def quoted(job):
+    """(title, issue) of a job, fenced as data."""
+    return (
+        prompts.fence("title", job["title"]),
+        prompts.fence(f"issue {job['issue_number'] or ''}", job["body"]),
+    )
+
+
+def worker_risk(job):
+    facts = job["ctx"].get("facts") or {}
+    return "high" if facts.get("risk") == "high" else job["risk"]
+
+
+def triage_text(job, notes, others, folder=prompts.DIR):
+    title, issue = quoted(job)
+    return prompts.render(
+        "triage",
+        folder,
+        repo=job["full_name"],
+        number=job["issue_number"] or "",
+        title=title,
+        issue=issue + "\n" + (notes or ""),
+        others=prompts.fence(
+            "other issues",
+            "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
+        ),
+    )
+
+
+def review_fields(job, title, issue, scope):
+    return {"repo": job["full_name"], "title": title, "issue": issue, "scope": scope}
+
+
+def reviewer_text(fields, diff, folder=prompts.DIR):
+    """The review prompt for a model that can read the checkout."""
+    return prompts.render(
+        "reviewer",
+        folder,
+        **fields,
+        access=CAN_READ,
+        diff=prompts.fence("diff", diff),
+    )
+
+
 def usable_triage(r):
     needs = {"build": "acceptance", "split": "split", "ask": "question"}
     return r["action"] == "close" or bool(r.get(needs.get(r["action"], "")))
@@ -2876,6 +2897,15 @@ def usable_triage(r):
 
 def blocking(review):
     return [f for f in review["findings"] if f["priority"] != "P3"]
+
+
+def useless(role, result):
+    """Why an answer that fits its schema still cannot be acted on, or None."""
+    if role == "triage" and not usable_triage(result):
+        return "triage gave no usable plan"
+    if role == "reviewer" and result["verdict"] == "changes" and not blocking(result):
+        return "the review asked for changes and named none"
+    return None
 
 
 def short(job):
