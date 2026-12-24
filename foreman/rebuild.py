@@ -54,6 +54,7 @@ def run(e):
             m = re.match(r"foreman/(\d+)-", p["branch"])
             if p["author"] != BOT or not p["branch"].startswith("foreman/"):
                 continue
+            e.beat()  # the watcher restarts a loop that says nothing for four minutes
             where = f"{r['full_name']} PR #{p['number']}"
             names.add(r["full_name"])
             jid = s.val(
@@ -86,7 +87,7 @@ def run(e):
     if parked:
         text += (
             f" Parked, because the pull request names no checks to run: {', '.join(parked)}. Add checks for the "
-            "repository under repos in config.json, then: foreman retry <job>."
+            "repository under repos in config.json, restart Foreman with sh deploy/install.sh, then: foreman retry <job>."
         )
     if planned:
         goals = ", ".join(f"{g['full_name']} #{g['source'][6:]}" for g in planned)

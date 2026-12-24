@@ -157,6 +157,17 @@ class Spike(Case):
         self.e.check_spike()
         self.assertIsNone(self.e.spike)
 
+    def test_a_goal_is_planned_only_after_a_resume(self):
+        self.week()
+        self.use(0, 95_000_000)
+        self.enable()
+        self.command("goal", repo=REPO, text="Do a thing")
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.calls("planner"), [])
+        self.command("resume")
+        self.until(lambda: self.calls("planner"))
+
     def test_work_under_way_still_finishes(self):
         n = self.gh.issue(REPO, "Change one to two")
         self.enable()
@@ -386,6 +397,15 @@ class Marker(Started):
         self.e.tick()
         self.assertIn("owner marker", watch.problems(self.home, self.clock.t)[0])
 
+    def test_a_failed_lookup_does_not_make_another_id(self):
+        slow = subprocess.TimeoutExpired("ioreg", 30)
+        with (
+            mock.patch.object(marker.subprocess, "run", side_effect=slow),
+            mock.patch.object(marker.sys, "platform", "darwin"),
+            self.assertRaises(SystemExit),
+        ):
+            marker.machine({"marker_repo": REPO})
+
     def test_the_id_names_no_machine(self):
         self.assertRegex(marker.machine({}), r"^[0-9a-f]{16}$")
 
@@ -546,6 +566,42 @@ class Rebuild(Case):
         self.lose_everything()
         self.assertIn("Parked, because", self.command("rebuild")["text"])
         self.assertEqual(self.job(n)["state"], "parked")
+
+    def lose_all_but_an_old_body(self):
+        """A pull request from before Foreman wrote the checks into its last line."""
+        n = self.open_pr()
+        for p in self.gh.prs.values():
+            p["body"] = "no list here"
+        self.lose_everything()
+        return n
+
+    def test_a_retry_after_adding_checks_runs_them(self):
+        n = self.lose_all_but_an_old_body()
+        built = len(self.calls("builder"))
+        self.command("rebuild")
+        self.cfg["repos"] = {REPO: {"checks": ["test -d src"]}}
+        self.boot()
+        self.enable()
+        self.assertTrue(self.command("retry", job=self.job(n)["id"])["ok"])
+        self.until(self.state_is(n, "reviewing", "needs_decision"))
+        self.assertEqual(len(self.calls("builder")), built)
+
+    def test_a_rebuilt_job_that_keeps_failing_gets_a_fresh_builder(self):
+        n = self.lose_all_but_an_old_body()
+        self.cfg["repos"] = {REPO: {"checks": ["false"]}}
+        self.command("rebuild")
+        self.enable()
+        more = [{"files": {"src/a.txt": f"{i}\n"}} for i in range(9)]
+        self.plan("builder", *more)
+        self.until(self.state_is(n, "parked"))
+        self.assertIn("after a fresh builder", self.job(n)["wait_reason"])
+
+    def test_a_long_rebuild_tells_the_watcher_it_moves(self):
+        self.open_pr()
+        self.lose_everything()
+        with mock.patch.object(self.e, "beat") as beat:
+            self.command("rebuild")
+        beat.assert_called()
 
     def test_checks_from_the_config_are_enough(self):
         n = self.open_pr()

@@ -1452,8 +1452,9 @@ class Engine:
             shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
         # A question about the old attempt would be handed back in place of any new one.
         self.withdraw(job["id"])
-        # A job never triaged has nothing to verify it with, so it goes back to triage.
-        if not job["acceptance"]:
+        # A job never triaged has nothing to verify it with, so it goes back to triage. One with a pull request was
+        # triaged before a rebuild, and is tested with the repository's own checks.
+        if not job["acceptance"] and not job["pr_number"]:
             s.move(job["id"], "ready", "triage first")
         elif job["state"] not in ("ready", "building", "fixing"):
             s.move(

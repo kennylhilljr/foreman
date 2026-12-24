@@ -321,6 +321,10 @@ def do_retry(e, m, job, switch=False):
             s.set_ctx(j["id"], feedback=None, failure=None, ci_since=s.now())
             s.move(j["id"], "verifying", f"retried by {m['by']}")
             return f"Job {j['id']} will run its checks again on the same commit, without a builder."
+        if not switch and never_tested(j):
+            s.set_ctx(j["id"], ci_since=s.now())
+            s.move(j["id"], "verifying", f"retried by {m['by']}")
+            return f"Job {j['id']} will run its checks on the same commit, without a builder."
         keep = unpushed_work(e, j)
         s.move(
             j["id"], "fixing" if j["pr_number"] else "ready", f"retried by {m['by']}"
@@ -360,6 +364,18 @@ def checks_were_the_problem(j):
         and ctx.get("verified") != ctx["head"]
         and ctx.get("failure") in ("blocked", "no_change")
         and (ctx.get("feedback") or "").startswith("A command failed")
+    )
+
+
+def never_tested(j):
+    """Whether a pull request's commit was never tested and nobody asked for a change, as after a rebuild."""
+    ctx = j["ctx"]
+    return bool(
+        j["pr_number"]
+        and ctx.get("head")
+        and not ctx.get("verified")
+        and not ctx.get("failure")
+        and not ctx.get("feedback")
     )
 
 

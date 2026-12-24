@@ -4,6 +4,7 @@ import hashlib
 import re
 import socket
 import subprocess
+import sys
 
 from . import outbox, workers
 from .github import GitHubError
@@ -22,11 +23,14 @@ def machine(cfg):
             ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         out = ""
     m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+    if not m and sys.platform == "darwin" and cfg.get("marker_repo"):
+        # Another id would make this Mac look like a second one. launchd starts Foreman again in a moment.
+        raise SystemExit("the hardware id of this Mac could not be read")
     name = m[1] if m else socket.gethostname()
     return hashlib.sha256(name.encode()).hexdigest()[:16]
 
