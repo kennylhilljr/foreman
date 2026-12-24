@@ -1098,6 +1098,18 @@ class Engine:
                 drop=True,
             )
             return
+        workflows = [p for p in paths if p.startswith(".github/workflows/")]
+        if workflows:
+            # The App may not push these, so the work goes ahead without them.
+            self.fix(
+                job,
+                "Foreman cannot push workflow files. Undo your changes to "
+                + ", ".join(workflows[:20])
+                + " and finish the rest of the job without them. In summary, give the exact workflow lines that are "
+                "still needed.",
+                drop=True,
+            )
+            return
         outside = [p for p in paths if not declared(p, job["files"] + r["extra_files"])]
         if outside and not ctx.get("scope_warned"):
             s.set_ctx(job["id"], scope_warned=True)
@@ -1123,29 +1135,7 @@ class Engine:
             feedback=None,
             outside=outside[:20] or None,
         )
-        if "workflow_change" in f["categories"]:
-            self.workflow_patch(job, sha)
-            return
         self.publish(s.job(job["id"]), sha)
-
-    def workflow_patch(self, job, sha):
-        """The App may not push workflow files, so the owner gets the finished change as a patch."""
-        repo = self.repo(job)
-        path = self.home / "state" / "patches" / f"job-{job['id']}.patch"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(repo.diff(repo.default, sha, limit=5_000_000))
-        self.ask(
-            job,
-            f"{short(job)} changes a CI workflow, which only you can push. The finished patch is at {path}.",
-            [
-                ("I will apply the patch", "park"),
-                ("Redo it without workflow changes", "answer"),
-            ],
-            "I will apply the patch",
-            "workflow_change",
-            job["ctx"].get("facts", {}),
-            owner_only=True,
-        )
 
     def publish(self, job, sha):
         s, repo = self.s, self.repo(job)

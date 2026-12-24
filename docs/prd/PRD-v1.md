@@ -155,7 +155,7 @@ The owner made these in the design or since. They are Decided.
 | FR-40 | If a job's merge breaks the default branch, then Foreman shall pause that repository and offer a revert. | P1 | Decided | Built and tested | faults `test_a_merge_that_breaks_main_pauses_and_the_revert_merges` |
 | FR-41 | When a minor or patch Dependabot update has passing CI, Foreman shall merge it without a model review, and shall ask about a major or workflow update. | P2 | Proposed | Built and tested | faults `test_a_minor_update_merges_after_a_failed_try`, `test_a_major_update_asks`, `test_a_workflow_update_only_asks` |
 | FR-42 | When Foreman merges a Dependabot update, it shall watch the default branch in the same way as after a job. | P1 | Proposed | Not built | `engine.dependency_pr` records no commit to watch, and `engine.watch_main` reads jobs only |
-| FR-43 | Where a change touches a CI workflow, Foreman shall save it as a patch and ask the owner to push it. | P2 | Proposed | Built and tested | faults `test_a_workflow_change_becomes_a_patch_and_a_question` |
+| FR-43 | Where a change touches a GitHub workflow file, Foreman shall have the builder take that file out and shall push the rest itself. It shall never ask the owner to push. | P2 | Decided | Built and tested | faults `test_a_workflow_file_is_taken_out_without_asking`, `test_a_builder_that_only_claims_a_workflow_change_is_still_pushed` |
 | FR-44 | Where `co_author` is set, each merged job shall credit that person as co-author. | P3 | Proposed | Built and tested | flow `test_the_owner_is_co_author_of_a_merged_change` |
 
 ### Questions, rules and messages
