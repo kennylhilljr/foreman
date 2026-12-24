@@ -41,6 +41,10 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
         out = []
         if now - tick > 240:
             out.append(f"the main loop last ran {int(now - tick)} s ago")
+        if val("SELECT v FROM meta WHERE k='standby'"):
+            if val("SELECT v FROM meta WHERE k='marker'") == "":
+                return out  # another Mac does the work, so nothing here can be late
+            out.append("the owner marker could not be checked, so no work runs")
         n = val(
             "SELECT count(*) FROM attempt WHERE state IN ('starting','running') AND lease_until<?",
             now - 300,
@@ -131,8 +135,23 @@ def main(home=None):
     tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(state_file)
-    heartbeat(cfg, ok=not found)
+    # A Mac that only watches must not hide that the one at work has died.
+    heartbeat(cfg, ok=not found and not standing_by(home))
     return found
+
+
+def standing_by(home):
+    path = Path(home) / "state" / "foreman.db"
+    if not path.exists():
+        return False
+    db = connect(path, readonly=True)
+    try:
+        r = db.execute("SELECT v FROM meta WHERE k='standby'").fetchone()
+        return bool(r and r[0])
+    except sqlite3.OperationalError:
+        return True  # it cannot say that it works, so it does not
+    finally:
+        db.close()
 
 
 def heartbeat(cfg, ok):

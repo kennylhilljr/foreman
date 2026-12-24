@@ -28,6 +28,8 @@ def main(argv=None):
         "rollout",
         "pause",
         "resume",
+        "own",
+        "rebuild",
     ):
         q = sub.add_parser(name)
         if name in ("pause", "resume"):
@@ -123,10 +125,12 @@ def main(argv=None):
         args = {"provider": a.provider}
     elif cmd == "rollout":
         args = {"advance": a.advance}
-    elif a.repo:
+    elif cmd in ("pause", "resume") and a.repo:
         args = {"repo": a.repo}
     who, via = (a.slack_user, "slack") if a.slack_user else ("owner", "cli")
-    out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args))
+    # A rebuild fetches every repository that has a pull request, and its answer says what was not recovered.
+    wait = 1800 if cmd == "rebuild" else 20
+    out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args), wait)
     print(out["text"])
     return 0 if out["ok"] else 1
 
@@ -185,6 +189,10 @@ def show(cfg, a):
         f"Phase {st['stage']['n']}: {st['stage']['name']}. Main loop ran {age} s ago."
         + (f" Paused {st['paused']}." if st["paused"] else "")
     )
+    if st["standby"]:
+        print(
+            f"This Mac is only watching: {st['standby']}. To run Foreman here: foreman own"
+        )
     for j in st["jobs"]:
         if j["attempt"] or (j["enabled"] and j["state"] != "ready"):
             t = j["attempt"]

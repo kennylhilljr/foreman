@@ -120,11 +120,11 @@ The owner made these in the design or since. They are Decided.
 | FR-15 | While 4 model workers run, or 2 jobs are active in one repository, Foreman shall start no more there. Both limits shall come from the settings. | P1 | Decided | Built but untested | `engine.try_start` and `engine.blocked`; no test sets or reaches either limit |
 | FR-16 | While a job is changing a file, Foreman shall not start another job in that repository that names the same path. | P1 | Decided | Built and tested | flow `test_two_jobs_never_touch_one_file_together`. Only identical entries match; a glob does not match a path inside it |
 | FR-17 | While the load is above 1.5 times the core count or available memory is under 3,000 MB, Foreman shall start no new work. | P2 | Decided | Built but untested | `engine.host_busy`; `tests/harness.py` switches both checks off |
-| FR-18 | If a worker and its children pass 6 GB of memory, then Foreman shall stop that worker. | P2 | Decided | Not built | Nothing samples a worker's memory |
+| FR-18 | If a worker and its children pass 6 GB of memory, then Foreman shall stop that worker. | P2 | Decided | Built and tested | `engine.too_big`; safety class `Memory` |
 | FR-19 | When Foreman restarts, it shall find workers that still run, retry those that vanished, and repeat no push, pull request or merge. | P1 | Decided | Built and tested | faults class `Restarts` (9 tests on restarts and lost replies) and `test_random_faults` |
 | FR-20 | If a provider reports a usage limit or a sign-in failure, then Foreman shall stop using it and give the work to the other one. If both are out, then jobs shall wait with a wake time. | P1 | Decided | Built and tested | faults `test_quota_moves_the_work_and_does_not_charge_the_job`, `test_sign_in_failure`, `test_both_out_waits_with_a_time_then_a_canary_reopens` |
 | FR-21 | While a provider is over 80% of its daily token cap, only reviews, decisions, diagnoses and fixes shall start on it. At 100% nothing shall start on it until the next UTC day. | P2 | Decided | Built but untested | `budgets.available`; no test reaches either threshold for Claude or Codex |
-| FR-22 | If a day's token use reaches three times the average of the last 7 days, then Foreman shall pause new builds and alert the owner. | P2 | Decided | Not built | No average is computed anywhere |
+| FR-22 | If a day's token use reaches three times the average of the last 7 days, then Foreman shall pause new builds and alert the owner. | P2 | Decided | Built and tested | `budgets.spike`; safety class `Spike`. It needs a week of history and at least 50 million tokens that day |
 | FR-23 | If a change still fails after two fix rounds, then one fresh builder on the other provider shall try, and after that the job shall be parked. | P1 | Decided | Built and tested | flow `test_stops_after_two_rounds_and_one_fresh_builder` |
 | FR-24 | If a job passes its time limit, then Foreman shall record it, and shall diagnose or park work stuck in checks or merging. | P1 | Decided | Built and tested | faults `test_ci_that_never_ends_parks_the_job`; units `test_a_late_job_nobody_reported_is_seen` |
 | FR-25 | Where a provider is set to `api` sign-in, Foreman shall run it on an API key with a dollar cap. | P2 | Decided | Partly built | Works for OpenAI reviews only. For Claude and Codex `auth_mode` is stored and shown, and nothing acts on it |
@@ -193,8 +193,8 @@ The owner made these in the design or since. They are Decided.
 | FR-63 | While Foreman is healthy, the watcher shall send a heartbeat to AWS each minute, and AWS shall email the owner after 10 minutes without one. | P1 | Decided | Built but untested | `watch.heartbeat`, `deploy/aws/main.tf`. The module has not been validated, per its own README |
 | FR-64 | Foreman shall copy its database every hour, and shall keep 24 hourly and 30 daily copies. | P1 | Decided | Built but untested | `daemon.backup`; neither the copy nor the restore steps in the README have a test |
 | FR-65 | Foreman shall encrypt each backup and upload it to S3. | P1 | Decided | Partly built | The bucket is defined in `deploy/aws/main.tf`; no code encrypts or uploads |
-| FR-66 | When Foreman starts, it shall check an owner marker in GitHub, and shall not run if another Mac holds it. | P1 | Decided | Not built | `daemon.lock` covers one Mac only (units `test_two_daemons_cannot_run_together`) |
-| FR-67 | If the database is lost, then `foreman rebuild` shall recreate jobs from GitHub. | P2 | Decided | Not built | No such command in `cli.py` |
+| FR-66 | When Foreman starts, it shall check an owner marker in GitHub, and shall not run if another Mac holds it. | P1 | Decided | Built and tested | `marker.py`; safety class `Marker`. A Mac without the marker watches and starts nothing. `daemon.lock` still covers one Mac (units `test_two_daemons_cannot_run_together`) |
+| FR-67 | If the database is lost, then `foreman rebuild` shall recreate jobs from GitHub. | P2 | Decided | Built and tested | `rebuild.py`; safety class `Rebuild`. Rules, goals and spending come only from a backup |
 | FR-68 | Before a default model or prompt changes, a replay suite shall run past issues through planning and review and compare cost and findings. | P2 | Decided | Not built | `tests/` holds no replay suite |
 | FR-69 | When the move to the Mac Studio starts, after the end of February 2027, Foreman shall run there in watching mode for 48 hours before it takes over. | P1 | Decided | Not built | The README has manual steps; it does not include the 48 hours |
 | FR-70 | When the owner runs `deploy/install.sh`, it shall install and start three services, and shall refuse a Python older than 3.13. | P1 | Proposed | Built and tested | units class `Install` |
@@ -216,10 +216,10 @@ The owner made these in the design or since. They are Decided.
 
 | Kind | Built and tested | Built but untested | Partly built | Not built | Total |
 | --- | --- | --- | --- | --- | --- |
-| Functional | 39 | 10 | 9 | 12 | 70 |
+| Functional | 43 | 10 | 9 | 8 | 70 |
 | Must never happen | 8 | 1 | 1 | 0 | 10 |
 | Non-functional | 5 | 1 | 1 | 1 | 8 |
-| All | 52 | 12 | 11 | 13 | 88 |
+| All | 56 | 12 | 11 | 9 | 88 |
 
 The full suite, `python3 -m unittest`, ran on 24 December 2026 in a fresh clone on a Mac: 268 tests passed in 340 seconds and none was skipped. An earlier run in a restricted shell, which did not allow a local port, had 24 errors and 1 failure.
 
@@ -233,8 +233,7 @@ These need no purchase, account or decision from the owner. The first is already
 2. Watch the default branch after a Dependabot merge (FR-42).
 3. Warn when the 70 repository or 30 pull request limit cuts the list short, then read every page (FR-4). The phase 4 check counts only the repositories it was given, so it would pass with some missing.
 4. Test the hourly backup and the restore steps (FR-64).
-5. Refuse to run while another Mac holds the owner marker (FR-66). This has to come before the move in phase 5.
-6. Test the worker limits and the daily cap thresholds (FR-15, FR-21).
+5. Test the worker limits and the daily cap thresholds (FR-15, FR-21).
 
 ## 11. Data
 

@@ -125,6 +125,8 @@ def deliver(e, limit=6):
     ):
         if m["target"] in GITHUB and not e.gh_ok():
             continue  # the pause began during this batch
+        if not e.owns():
+            return  # another Mac took over during this batch
         e.beat()  # a hung Slack send takes a minute
         try:
             p = json.loads(m["payload_json"])

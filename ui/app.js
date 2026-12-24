@@ -491,6 +491,7 @@ function banner() {
   if (S && S.health.last_sync && now() - S.health.last_sync > S.health.sync_seconds * 2)
     problems.push("Stale data: GitHub was last read " + ago(S.health.last_sync) + ".");
   if (S && S.paused) problems.push("Foreman is paused " + S.paused + ".");
+  if (S && S.standby) problems.push("This Mac is only watching: " + S.standby + ".");
   const el = $("banner");
   const text = problems.join(" ");
   if (el.textContent !== text) el.textContent = text;

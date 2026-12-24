@@ -69,6 +69,7 @@ class Store:
         self.db = connect(path)
         self.clock = clock
         self.depth = 0
+        self.last_run = 0  # the highest attempt number that has a run folder
         self.db.executescript((Path(__file__).parent / "schema.sql").read_text())
 
     def now(self):
@@ -211,8 +212,11 @@ class Store:
             fence = (
                 self.val(f"SELECT max(fence) FROM attempt WHERE {key}=?", value) or 0
             ) + 1
+            # A restored database counts from an older number, and a used run folder would end the new worker at once.
+            last = self.val("SELECT max(id) FROM attempt") or 0
             aid = self.insert(
                 "attempt",
+                id=max(last, self.last_run) + 1,
                 job_id=job_id,
                 goal_id=goal_id,
                 role=role,
@@ -234,6 +238,13 @@ class Store:
                 fence=fence,
             )
         return aid, fence
+
+    def restart_clocks(self, repo_id=None):
+        """Time in which a job could not run counts against no limit. Without a repository, this covers every job."""
+        self.db.execute(
+            f"UPDATE job SET state_since=? WHERE state IN ({','.join('?' * len(WORK))}) AND (? IS NULL OR repo_id=?)",
+            (self.now(), *WORK, repo_id, repo_id),
+        )
 
     def finish_attempt(self, attempt_id, fence, state, error_class=None, result=None):
         """False when the result is stale: the attempt already ended, or a newer one exists."""

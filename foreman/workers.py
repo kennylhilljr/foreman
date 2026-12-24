@@ -329,6 +329,27 @@ def alive(pid, run_dir):
     return is_worker(pid)
 
 
+def tree(pid):
+    """(process ids, memory in MB) of a worker, everything in its group and everything those started.
+    None when it could not be measured."""
+    try:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,rss="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = [[int(x) for x in line.split()] for line in out.splitlines()]
+    if not rows:
+        return None
+    mine = {r[0] for r in rows if pid in (r[0], r[2])}
+    while more := {r[0] for r in rows if r[1] in mine} - mine:
+        mine |= more
+    return sorted(mine), sum(r[3] for r in rows if r[0] in mine) // 1024
+
+
 def kill(pid, grace=5):
     if not pid:  # killpg(0) would be Foreman's own group
         return

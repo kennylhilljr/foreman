@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import budgets, goals, policy, prompts, workers
+from . import budgets, goals, marker, policy, prompts, rebuild, workers
 from .git import Conflict, GitError, Repo, Unreachable, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
@@ -64,11 +64,20 @@ class Engine:
     def __init__(self, store, gh, cfg, clock=time.time):
         self.s, self.gh, self.cfg, self.clock = store, gh, cfg, clock
         self.home = Path(cfg["home"])
+        runs = (d.name for d in self.home.glob("runs/*"))
+        store.last_run = max((int(n) for n in runs if n.isdecimal()), default=0)
         self.host = socket.gethostname().split(".")[0]
         self.streams = {}
         self.offsets = {}
         self.poll_at = {}
         self.repos = {}
+        self.snap = None
+        self.spike = None
+        self.owner = False
+        self.noted = {}  # what the last marker checks found
+        self.unsure = False  # the marker could not be read, and an earlier answer still counts
+        self.leaving = ""  # why this Mac has to stop its workers, until it has
+        self.machine = marker.machine(cfg)
         budgets.seed(store, cfg)
         gh.beat = self.beat  # git calls report progress through it
 
@@ -76,8 +85,8 @@ class Engine:
 
     def tick(self):
         s = self.s
-        for step in (
-            self.after_gap,
+        self.after_gap()
+        steps = (
             self.commands,
             self.apply_pending,
             self.sync,
@@ -86,7 +95,12 @@ class Engine:
             self.advance,
             self.limits,
             self.start_work,
-        ):
+        )
+        watching = (self.commands, self.sync)
+        for step in steps:
+            # Asked before each step: a tick can last longer than the wait of a Mac that takes over.
+            if step not in watching and not self.owns():
+                continue
             try:
                 step()
             except GitHubError as e:
@@ -105,6 +119,16 @@ class Engine:
                     error=f"{type(e).__name__}: {e}"[:500],
                 )
             self.beat()
+
+    def owns(self):
+        return marker.owns(self)
+
+    def hold(self):
+        """Called right before a push, a merge or a new worker: stop if another Mac took over meanwhile."""
+        if self.unsure:
+            self.poll_at.pop("marker", None)
+        if not self.owns() or self.unsure:
+            raise GitHubError("it is not certain that this Mac holds the owner marker")
 
     def beat(self):
         """Tell the watcher the loop is moving, without waiting for the tick to end."""
@@ -175,7 +199,7 @@ class Engine:
     def sync(self):
         if not self.gh_ok() or not self.due("sync", self.cfg["sync_seconds"]):
             return
-        snap = self.gh.snapshot()
+        snap = self.snap = self.gh.snapshot()
         s = self.s
         path = self.home / "state" / "snapshot.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -520,6 +544,7 @@ class Engine:
         local=None,
     ):
         """Start one attempt. The row exists before the process, so a crash here can't lose a worker."""
+        self.hold()
         s = self.s
         model = (
             "local"
@@ -720,6 +745,8 @@ class Engine:
         for a in s.all(
             "SELECT * FROM attempt WHERE state IN ('starting','running') ORDER BY id"
         ):
+            if not self.owns():
+                return  # lost while the last result was applied, and owns() stopped the other workers
             st, fresh = self.read_stream(a)
             changes = {}
             if fresh:
@@ -755,6 +782,8 @@ class Engine:
                 self.stop(a, "silent", f"no event for {quiet} s")
             elif now > a["lease_until"]:
                 self.stop(a, "timeout", "ran past its time limit")
+            elif over := self.too_big(a):
+                self.stop(a, "memory", *over)
             elif cap and st.input + st.output > cap:
                 self.stop(
                     a,
@@ -762,8 +791,27 @@ class Engine:
                     f"used {st.input + st.output:,} tokens, over its cap of {cap:,}",
                 )
 
-    def stop(self, a, cls, why):
+    def too_big(self, a):
+        """(why, process ids) if a worker has to stop for the memory it and its children hold, or None."""
+        limit = self.cfg["worker_max_mb"]
+        if not limit or not self.due(f"memory{a['id']}", 10):
+            return None
+        found = workers.tree(a["pid"])
+        if not found:
+            if self.due("memory_unknown", 3600):
+                self.s.event("memory_unknown", a["job_id"], a["id"])
+            return None
+        pids, mb = found
+        if mb <= limit:
+            return None
+        return f"used {mb:,} MB of memory, over {limit:,}", pids
+
+    def stop(self, a, cls, why, pids=()):
+        """pids are children that may have left the worker's group, so a kill of the group misses them."""
         workers.kill(a["pid"])
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
         if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
             self.failed(a, cls, why)
 
@@ -1090,6 +1138,7 @@ class Engine:
 
     def publish(self, job, sha):
         s, repo = self.s, self.repo(job)
+        self.hold()
         repo.push(sha, job["branch"])
         s.set_ctx(job["id"], head=sha, verified=None, ci_since=s.now())
         s.update("job", job["id"], head_sha=sha)
@@ -1148,6 +1197,7 @@ class Engine:
         if job["issue_number"]:
             out.append(f"Closes #{job['issue_number']}")
         out.append(f"Built by {c.get('built_model')} under Foreman.")
+        out.append(rebuild.hidden(job["acceptance"]))
         return "\n\n".join(x for x in out if x)
 
     def on_verify(self, job, a, r):
@@ -1305,7 +1355,7 @@ class Engine:
             else:
                 budgets.open_breaker(s, p, now + 1800, "repeated provider errors")
         elif (
-            cls in ("start", "lost", "silent", "timeout", "bad_output")
+            cls in ("start", "lost", "silent", "timeout", "memory", "bad_output")
             and tries[cls] < 2
         ):
             pass  # the next tick tries once more
@@ -1404,8 +1454,9 @@ class Engine:
             shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
         # A question about the old attempt would be handed back in place of any new one.
         self.withdraw(job["id"])
-        # A job never triaged has nothing to verify it with, so it goes back to triage.
-        if not job["acceptance"]:
+        # A job never triaged has nothing to verify it with, so it goes back to triage. One with a pull request was
+        # triaged before a rebuild, and is tested with the repository's own checks.
+        if not job["acceptance"] and not job["pr_number"]:
             s.move(job["id"], "ready", "triage first")
         elif job["state"] not in ("ready", "building", "fixing"):
             s.move(
@@ -1574,6 +1625,7 @@ class Engine:
             pr = self.gh.pr(repo["full_name"], int(n))
             # Only the commit the question was about.
             if pr["state"] == "open" and pr["head"]["sha"] == sha:
+                self.hold()
                 self.gh.merge(repo["full_name"], int(n), sha, pr["title"])
                 return
             if pr["state"] == "open":
@@ -1626,6 +1678,7 @@ class Engine:
             "AND enabled=1 ORDER BY job.priority, job.id"
         ):
             self.beat()
+            self.hold()
             job = s.job(j["id"])
             if job["ctx"].get("pending") or self.working(job["id"]):
                 continue
@@ -1827,6 +1880,7 @@ class Engine:
         if self.gh.ci(name, ctx["head"])[0] in ("pending", "failure", "cancelled"):
             s.move(job["id"], "verifying", "CI changed after the review")
             return
+        self.hold()
         s.event("merge_try", job["id"], sha=ctx["head"])
         try:
             sha = self.gh.merge(
@@ -1884,6 +1938,7 @@ class Engine:
                     count=False,
                 )
             return
+        self.hold()
         s.set_ctx(job["id"], pushing=new)
         repo.push(new, job["branch"])
         self.brought_in(job, new)
@@ -2126,6 +2181,7 @@ class Engine:
                 s.send(f"question-{did}", "question", decision=did)
             return
         if self.gh.ci(name, sha)[0] == "success":
+            self.hold()
             self.gh.merge(name, n, sha, pr["title"])
             s.meta(key, s.now())
             s.event("dependency_merged", repo=name, pr=n)
@@ -2223,6 +2279,7 @@ class Engine:
                 )
             return
         self.canaries()
+        self.check_spike()
         busy = self.host_busy()
         order = {
             "merging": 0,
@@ -2239,6 +2296,7 @@ class Engine:
         rows.sort(key=lambda r: (order[r["state"]], r["priority"], r["id"]))
         for r in rows:
             self.beat()
+            self.hold()
             job = s.job(r["id"])
             try:
                 why = self.try_start(job, busy)
@@ -2272,8 +2330,27 @@ class Engine:
                     s.update("job", job["id"], wait_reason=why)
         goals.start(self, busy)
 
+    def check_spike(self):
+        """Pause new builds for the day when it uses three times the usual tokens, unless the owner said to go on."""
+        s, day = self.s, self.s.now() // budgets.DAY
+        over = budgets.spike(s, self.cfg)
+        if not over or s.meta("spike_ok") == str(day):
+            self.spike = None
+            return
+        used, average = (n / 1e6 for n in over)
+        self.spike = "today's token use is at least three times the last week's average"
+        s.send(
+            f"spike-{day}",
+            "notify",
+            urgent=True,
+            text=f"Today's token use, {used:.0f}M, is at least three times the last week's average of {average:.0f}M a "
+            "day. I start no new builds until tomorrow (UTC). Work under way finishes. To go on today: foreman resume",
+        )
+
     def blocked(self, job, busy):
         s = self.s
+        if self.spike and job["state"] == "ready" and not job["ctx"].get("revert"):
+            return self.spike
         if job["paused"] and job["state"] == "ready" and job["priority"] > 1:
             return f"repository paused: {job['paused']}"
         dep = s.one(

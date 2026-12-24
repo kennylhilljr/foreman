@@ -46,6 +46,23 @@ def used_today(store, provider):
     )
 
 
+def spike(store, cfg):
+    """(tokens today, daily average) once today reaches three times the last 7 days' average, else None."""
+    today = store.now() - store.now() % DAY
+    count = (
+        "SELECT coalesce(sum(input_tokens+output_tokens),0) FROM attempt "
+        "WHERE provider!='local' AND started_at>=? AND started_at<?"
+    )
+    first = store.val("SELECT min(started_at) FROM attempt WHERE provider!='local'")
+    if first is None or first >= today - 6 * DAY:
+        return None  # not a week of history yet
+    used = store.val(count, today, today + DAY)
+    average = store.val(count, today - 7 * DAY, today) // 7
+    if used < cfg["spike_min_tokens"] or used < 3 * average:
+        return None
+    return used, average
+
+
 def live(store, provider):
     return store.val(
         "SELECT count(*) FROM attempt WHERE provider=? AND state IN ('starting','running')",
