@@ -8,7 +8,8 @@ from unittest import mock
 from foreman import goals, workers
 from foreman.github import GitHubError
 
-from .harness import BUILD, REPO, Case
+from .harness import BUILD, REPO, Case, git
+from .test_faults import Fault
 
 PART = {
     "body": "Do it.",
@@ -383,6 +384,90 @@ class Settled(Case):
         self.assertEqual(self.gh.show(REPO, "src/a.txt"), "three")
         self.assertEqual(len(self.events("redo_on_branch")), 1)
 
+    def test_a_split_again_without_parking_files_the_new_work(self):
+        _, jid, part = self.half_split()
+        self.command("retry", job=jid)
+        parts = [{**A, "title": "Something else"}, B]
+        plan = {"action": "split", "split": parts, "risk": "normal"}
+        self.e.on_triage(self.s.job(jid), None, plan)
+        goals.split(self.e, self.s.job(jid), parts)
+        new = self.s.val("SELECT id FROM job WHERE title='Something else'")
+        self.assertIsNotNone(new)
+        self.check_can_start(new)
+        self.assertEqual(self.s.job(part)["state"], "parked")
+
+    def half_plan(self):
+        """A goal with part a filed and part b, which needs it, not yet."""
+        self.enable()
+        gid = goals.create(self.e, REPO, "Build it", "cli", "owner")
+        goals.set_ctx(self.s, gid, to_file=[A, B])
+        self.s.update("goal", gid, state="active")
+        self.gh.fail["create_issue"] = [None, GitHubError("502", 502)]
+        with self.assertRaises(GitHubError):
+            goals.file_or_give_up(self.e, goals.goal_row(self.s, gid))
+        return gid, self.s.val("SELECT id FROM job WHERE title='Add a'")
+
+    def test_retrying_a_part_keeps_it_held_while_the_plan_is_filed(self):
+        _, part = self.half_plan()
+        out = self.command("retry", job=part)
+        self.assertIn("once the rest", out["text"])
+        self.assertIn("held", self.s.job(part)["ctx"])
+
+    def test_retrying_a_part_keeps_it_held_while_its_parent_splits(self):
+        _, _, part = self.half_split()
+        self.command("retry", job=part)
+        self.assertIn("held", self.s.job(part)["ctx"])
+
+    def test_stopping_a_goal_links_its_filed_parts(self):
+        gid, a = self.half_plan()
+        goals.file_one(self.e, REPO, 1, B, "mark b", gid)
+        b = self.s.val("SELECT id FROM job WHERE title='Add b'")
+        goals.set_ctx(self.s, gid, filed={"a": a, "b": b})
+        self.command("stop_goal", goal=gid)
+        deps = self.s.all("SELECT job_id, needs_job_id FROM job_dep")
+        self.assertEqual(deps, [{"job_id": b, "needs_job_id": a}])
+        for part in (a, b):
+            self.command("retry", job=part)
+            self.assertNotIn("held", self.s.job(part)["ctx"])
+
+    def test_a_goal_that_keeps_failing_parks_its_filed_parts(self):
+        gid, part = self.half_plan()
+
+        def broken(*args):
+            raise ValueError("malformed reply")
+
+        self.gh.find_issue = broken
+        self.clock.t += 600
+        goals.start(self.e, None)
+        self.clock.t += 3700
+        goals.start(self.e, None)
+        self.assertEqual(goals.goal_row(self.s, gid)["state"], "parked")
+        self.assertEqual(self.s.job(part)["state"], "parked")
+        self.assertNotIn("held", self.s.job(part)["ctx"])
+
+    def test_refusals_are_counted_for_each_issue(self):
+        self.enable()
+        gid = goals.create(self.e, REPO, "Build it", "cli", "owner")
+        goals.set_ctx(self.s, gid, to_file=[A, B])
+        self.s.update("goal", gid, state="active")
+        no = [GitHubError("no", 403) for _ in range(4)]
+        self.gh.fail["create_issue"] = [*no, None, GitHubError("no", 422)]
+        for _ in range(5):
+            with self.assertRaises(GitHubError):
+                goals.file_or_give_up(self.e, goals.goal_row(self.s, gid))
+        goal = goals.goal_row(self.s, gid)
+        self.assertEqual((goal["state"], goal["ctx"]["refused"]), ("active", 1))
+
+    def test_the_split_comment_names_no_missing_part(self):
+        _, jid, part = self.half_split()
+        self.e.drop(self.s.job(part), {"bot:stop"})
+        goals.split(self.e, self.s.job(jid), [A, B])
+        said = self.s.val(
+            "SELECT payload_json FROM outbox WHERE idem_key LIKE 'split%'"
+        )
+        self.assertIn("Split into #", said)
+        self.assertNotIn("None", said)
+
     def goal_that_raises(self, error):
         self.enable()
         self.command("goal", repo="demo", text="Build it")
@@ -436,6 +521,86 @@ class Renamed(Case):
             self.s.val(
                 "SELECT payload_json FROM outbox WHERE idem_key LIKE 'renamed%'"
             ),
+        )
+
+
+class FaultPaths(Fault):
+    def test_a_result_nothing_can_use_stops_only_its_own_job(self):
+        first = self.issue("First")
+        self.plan("triage", {"hang": 30})
+        a = self.running("triage")
+        real = self.e.watch
+
+        def watch(attempt, now):
+            if attempt["id"] == a["id"]:
+                raise TypeError("odd value")
+            real(attempt, now)
+
+        self.e.watch = watch
+        second = self.gh.issue(REPO, "Second")
+        self.e.poll_at.pop("sync", None)
+        self.plan("builder", BUILD)
+        self.until(self.state_is(second, "done"))
+        self.assertEqual(self.job(first)["state"], "parked")
+        self.assertFalse(workers.alive(a["pid"], self.e.run_dir(a["id"])))
+
+    def test_a_revert_is_seen_before_a_reopened_job_is_reset(self):
+        n = self.issue()
+        self.command("teach", category="migration", repo="demo")
+        files = {"migrations/1.sql": "x\n"}
+        self.plan(
+            "builder", {"files": files, "result": {"extra_files": ["migrations/**"]}}
+        )
+        self.plan("decider", {"result": {"answer": "Merge it"}})
+        self.until(self.state_is(n, "done"))
+        number = self.job(n)["pr_number"]
+        self.gh.commit(REPO, {"src/z": "z"}, f"Revert it\n\nReverts {REPO}#{number}")
+        for _ in range(2):  # seen closed
+            self.e.poll_at.pop("sync", None)
+            self.e.sync()
+        self.gh.issues[(REPO, n)] = {
+            "number": n,
+            "title": "Again",
+            "body": "Please.",
+            "author": "kennylhilljr",
+            "labels": [],
+            "created": "2026-01-01T00:00:00Z",
+        }
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+        self.assertEqual(self.job(n)["state"], "ready")
+        self.assertEqual(self.s.val("SELECT state FROM policy_rule"), "suspended")
+
+    def test_a_dependency_merge_with_a_lost_reply_is_recorded(self):
+        sha = self.gh.sha(REPO)
+        git(
+            "--git-dir",
+            self.gh.repos[REPO],
+            "update-ref",
+            "refs/heads/dependabot/7",
+            sha,
+        )
+        self.gh.prs[(REPO, 7)] = {
+            "number": 7,
+            "title": "Bump x from 1.2 to 2.0",
+            "body": "",
+            "state": "open",
+            "author": "dependabot[bot]",
+            "head": {"ref": "dependabot/7", "sha": sha, "repo": {"full_name": REPO}},
+        }
+        self.gh.files[(REPO, 7)] = ["go.mod"]
+        self.enable()
+        for _ in range(3):
+            self.step(400)
+            self.e.poll_at.pop("sync", None)
+        self.gh.fail["merge_after"] = [GitHubError("no reply")]
+        self.assertFalse(self.answer("Merge it")["ok"])
+        self.assertTrue(self.answer("Merge it")["ok"])
+        self.assertEqual(len(self.events("dependency_merged")), 1)
+        self.assertIsNone(
+            self.s.val(
+                "SELECT 1 FROM outbox WHERE payload_json LIKE '%I did not merge%'"
+            )
         )
 
 

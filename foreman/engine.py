@@ -1116,8 +1116,8 @@ class Engine:
 
     def on_triage(self, job, a, r):
         s = self.s
-        if r["action"] != "split":
-            goals.drop_split(self, job["id"], "triage no longer splits the job")
+        # A new plan replaces a half-filed split. A split takes up again the parts it still names.
+        goals.drop_split(self, job["id"], "triage made a new plan")
         if r["action"] == "build" and r["acceptance"]:
             s.update(
                 "job",

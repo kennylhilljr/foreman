@@ -264,7 +264,7 @@ def file_issues(e, g):
             continue
         mark = f"Foreman goal {g['id']}, round {g['rounds']}, part {i['key']}"
         filed[i["key"]] = file_one(e, g["full_name"], g["repo_id"], i, mark, g["id"])
-        set_ctx(s, g["id"], filed=filed)
+        set_ctx(s, g["id"], filed=filed, refused=None, wake=None)  # counted per issue
     with s.tx():
         link(s, g["ctx"]["to_file"], filed)
         set_ctx(s, g["id"], to_file=None, filed=None, refused=None, wake=None)
@@ -282,17 +282,7 @@ def file_or_give_up(e, g):
         n = ctx.get("refused", 0) + 1
         set_ctx(s, g["id"], refused=n, wake=s.now() + 60 * 2**n)
         if n >= 5:
-            with s.tx():
-                filed = ctx.get("filed") or {}
-                known = [
-                    i
-                    for i in ctx["to_file"]
-                    if i["key"] in filed and all(d in filed for d in i["depends_on"])
-                ]
-                link(s, known, filed)
-                for jid in filed.values():
-                    kill_job(e, jid, "the rest of the plan could not be filed")
-                park(e, g, f"GitHub refused an issue {n} times: {str(x)[:300]}")
+            park(e, g, f"GitHub refused an issue {n} times: {str(x)[:300]}")
         raise
 
 
@@ -366,18 +356,51 @@ def drop_split(e, job_id, why):
     parts = [s.job(j) for j in (ctx.get("split") or {}).values()]
     if not any(p and p["ctx"].get("held") for p in parts):
         return  # nothing was split, or every part was already let go
-    filed = ctx["split"]
+    park_parts(
+        e, ctx.get("parts") or [], ctx["split"], f"the split did not finish: {why}"
+    )
+
+
+def park_parts(e, issues, filed, why):
+    """Filing ends here: the parts already filed are linked as far as they can be, then parked."""
+    s = e.s
     known = [
         i
-        for i in ctx.get("parts") or []
+        for i in issues
         if i["key"] in filed and all(d in filed for d in i["depends_on"])
     ]
     with s.tx():
         link(s, known, filed)
-        for p in parts:
-            if p and p["state"] not in ("parked", "done"):
-                kill_job(e, p["id"], f"the split did not finish: {why}")
-                s.set_ctx(p["id"], dropped=1)  # a later split takes it up again
+        for jid in filed.values():
+            job = s.job(jid)
+            if job and job["state"] not in ("parked", "done"):
+                kill_job(e, jid, why)
+                s.set_ctx(jid, dropped=1)  # a later split takes it up again
+
+
+def stop_filing(e, gid):
+    """A goal that stops while its plan is being filed will file no more of it."""
+    ctx = goal_row(e.s, gid)["ctx"]
+    if ctx.get("to_file"):
+        with e.s.tx():
+            why = "the rest of the plan could not be filed"
+            park_parts(e, ctx["to_file"], ctx.get("filed") or {}, why)
+            set_ctx(e.s, gid, to_file=None, filed=None)
+
+
+def filing(s, job):
+    """Whether the plan or split that filed this part is still at work, so its hold must stay."""
+    if not job["ctx"].get("held"):
+        return False
+    if job["goal_id"] and goal_row(s, job["goal_id"])["ctx"].get("to_file"):
+        return True
+    return any(
+        job["id"] in (json.loads(r["ctx_json"]).get("split") or {}).values()
+        for r in s.all(
+            "SELECT ctx_json FROM job WHERE repo_id=? AND state NOT IN ('done','parked')",
+            job["repo_id"],
+        )
+    )
 
 
 def dropped(s, job_id):
@@ -423,10 +446,11 @@ def split(e, job, parts):
     filed = {k: j for k, j in filed.items() if k in keys or not dropped(s, j)}
     with s.tx():
         link(s, parts, filed)
-    names = ", ".join(
-        f"#{s.val('SELECT issue_number FROM job WHERE id=?', j)}"
-        for j in filed.values()
-    )
+    # A part dropped before it started has no job, so no number to name.
+    numbers = [
+        s.val("SELECT issue_number FROM job WHERE id=?", j) for j in filed.values()
+    ]
+    names = ", ".join(f"#{n}" for n in numbers if n) or "parts since removed"
     s.send(
         e.key(job, "split"),
         "comment",
@@ -465,6 +489,7 @@ def finish_check(e, g):
 
 
 def park(e, g, why):
+    stop_filing(e, g["id"])
     e.s.update("goal", g["id"], state="parked", result=why)
     e.s.event("goal_parked", goal=g["id"], why=why)
     e.s.send(
@@ -487,6 +512,7 @@ def failure(e, a, cls, why):
 def stop(e, gid, why="stopped by the owner"):
     s = e.s
     kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
+    stop_filing(e, gid)  # before the jobs are parked, so their order is recorded
     for j in s.all(
         "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
     ):

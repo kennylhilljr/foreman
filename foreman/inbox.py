@@ -299,9 +299,11 @@ def do_retry(e, m, job, switch=False):
     if j["state"] != "needs_decision":
         e.withdraw(j["id"])
     s.update("job", j["id"], fix_rounds=0)
+    # A part whose plan is still being filed must not start before its dependencies are recorded.
+    held = goals.filing(s, j)
     s.set_ctx(
         j["id"],
-        held=None,
+        held=1 if held else None,
         dropped=None,
         fresh_used=None,
         doctored=None,
@@ -312,6 +314,8 @@ def do_retry(e, m, job, switch=False):
         conflicts=None,
     )
     said = f"Job {j['id']} will run again."
+    if held:
+        said = f"Job {j['id']} will run again once the rest of its plan is filed."
     keep = False
     if j["state"] == "waiting":
         why = j["wait_reason"] or ""
