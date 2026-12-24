@@ -56,8 +56,10 @@ class Parallel(unittest.TestSuite):
 
     def report(self, result, tests, code, out):
         """A chunk passes or fails as one. Its whole output is shown when it fails, and says which test it was."""
-        last = (out.strip().splitlines() or [""])[-1]
-        if code or not last.startswith("OK"):
+        # What a test prints can come after the summary, because only stdout is buffered.
+        lines = out.splitlines()
+        last = next((x for x in reversed(lines) if x.startswith("OK")), "")
+        if code or not last or f"Ran {len(tests)} test{'s' * (len(tests) != 1)} in" not in out:
             result.startTest(tests[0])
             error = AssertionError(f"exit code {code}\n{out}")
             result.addFailure(tests[0], (AssertionError, error, None))
