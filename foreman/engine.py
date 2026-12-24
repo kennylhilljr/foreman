@@ -312,7 +312,7 @@ class Engine:
                 if job["state"] == "done":
                     self.reopened(s.job(job["id"]), i)
                 if job["state"] in ("ready", "waiting", "parked"):
-                    s.update("job", job["id"], title=i["title"], body=i["body"])
+                    s.update("job", job["id"], **as_written(job, i))
                 self.take(job["id"], repo, i, r, owned)
                 continue
             jid = s.insert(
@@ -376,8 +376,7 @@ class Engine:
         s.update(
             "job",
             jid,
-            title=issue["title"],
-            body=issue["body"],
+            **as_written(job, issue),
             risk="normal",
             fix_rounds=0,
             pr_number=None,
@@ -1054,6 +1053,7 @@ class Engine:
                 job,
                 "The controller could not accept the files:\n"
                 + prompts.fence("git", str(e), limit=1000),
+                why=f"The controller could not accept the files: {e}",
             )
             return
         if lost:
@@ -1127,6 +1127,7 @@ class Engine:
                 "attribute that marks them binary:\n"
                 + prompts.fence("files", "\n".join(hidden[:20])),
                 drop=True,
+                why=f"Git reads these files as binary: {', '.join(hidden[:20])}",
             )
             return
         workflows = [p for p in paths if p.startswith(".github/workflows/")]
@@ -1151,6 +1152,7 @@ class Engine:
                 + prompts.fence("files", "\n".join(outside[:20])),
                 count=False,
                 drop=True,
+                why=f"These files are outside the plan: {', '.join(outside[:20])}",
             )
             return
         note = "\n".join(f"- {c['choice']}: {c['why']}" for c in r["choices"][:12])
@@ -1475,9 +1477,11 @@ class Engine:
             )
         s.move(job["id"], "parked", why[:500])
 
-    def fix(self, job, feedback, count=True, drop=False):
-        """Send the job back to its builder. After the last round, one fresh builder on the other provider."""
+    def fix(self, job, feedback, count=True, drop=False, why=None):
+        """Send the job back to its builder. After the last round, one fresh builder on the other provider.
+        why is the reason shown to people, where the first line of the feedback does not say it."""
         s = self.s
+        why = why or feedback.splitlines()[0]
         rounds = job["fix_rounds"] + (1 if count else 0)
         s.update("job", job["id"], fix_rounds=rounds)
         s.set_ctx(
@@ -1489,14 +1493,14 @@ class Engine:
         )
         if rounds > self.cfg["max_fix_rounds"]:
             if job["ctx"].get("fresh_used"):
-                self.park(job, "still failing after a fresh builder: " + feedback[:300])
+                self.park(job, "still failing after a fresh builder: " + why[:300])
                 return
             s.set_ctx(job["id"], fresh_used=True)
             self.restart(s.job(job["id"]), feedback, switch=True)
             return
         if job["state"] == "building" and not job["pr_number"]:
             return
-        s.move(job["id"], "fixing", feedback.splitlines()[0][:200])
+        s.move(job["id"], "fixing", why[:200])
 
     def restart(self, job, advice, switch=False, from_base=False):
         s = self.s
@@ -1528,6 +1532,8 @@ class Engine:
     def to_owner(self, job, did, question):
         s = self.s
         s.set_ctx(job["id"], pending=None)
+        # The owner's answer is not a rule's, even if a rule had this question with the decider.
+        s.update("decision", did, rule_id=None)
         s.move(job["id"], "needs_decision", question[:300])
         s.send(f"question-{did}", "question", decision=did)
 
@@ -1850,6 +1856,7 @@ class Engine:
                 + prompts.fence("checks", ", ".join(sorted(names)), limit=300)
                 + "\n\n"
                 + prompts.fence("ci log", log[-5000:]),
+                why=f"CI failed: {', '.join(sorted(names))[:300]}",
             )
         else:
             s.move(
@@ -2098,8 +2105,29 @@ class Engine:
                     raise
                 # One repository GitHub no longer serves must not hide the others.
                 self.gh_error("watch_main", e)
+                self.missed_look(s.job(j["id"]))
             except (GitError, OSError, subprocess.SubprocessError, ValueError) as e:
                 s.event("step_error", j["id"], step="watch_main", error=str(e)[:400])
+                self.missed_look(s.job(j["id"]))
+
+    def missed_look(self, job):
+        """A look that failed. Once the watch is over, a few more are tried, since the network may only just be back
+        after sleep, and then the owner is told."""
+        if self.s.now() < job["ctx"].get("watch_until", float("inf")):
+            return
+        n = job["ctx"].get("watch_misses", 0) + 1
+        self.s.set_ctx(job["id"], watch_misses=n)
+        if n >= 5:
+            self.stop_watching(job)
+
+    def stop_watching(self, job):
+        self.s.set_ctx(job["id"], watch_until=None)
+        self.s.send(
+            f"unwatched-{job['id']}",
+            "notify",
+            text=f"CI on the merge of {job['full_name']} PR #{job['pr_number']} had no result after two "
+            "hours, so I stopped watching it. Check the default branch.",
+        )
 
     def check_merge(self, job):
         """One look at a watched merge commit's CI."""
@@ -2117,15 +2145,11 @@ class Engine:
             )
             self.broke_main(job, bad, before if before_state == "failure" else [])
         elif s.now() >= job["ctx"]["watch_until"]:
-            s.set_ctx(job["id"], watch_until=None)
             # "none" is a repository that runs nothing on its default branch.
-            if state != "none":
-                s.send(
-                    f"unwatched-{job['id']}",
-                    "notify",
-                    text=f"CI on the merge of {job['full_name']} PR #{job['pr_number']} had no result after two "
-                    "hours, so I stopped watching it. Check the default branch.",
-                )
+            if state == "none":
+                s.set_ctx(job["id"], watch_until=None)
+            else:
+                self.stop_watching(job)
 
     def unbreak(self, repo_id):
         """Lift the pause a broken default branch set, leaving any pause the owner had set before it."""
@@ -2216,6 +2240,10 @@ class Engine:
         ):
             try:
                 self.check_revert(s.job(j["id"]))
+            except GitHubError as e:
+                if e.retry_at:
+                    raise
+                self.gh_error("watch_reverts", e)
             except (GitError, OSError, subprocess.SubprocessError) as e:
                 s.event("step_error", j["id"], step="watch_reverts", error=str(e)[:400])
 
@@ -2229,8 +2257,11 @@ class Engine:
             s.set_ctx(job["id"], reverted=True)
             for rule in rules_of(job):
                 policy.suspend_for(s, rule, what)
+                said = policy.describe(
+                    s, s.one("SELECT * FROM policy_rule WHERE id=?", rule)
+                )
                 did = s.ask(
-                    f"{what}. A rule let it merge, so I suspended that rule. Turn it back on?",
+                    f"{what}. A rule let it merge, so I suspended that rule: {said} Turn it back on?",
                     [
                         {"label": "Keep it off", "action": "none"},
                         {"label": "Turn it back on", "action": f"rule_on:{rule}"},
@@ -2284,15 +2315,22 @@ class Engine:
         ):
             return
         sha = pr["head"]["sha"]
+        # Only this commit is passed over: a rebased update gets another look.
+        passed_over = f"dep-skipped:{name}#{n}"
+        if s.meta(passed_over) == sha:
+            return
         # The snapshot that said CI passes may be older than this commit.
-        state = self.gh.ci(name, sha)[0]
+        state, bad = self.gh.ci(name, sha)
         if state == "skipped":
-            s.meta(key, s.now())
+            s.meta(passed_over, sha)
             s.send(
-                f"dep-skipped-{name}#{n}",
+                f"dep-skipped-{name}#{n}-{sha}",
                 "notify",
                 text=f"{name} PR #{n}: CI skipped every check, so nothing tested this update. I left it open.",
             )
+        elif state == "cancelled":
+            # A run cancelled before it had a job does not show as a failure in the snapshot.
+            self.cut_short(name, sha, bad)
         if state != "success":
             return
         files = self.gh.pr_files(name, n)
@@ -2934,6 +2972,17 @@ def usable_triage(r):
 
 def blocking(review):
     return [f for f in review["findings"] if f["priority"] != "P3"]
+
+
+def as_written(job, issue):
+    """The issue's title and body for its job. Where GitHub holds only the neutralized copy of what the job already
+    has, the job keeps its own, so that a builder reads names and commands as they were written."""
+    return {
+        k: job[k]
+        if policy.neutral(job[k]).strip() == policy.neutral(issue[k] or "").strip()
+        else issue[k]
+        for k in ("title", "body")
+    }
 
 
 def rules_of(job):

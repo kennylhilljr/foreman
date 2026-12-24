@@ -173,9 +173,16 @@ class GitHub:
         for w in self.listed(
             f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
         ):
-            if w["status"] != "completed":
+            # One held for approval says "completed" and has run nothing.
+            if w["status"] != "completed" or w["conclusion"] == "action_required":
                 states.append((w["name"], "pending", w.get("html_url")))
-            elif w["conclusion"] in ("failure", "startup_failure", "timed_out"):
+            elif w["conclusion"] in (
+                "failure",
+                "startup_failure",
+                "timed_out",
+                "cancelled",
+                "stale",
+            ):
                 states.append((w["name"], w["conclusion"], w.get("html_url")))
         if not states:
             return "none", []
@@ -205,13 +212,14 @@ class GitHub:
         return ("success" if passed else "skipped"), []
 
     def rerun(self, repo, urls):
-        """Run again the Actions jobs that were cut short, given their check URLs. A run that is already going again
-        is left alone, so asking twice is safe. Returns how many runs were asked for."""
+        """Run again the Actions jobs that were cut short, given their check or run URLs. A run that is already going
+        again is left alone, so asking twice is safe. Returns how many runs were asked for."""
         runs = {}
         for url in urls:
-            m = re.search(r"/actions/runs/(\d+)/job/(\d+)", url or "")
+            m = re.search(r"/actions/runs/(\d+)(?:/job/(\d+))?", url or "")
             if m:
-                runs.setdefault(m[1], []).append(m[2])
+                # A run cancelled before it had any job is known by its own URL only.
+                runs.setdefault(m[1], []).extend([m[2]] if m[2] else [])
         asked = 0
         for run_id, jobs in runs.items():
             if (
