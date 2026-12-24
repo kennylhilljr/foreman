@@ -47,9 +47,74 @@ from pathlib import Path
 PLAIN = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[^@/\\:;]*)?(;[^@/\\]*)?", re.A)
 ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
 HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
-plain, hashed, pins, indexes = [], [], [], []
+LOCAL = re.compile(r"(?:(?:-e|--editable)[= ]*)?([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
+plain, hashed, pins, indexes, local = [], [], [], [], []
 seen = set()
 require = False
+
+
+def named(text):
+    # Whether this asks an index for a package and nothing else.
+    name = re.match(r"[\w.-]*", text)[0].lower()
+    return bool(PLAIN.fullmatch(text)) and not re.search(r"\s-", text) and not name.endswith(ARCHIVE)
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def items(value):
+    if not isinstance(value, list):
+        raise TypeError
+    return value
+
+
+def project(folder, extras, where):
+    # The static dependencies of a project in the checkout, read as data. Nothing of it is run, and the file is the
+    # change's own, so it may hold anything.
+
+    def note(why):
+        print(f"foreman setup: {where}: {why}", file=sys.stderr)
+
+    try:
+        import tomllib  # here, so that an older python3 still filters the rest
+
+        root = Path.cwd().resolve()
+        path = (root / folder / "pyproject.toml").resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return note("no pyproject.toml in the checkout for this project, so its dependencies are not installed")
+        with path.open("rb") as f:
+            raw = f.read(1_000_001)
+        if len(raw) > 1_000_000:
+            return note("pyproject.toml is too large to read, so the dependencies are not installed")
+        table = tomllib.loads(raw.decode())["project"]
+        dynamic = items(table.get("dynamic", []))
+        optional = {norm(k): items(v) for k, v in table.get("optional-dependencies", {}).items()}
+        own, queue, done = norm(table.get("name", "")), list(items(table.get("dependencies", []))), set()
+
+        def want(names):
+            for extra in filter(None, map(norm, names)):
+                if extra in optional and extra not in done:
+                    done.add(extra)
+                    queue.extend(optional[extra])
+                elif extra not in done:
+                    note("an extra that was asked for is not a static list, so it is not installed")
+
+        if "dependencies" in dynamic:
+            note("the dependencies are dynamic, so only running the project could list them: they are not installed")
+        want(extras)
+        while queue:
+            dep = queue.pop(0).strip()
+            # An extra that names the project itself must not fetch a stranger of the same name from the index.
+            me = re.match(r"([\w.-]+)\s*\[([\w., -]*)\]", dep)
+            if me and norm(me[1]) == own:
+                want(me[2].split(","))
+            elif len(dep) < 500 and dep.isprintable() and named(dep):
+                local.append(dep)
+            else:
+                note("a dependency that is not a plain package from an index is not installed")
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        note("pyproject.toml has no readable [project] table, so the dependencies are not installed")
 
 
 def walk(path, constraint):
@@ -63,8 +128,6 @@ def walk(path, constraint):
         hashes = re.findall(HASH, line)
         line = re.sub(r"\s+" + HASH, "", line).strip()
         more = re.match(r"(-r|--requirement|-c|--constraint)[= ]*(\S+)$", line)
-        # pip takes a name ending like an archive for a file here, with or without extras after it.
-        name = re.match(r"[\w.-]*", line)[0].lower()
         if not line:
             continue
         if more:
@@ -77,17 +140,23 @@ def walk(path, constraint):
             indexes.append(line)
         elif line == "--require-hashes":
             require = True
-        elif PLAIN.fullmatch(line) and not re.search(r"\s-", line) and not name.endswith(ARCHIVE):
+        elif named(line):
             (pins if constraint else hashed if hashes else plain).append(" ".join([line, *hashes]))
         else:
             # Never the whole line: an address can hold a password.
             what = re.split(r"[= ]", line)[0] if line.startswith("-") else "a requirement naming a file or address"
             print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)
+            here = None if constraint else LOCAL.fullmatch(line)
+            if here and (here[1].startswith(".") or "/" in here[1]):
+                # pip reads such a path from the folder it runs in, not from the file's.
+                project(here[1], (here[2] or "").split(","), f"{path.name} line {number}")
 
 
 walk(Path(sys.argv[1]), False)
 if require:
     plain, hashed = [], hashed + plain
+# After the above: a project's own dependencies carry no hashes.
+plain += [dep for dep in dict.fromkeys(local) if dep not in plain]
 for name, rows in (("wheels", plain), ("hashed", hashed), ("constraints", pins)):
     head = indexes if rows and name != "constraints" else []
     Path(sys.argv[2], name + ".txt").write_text("".join(row + "\n" for row in head + rows))
@@ -105,7 +174,8 @@ PIP_ONLINE = (
 )
 PIP_OFFLINE = (
     'for f in requirements*.txt; do "$TMPDIR/venv/bin/pip" install -q --no-index --no-build-isolation '
-    '-r "$f" || true; done'
+    # A failure here does not stop the run, so it is said, for on_verify to pass on.
+    '-r "$f" || echo "foreman setup: the offline install of $f failed"; done'
 )
 BROKE = "the default branch broke after a merge"
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
@@ -604,8 +674,35 @@ class Engine:
         return self.home / "cache" / "verify" / str(job_id)
 
     def drop_checks(self, job_id):
-        for d in self.home.glob(f"work/check-{job_id}-*"):
+        self.remove_checks(list(self.home.glob(f"work/check-{job_id}-*")))
+
+    def remove_checks(self, folders):
+        """Delete test clones, after what still runs in them: once a folder is gone, nothing says who was in it."""
+        if folders:
+            self.kill_orphans({d.name for d in folders}.__contains__)
+        for d in folders:
             shutil.rmtree(d, ignore_errors=True)
+
+    def kill_orphans(self, doomed):
+        """Kill the detached processes in the folders under work whose name doomed() accepts."""
+        dead = {}
+        # Again after a kill: what a detached server had started is an orphan only once the server is gone.
+        for _ in range(3):
+            found = {
+                pid: where
+                for pid, where in workers.orphans(self.home / "work").items()
+                if pid not in dead and doomed(where)
+            }
+            if not found:
+                break
+            for pid in found:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            dead |= found
+        if dead:
+            self.s.event(
+                "leftovers", killed=len(dead), folders=sorted(set(dead.values()))
+            )
 
     def drop_folders(self, job_id):
         self.drop_checks(job_id)
@@ -620,9 +717,13 @@ class Engine:
         testing = {a["job_id"] for a in live if a["role"] == "verify"}
         done = {r["id"] for r in self.s.all("SELECT id FROM job WHERE state='done'")}
         done -= {a["job_id"] for a in live}
-        for d in self.home.glob("work/check-*"):
-            if int(d.name.split("-")[1]) not in testing:
-                shutil.rmtree(d, ignore_errors=True)
+        self.remove_checks(
+            [
+                d
+                for d in self.home.glob("work/check-*")
+                if int(d.name.split("-")[1]) not in testing
+            ]
+        )
         for pattern in ("work/job-*", "cache/jobs/*", "cache/verify/*"):
             for d in self.home.glob(pattern):
                 n = d.name.removeprefix("job-")
@@ -1311,15 +1412,31 @@ class Engine:
             return
         bad = r["results"][-1]
         tail = bad["tail"][-4000:]
-        if policy.leaked_secret(tail):
+        # What a setup step could not install would otherwise look like a fault in the change.
+        earlier = [x["tail"].splitlines() for x in r["results"][:-1]]
+        setup = ""
+        if any(line.startswith("foreman setup:") for step in earlier for line in step):
+            setup = "\n".join(
+                line
+                for step in earlier
+                for line in step
+                if line.startswith(("foreman setup:", "ERROR:"))
+            )[-2000:]
+        if policy.leaked_secret(f"{setup}\n{tail}"):
             # It would go on to the builder's model provider.
-            tail = "(left out: it held what looks like a secret)"
+            setup, tail = "", "(left out: it held what looks like a secret)"
         self.fix(
             job,
             f"A command failed with exit code {bad['code']} when the controller ran it.\n"
             + prompts.fence("command", bad["command"])
             + "\nEnd of its output:\n"
-            + prompts.fence("test output", tail),
+            + prompts.fence("test output", tail)
+            + (
+                "\nThe setup before it did not install everything, which the change may not have caused:\n"
+                + prompts.fence("setup output", setup)
+                if setup
+                else ""
+            ),
         )
 
     def on_reviewer(self, job, a, r):
@@ -2358,25 +2475,22 @@ class Engine:
         """Kill what jobs left running in their folders, outside their worker's process group."""
         if not self.due("leftovers", 900):
             return
-        found = workers.orphans(self.home / "work")
+        attempts = self.s.all(
+            "SELECT job_id, goal_id, role FROM attempt WHERE state IN ('starting','running')"
+        )
         live = {
             f"job-{a['job_id']}" if a["job_id"] else f"goal-{a['goal_id']}"
-            for a in self.s.all(
-                "SELECT job_id, goal_id FROM attempt WHERE state IN ('starting','running')"
-            )
+            for a in attempts
         }
-        dead = {
-            pid: where
-            for pid, where in found.items()
-            if re.fullmatch(r"(job|goal)-\d+", where) and where not in live
-        }
-        for pid in dead:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-        if dead:
-            self.s.event(
-                "leftovers", killed=len(dead), folders=sorted(set(dead.values()))
-            )
+        # A test clone is in use only while the job's tests run, whatever else the job is doing.
+        testing = {f"check-{a['job_id']}" for a in attempts if a["role"] == "verify"}
+
+        def doomed(where):
+            if check := re.match(r"check-\d+(?=-)", where):
+                return check[0] not in testing
+            return bool(re.fullmatch(r"(job|goal)-\d+", where)) and where not in live
+
+        self.kill_orphans(doomed)
 
     def host_busy(self):
         if os.getloadavg()[1] > self.cfg["load_factor"] * (os.cpu_count() or 4):

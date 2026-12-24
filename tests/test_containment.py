@@ -184,6 +184,22 @@ class Jobs(Case):
             self.assertFalse(folder.exists(), folder)
         self.assertEqual(self.gh.merges, [])
 
+    def test_the_builder_hears_what_setup_could_not_install(self):
+        job, _ = self.built()
+        said = "ERROR: No matching distribution for six\nforeman setup: the offline install of r.txt failed\n"
+        results = [
+            {"command": "install", "code": 0, "tail": said},
+            {"command": "test", "code": 1, "tail": "ModuleNotFoundError"},
+        ]
+        self.e.on_verify(job, None, {"ok": False, "results": results})
+        feedback = self.job(self.number)["ctx"]["feedback"]
+        for part in (
+            "ModuleNotFoundError",
+            "No matching distribution",
+            "offline install",
+        ):
+            self.assertIn(part, feedback)
+
     def test_a_link_in_place_of_the_job_folder_is_removed(self):
         job, _ = self.built()
         outside, work = self.tmp / "outside", self.e.work_dir(job["id"])
@@ -355,6 +371,89 @@ class Requirements(unittest.TestCase):
         self.assertNotIn("pw@", r.stderr)
         self.assertEqual(setup_steps(self.dir), ([PIP_ONLINE], [PIP_OFFLINE]))
         self.assertIn("--no-index", PIP_OFFLINE)
+
+    def filtered(self, requirements):
+        """(what goes to the online install, what the filter said)."""
+        self.write("requirements.txt", requirements)
+        r = subprocess.run(
+            [sys.executable, "-I", "-c", PIP_FILTER, "requirements.txt", "."],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return self.rows("wheels.txt"), r.stderr
+
+    def test_the_dependencies_of_a_local_project_reach_the_online_install(self):
+        self.write(
+            "pyproject.toml",
+            '[project]\nname = "My_App"\ndependencies = ["six==1.16.0"]\n'
+            '[project.optional-dependencies]\ndev = ["pytest>=8", "my-app[more]"]\n'
+            'more = ["rich"]\nother = ["left-alone"]\n',
+        )
+        rows, _ = self.filtered("-e .[dev]\n")
+        self.assertEqual(rows, ["six==1.16.0", "pytest>=8", "rich"])
+        for line in (".", "-e .", "--editable=./"):
+            self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
+
+    def test_a_project_file_cannot_break_or_leave_the_filter(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = '[project]\ndependencies = ["from-outside"]\n'
+        (Path(outside.name) / "pyproject.toml").write_text(secret)
+        for name in ("link", "bad", "huge", "odd", "dynamic"):
+            (self.dir / name).mkdir()
+        (self.dir / "link" / "pyproject.toml").symlink_to(
+            Path(outside.name) / "pyproject.toml"
+        )
+        self.write("bad/pyproject.toml", "[project\n" + "x = " + "[" * 100_000)
+        self.write("huge/pyproject.toml", "#" * 2_000_000)
+        self.write(
+            "odd/pyproject.toml",
+            '[project]\ndependencies = ["x>=1\\nevil.tar.gz", "y @ https://host/y", "-e .", "a'
+            + " " * 600
+            + '!", "fine"]\n',
+        )
+        self.write("dynamic/pyproject.toml", '[project]\ndynamic = ["dependencies"]\n')
+        away = os.path.relpath(outside.name, self.dir)
+        rows, said = self.filtered(
+            f"./link\n./bad\n./huge\n./odd\n./dynamic\n-e {away}\n-e {outside.name}\nsix\n"
+        )
+        self.assertEqual(rows, ["six", "fine"])
+        self.assertNotIn("from-outside", said)
+        for line, why in (
+            (1, "no pyproject.toml in the checkout"),
+            (2, "no readable"),
+            (3, "too large"),
+            (4, "not a plain package"),
+            (5, "dynamic"),
+            (6, "no pyproject.toml in the checkout"),
+            (7, "no pyproject.toml in the checkout"),
+        ):
+            self.assertRegex(
+                said, f"foreman setup: requirements.txt line {line}: .*{why}"
+            )
+
+    def test_a_failed_offline_install_is_said(self):
+        self.write(
+            "venv-pip", "#!/bin/sh\necho 'ERROR: No matching distribution'\nexit 1\n"
+        )
+        (self.dir / "venv" / "bin").mkdir(parents=True)
+        pip = self.dir / "venv" / "bin" / "pip"
+        (self.dir / "venv-pip").rename(pip)
+        pip.chmod(0o755)
+        self.write("requirements.txt", "six\n")
+        r = subprocess.run(
+            ["/bin/bash", "-c", PIP_OFFLINE],
+            cwd=self.dir,
+            env={"TMPDIR": str(self.dir)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(
+            "foreman setup: the offline install of requirements.txt failed", r.stdout
+        )
 
     def test_pins_and_hashes_reach_the_online_install(self):
         # A python3 whose new environment holds a pip that only notes what it was asked to install.
