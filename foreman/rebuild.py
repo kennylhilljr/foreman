@@ -47,6 +47,7 @@ def run(e):
     for g in planned:
         s.update("goal", g["id"], state="parked", result="found again by a rebuild")
     found, failed, names, more, parked = 0, [], set(), [], []
+    again = set()  # repositories where a job does not know its pull request yet
     for r in e.snap["repos"]:
         if r["pr_count"] > len(r["prs"]):
             more.append(f"{r['full_name']} ({len(r['prs'])} of {r['pr_count']})")
@@ -79,11 +80,18 @@ def run(e):
                 found += 1
             except (GitError, GitHubError, OSError) as x:
                 failed.append(f"{where} ({str(x)[:100]})")
+                again.add(r["full_name"])
     jobs = s.val("SELECT count(*) FROM job WHERE state!='done'")
     s.event("rebuilt", jobs=jobs, prs=found, failed=failed)
     text = f"Rebuilt {jobs} jobs, {found} of them with an open pull request."
     if failed:
         text += f" Not recovered: {'; '.join(failed)}."
+    if again:
+        text += (
+            f" Run foreman rebuild again before you turn on {', '.join(sorted(again))}: until then a job there "
+            "starts over, although it has a pull request."
+        )
+    names -= again
     if parked:
         text += (
             f" Parked, because the pull request names no checks to run: {', '.join(parked)}. Add checks for the "
