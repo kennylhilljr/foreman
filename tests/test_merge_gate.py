@@ -602,6 +602,67 @@ class Said(Base):
         self.until(lambda: self.calls("decider"), 90)
         self.assertNotIn("guidance", self.calls("decider")[0]["prompt"])
 
+    def test_a_recommendation_that_matches_no_option_marks_none(self):
+        n = self.issue()
+        ask = {
+            "status": "needs_decision",
+            "question": "Drop it?",
+            "options": ["Drop the old table", "Keep it"],
+            "category": "data_deletion",
+        }
+        self.plan("builder", {"result": {**ask, "recommended": "Keep the old table"}})
+        self.until(self.question, 90)
+        self.assertEqual(self.question()["recommended"], "")
+        self.step(70)
+        self.assertTrue(any("Drop it?" in t for t in self.sent))
+        self.assertFalse(any("(recommended)" in t for t in self.sent))
+        self.assertEqual(self.job(n)["state"], "needs_decision")
+
+    def test_the_decider_is_told_when_nothing_was_recommended(self):
+        self.issue()
+        ask = {
+            "status": "needs_decision",
+            "question": "Accept?",
+            "options": ["Accept it", "Refuse it"],
+            "recommended": None,
+            "category": "security_finding",
+        }
+        self.plan("builder", {"result": ask}, BUILD)
+        self.plan("decider", {"result": {"answer": "Refuse it"}})
+        self.until(lambda: self.calls("decider"), 90)
+        prompt = self.calls("decider")[0]["prompt"]
+        self.assertIn("No listed option was recommended.", prompt)
+        self.assertNotIn("The agent recommends", prompt)
+
+    def test_a_rename_before_the_next_sync_does_not_park_the_job(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        self.gh.fail["merge"] = [github.GitHubError("later", 500)]
+        self.until(self.state_is(n, "merging"), 90)
+        job = self.job(n)
+        self.gh.prs[(REPO, job["pr_number"])]["base"]["ref"] = "trunk"
+        self.gh.renamed[REPO] = "trunk"
+        self.assertIsNone(self.e.our_pr(job))
+        self.assertEqual(self.job(n)["state"], "merging")
+        self.gh.renamed[REPO] = "main"
+        self.e.our_pr(job)
+        self.assertEqual(self.job(n)["state"], "parked")
+
+    def test_one_more_answer_keeps_the_recent_decisions(self):
+        n = self.issue()
+        self.command("pause")
+        self.until(lambda: self.job(n))
+        for i in range(1, 7):
+            self.ask_owner(n, f"Question {i}: " + "q" * 1400, "other")
+            self.answer("Go ahead")
+        self.plan("builder", BUILD)
+        self.command("resume")
+        self.until(self.state_is(n, "done"), 90)
+        prompt = self.calls("builder")[0]["prompt"]
+        self.assertIn("Question 5:", prompt)
+        self.assertIn("Question 6:", prompt)
+        self.assertNotIn("Question 1:", prompt)
+
     def test_long_feedback_keeps_its_closing_tag(self):
         self.issue()
         self.plan("triage", {"result": {"acceptance": ["true"]}})

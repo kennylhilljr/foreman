@@ -1001,7 +1001,7 @@ class Engine:
                 job,
                 r["question"],
                 opts,
-                r["recommended"] or opts[0][0],
+                r["recommended"],
                 r["category"] or "ambiguous",
                 {},
             )
@@ -1022,7 +1022,7 @@ class Engine:
                 job,
                 r["question"],
                 opts,
-                r["recommended"] or opts[0][0],
+                r["recommended"],
                 r["category"] or "ambiguous",
                 {"categories": sorted({*cats, *claimed} & set(policy.CATEGORIES))},
             )
@@ -1582,9 +1582,9 @@ class Engine:
                     category,
                 )
         opts = [{"label": l, "action": a} for l, a in options]
-        # A model's recommendation is only ever one of the options.
+        # A model's recommendation is only ever one of the options. Anything else is none, not a guess at one.
         if recommended not in [o["label"] for o in opts]:
-            recommended = opts[0]["label"]
+            recommended = ""
         if owner_only:
             f["owner_only"] = (
                 True  # a rule taught later must not hand it to the decider
@@ -1679,13 +1679,11 @@ class Engine:
                     if by == "owner"
                     else f"The {by} chose to build this although triage thought it unnecessary.\n{said}"
                 )
-            # Old notes are dropped whole: cutting inside one would break its tags.
-            old = job["ctx"].get("notes") or ""
-            s.set_ctx(
-                job["id"],
-                feedback=text,
-                notes=old + "\n" + text if len(old) + len(text) <= 8000 else text,
-            )
+            # The oldest notes go first, each one whole: cutting inside one would break its tags.
+            notes = notes_of(job["ctx"]) + [text]
+            while len(notes) > 1 and len("\n".join(notes)) > 8000:
+                del notes[0]
+            s.set_ctx(job["id"], feedback=text, notes=notes)
             if job["state"] == "needs_decision":
                 s.move(
                     job["id"],
@@ -2024,7 +2022,10 @@ class Engine:
         elif pr["head"]["sha"] != ctx["head"]:
             self.park(job, "someone else pushed to the branch")
         elif (pr.get("base") or {}).get("ref") != job["default_branch"]:
-            self.park(job, "the pull request no longer targets the default branch")
+            # A rename retargets open pull requests before the next sync learns the new name. Wait for that sync.
+            base = (pr.get("base") or {}).get("ref")
+            if base != self.gh.default_branch(job["full_name"]):
+                self.park(job, "the pull request no longer targets the default branch")
         else:
             return pr
         return None
@@ -2792,7 +2793,7 @@ class Engine:
                 repo=name,
                 number=job["issue_number"] or "",
                 title=title,
-                issue=issue + "\n" + (ctx.get("notes") or ""),
+                issue=issue + "\n" + "\n".join(notes_of(ctx)),
                 others=prompts.fence(
                     "other issues",
                     "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
@@ -2825,7 +2826,7 @@ class Engine:
                     plan=ctx.get("plan") or "Use the issue.",
                     files=", ".join(job["files"]) or "whatever the issue needs",
                     acceptance="\n".join(job["acceptance"]) or "the repository's tests",
-                    extra=(ctx.get("notes") or "")
+                    extra="\n".join(notes_of(ctx))
                     + (
                         "\nThe folder already holds earlier work on this job. Known problem:\n"
                         + feedback
@@ -2877,7 +2878,10 @@ class Engine:
                     "options",
                     json.dumps([o["label"] for o in json.loads(d["options_json"])]),
                 ),
-                recommended=prompts.fence("recommended", d["recommended"]),
+                recommended="The agent recommends: "
+                + prompts.fence("recommended", d["recommended"])
+                if d["recommended"]
+                else "No listed option was recommended.",
                 guidance=guide,
             )
         else:
@@ -3013,6 +3017,12 @@ def as_written(job, issue):
         else issue[k]
         for k in ("title", "body")
     }
+
+
+def notes_of(ctx):
+    """What was already decided on a job, oldest first. An older database holds it as one string."""
+    notes = ctx.get("notes") or []
+    return [notes] if isinstance(notes, str) else notes
 
 
 def rules_of(job):

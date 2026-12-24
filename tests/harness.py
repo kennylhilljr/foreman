@@ -62,6 +62,7 @@ class FakeGitHub:
             [],
             [],
         )
+        self.renamed = {}  # repo -> a default branch renamed since the last snapshot
         self.checks = {}  # sha -> (state, bad)
         self.default_ci = "success"
         self.fail = {}  # method name -> list of exceptions to raise first
@@ -162,6 +163,9 @@ class FakeGitHub:
         if p["state"] == "open" and p["author"] == "bot":
             p["head"]["sha"] = self.sha(repo, p["head"]["ref"])
         return p
+
+    def default_branch(self, repo):
+        return self.renamed.get(repo, "main")
 
     def ci(self, repo, sha):
         self.boom("ci")

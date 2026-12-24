@@ -135,6 +135,9 @@ class GitHub:
     def pr(self, repo, number):
         return self.read(f"repos/{repo}/pulls/{number}")
 
+    def default_branch(self, repo):
+        return self.read(f"repos/{repo}")["default_branch"]
+
     def find_pr(self, repo, branch):
         owner = repo.split("/")[0]
         found = self.read(
