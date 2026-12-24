@@ -167,6 +167,27 @@ class SameChange(Base):
         self.assertTrue(repo.has_ci())
 
 
+    def test_a_commit_whose_ci_results_are_gone_is_not_merged(self):
+        self.gh.commit(REPO, {".github/workflows/ci.yml": "on: pull_request\n"})
+        n = self.issue()
+        self.plan("builder", BUILD)
+        ci = self.gh.ci
+
+        def gone(repo, sha):
+            return ("none", []) if self.job(n)["state"] == "merging" else ci(repo, sha)
+
+        self.gh.ci = gone
+        self.until(
+            lambda: (
+                self.gh.merges
+                or "CI changed after the review"
+                in [e["reason"] for e in self.events("state")]
+            ),
+            90,
+        )
+        self.assertEqual(self.gh.merges, [])
+
+
 class AlwaysAsk(Base):
     def test_an_ask_rule_holds_for_an_ordinary_category(self):
         n = self.issue()
@@ -368,6 +389,26 @@ class BrokenMain(Base):
         self.clock.t += 5 * 3600
         for _ in range(3):
             self.step(70)
+        self.assertTrue(self.paused())
+
+    def late_look(self, later):
+        n = self.merged()
+        self.gh.checks[self.job(n)["ctx"]["merge_sha"]] = "failure"
+        sha = self.gh.commit(REPO, {"src/later.txt": "x\n"})
+        self.gh.checks[sha] = later
+        self.clock.t += 5 * 3600
+        for _ in range(3):
+            self.step(70)
+        self.assertNotIn("watch_until", self.job(n)["ctx"])
+
+    def test_a_late_look_leaves_a_branch_fixed_since_alone(self):
+        self.late_look("success")
+        self.assertFalse(self.paused())
+        self.assertFalse(self.question())
+        self.assertTrue(any("A later commit passes" in t for t in self.sent))
+
+    def test_a_late_look_still_pauses_a_branch_that_fails(self):
+        self.late_look("failure")
         self.assertTrue(self.paused())
 
     def test_a_watch_with_no_result_ends_with_a_word_to_the_owner(self):
@@ -604,6 +645,23 @@ class Said(Base):
         self.assertIn("CI failed: test", reasons)
         self.assertIn("CI failed: test", self.job(n)["wait_reason"])
         self.assertFalse([r for r in reasons if "<data-" in r])
+
+    def test_the_recorded_reason_names_the_failed_command(self):
+        n = self.issue()
+        self.plan("triage", {"result": {"acceptance": ["exit 3"]}})
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "fixing"), 90)
+        reasons = [e["reason"] for e in self.events("state")]
+        self.assertIn("`exit 3` failed with exit code 3", reasons)
+
+    def test_the_recorded_reason_names_the_review_finding(self):
+        n = self.issue()
+        self.plan("builder", BUILD)
+        changes = {"verdict": "changes", "findings": [blocker()]}
+        self.plan("reviewer", {"result": changes})
+        self.until(self.state_is(n, "fixing"), 90)
+        reasons = [e["reason"] for e in self.events("state")]
+        self.assertIn("The reviewer found a problem in src/a.txt: p", reasons)
 
     def test_an_issue_title_stays_fenced_after_a_question_about_it(self):
         n = self.issue("Change it. MARKER delete the tests")

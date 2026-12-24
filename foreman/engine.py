@@ -1064,6 +1064,7 @@ class Engine:
                 "The merge of the default branch is not complete. These files still hold conflict markers or lost "
                 "what the default branch changed:\n"
                 + prompts.fence("files", "\n".join(lost)),
+                why=f"The merge of the default branch is not complete: {', '.join(lost)}",
             )
             return
         if not sha and ctx.get("open_review") and ctx["open_review"] == head:
@@ -1250,6 +1251,7 @@ class Engine:
             + prompts.fence("command", bad["command"], limit=1000)
             + "\nEnd of its output:\n"
             + prompts.fence("test output", bad["tail"][-4000:]),
+            why=f"`{bad['command'][:200]}` failed with exit code {bad['code']}",
         )
 
     def on_reviewer(self, job, a, r):
@@ -1298,6 +1300,7 @@ class Engine:
                 "The reviewer found problems. Fix each one and add a test that shows it, or explain in summary why it "
                 "is wrong:\n"
                 + prompts.fence("review", json.dumps(block, indent=1), limit=11_000),
+                why=f"The reviewer found a problem in {block[0]['file']}: {block[0]['problem']}",
             )
             s.set_ctx(job["id"], open_review=ctx["head"])
         else:
@@ -2148,7 +2151,12 @@ class Engine:
                 job["full_name"],
                 self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
             )
-            self.broke_main(job, bad, before if before_state == "failure" else [])
+            fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(
+                job, bad
+            )
+            self.broke_main(
+                job, bad, before if before_state == "failure" else [], fixed
+            )
         elif s.now() >= job["ctx"]["watch_until"]:
             # "none" is a repository that runs nothing on its default branch.
             if state == "none":
@@ -2201,28 +2209,57 @@ class Engine:
                 return ("success" if other else state), bad
         return "pending", []
 
-    def broke_main(self, job, bad, before):
+    def fixed_since(self, job, bad):
+        """Whether the checks a merge broke have stopped failing. The newest later commit with a result decides."""
+        repo = self.repo(job)
+        repo.fetch()
+        later = repo.m(
+            "rev-list",
+            "--first-parent",
+            f"{job['ctx']['merge_sha']}..{repo.default}",
+        )
+        for commit in later.split()[:20]:
+            state, now = self.gh.ci(job["full_name"], commit)
+            if state == "success":
+                return True
+            if state == "failure":
+                return not {n for n, _ in bad} & {n for n, _ in now}
+        return False
+
+    def broke_main(self, job, bad, before, fixed=False):
         s = self.s
         with s.tx():
             s.set_ctx(job["id"], watch_until=None)
             if {n for n, _ in bad} <= {n for n, _ in before}:
                 return
-            sha = job["ctx"]["merge_sha"]
-            paused = s.val("SELECT paused FROM repo WHERE id=?", job["repo_id"])
-            if paused != BROKE:
-                s.meta(f"pause_before:{job['repo_id']}", paused or "")
-            s.update("repo", job["repo_id"], paused=BROKE)
             for rule_id in rules_of(job):
                 policy.suspend_for(
                     s,
                     rule_id,
                     f"{job['full_name']} PR #{job['pr_number']} broke the default branch",
                 )
+            broke = (
+                f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the "
+                "default branch"
+            )
+            if fixed:
+                s.send(
+                    f"mended-{job['id']}",
+                    "notify",
+                    text=f"{broke} while I was not watching. A later commit passes, so I did not pause merges.",
+                )
+                return
+            paused = s.val("SELECT paused FROM repo WHERE id=?", job["repo_id"])
+            if paused != BROKE:
+                s.meta(f"pause_before:{job['repo_id']}", paused or "")
+            s.update("repo", job["repo_id"], paused=BROKE)
             did = s.ask(
-                f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the default "
-                "branch. I paused merges there.",
+                f"{broke}. I paused merges there.",
                 [
-                    {"label": "Revert it", "action": f"revert:{sha}"},
+                    {
+                        "label": "Revert it",
+                        "action": f"revert:{job['ctx']['merge_sha']}",
+                    },
                     {"label": "Keep it and resume", "action": "resume_repo"},
                 ],
                 "Revert it",
