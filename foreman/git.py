@@ -3,7 +3,6 @@
 
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -160,33 +159,61 @@ class Repo:
             == 0
         )
 
-    def checkout(self, dest, commit, branch):
-        """A fresh, separate clone for a worker, with no remote it could push to."""
-        dest = Path(dest)
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        self.git(
-            "clone", "-q", "--no-hardlinks", "--no-checkout", str(self.dir), str(dest)
+    def private(self):
+        """A temporary folder beside the mirrors. No worker or test command can write there."""
+        return tempfile.TemporaryDirectory(
+            dir=self.dir.parent, prefix="tmp-", ignore_cleanup_errors=True
         )
-        for args in (
-            ("checkout", "-q", "-B", branch, commit),
-            ("config", "user.name", NAME),
-            ("config", "user.email", MAIL),
-            ("remote", "set-url", "origin", "https://invalid.example/"),
-        ):
-            self.git("-C", str(dest), *args)
+
+    def checkout(self, dest, commit, branch):
+        """A fresh, separate clone for a worker, with no remote it could push to.
+
+        It is made in a private folder and moved into place when complete. A process an earlier worker left behind can
+        still write to dest, so Foreman never runs git there, and a clone cut off halfway is never found at dest.
+        """
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self.private() as tmp:
+            new, old = Path(tmp) / "new", Path(tmp) / "old"
+            self.git(
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                "--no-checkout",
+                str(self.dir),
+                str(new),
+            )
+            for args in (
+                ("checkout", "-q", "-B", branch, commit),
+                ("config", "user.name", NAME),
+                ("config", "user.email", MAIL),
+                ("remote", "set-url", "origin", "https://invalid.example/"),
+            ):
+                self.git("-C", str(new), *args)
+            if dest.is_symlink() or dest.exists():
+                os.rename(dest, old)  # a link moves as itself
+            os.rename(new, dest)
 
     def collect(self, checkout, parents, message, date=None, base=None):
         """Commit the worker's files from outside its .git. Returns None when nothing changed. base is the commit the
         folder was made from, when that is not the first parent."""
-        with tempfile.TemporaryDirectory() as tmp:
+        if os.path.islink(checkout) or not os.path.isdir(checkout):
+            raise GitError("the job folder was replaced by something else")
+        start = base or parents[0]
+        # git runs status inside a submodule folder, with the settings it finds there, which the worker wrote. So no
+        # submodule is looked at, and each stays as the starting commit has it.
+        skip = [
+            f":(exclude,literal){row.split(chr(9), 1)[1]}"
+            for row in self.m("ls-tree", "-r", "-z", start).split("\0")
+            if row.startswith("160000 ")
+        ]
+        with self.private() as tmp:
             env = {
                 "GIT_INDEX_FILE": str(Path(tmp) / "index"),
                 "GIT_WORK_TREE": str(checkout),
             }
-            self.m("read-tree", base or parents[0], env=env)
-            self.m("add", "-A", "--", ".", env=env)
+            self.m("read-tree", start, env=env)
+            self.m("add", "-A", "--", ".", *skip, env=env)
             tree = self.m("write-tree", env=env).strip()
         if (
             tree == self.m("rev-parse", f"{parents[0]}^{{tree}}").strip()
@@ -195,7 +222,7 @@ class Repo:
             return None
         links = [
             l
-            for l in self.m("diff-tree", "-r", parents[0], tree).splitlines()
+            for l in self.m("diff-tree", "-r", start, tree).splitlines()
             if l.split()[1] == "160000"
         ]
         if links:

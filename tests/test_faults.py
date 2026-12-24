@@ -15,7 +15,14 @@ from foreman import budgets, inbox, outbox, watch, workers
 from foreman.git import GitError, Repo, Unreachable
 from foreman.github import GitHubError
 
-from foreman.engine import NODE_HEADERS, PIP_ONLINE, UV_OFFLINE, UV_ONLINE, setup_steps
+from foreman.engine import (
+    NODE_HEADERS,
+    PIP_OFFLINE,
+    PIP_ONLINE,
+    UV_OFFLINE,
+    UV_ONLINE,
+    setup_steps,
+)
 
 from .harness import BUILD, REPO, Case, git
 
@@ -501,14 +508,15 @@ class Safety(Fault):
             ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS],
         )
         self.assertEqual(specs[0]["commands"][0], "npm rebuild || true")
-        self.assertEqual(specs[0]["cache"], str(self.home / "cache" / "me__demo"))
+        job = self.job(n)["id"]
+        self.assertEqual(specs[0]["cache"], str(self.home / "cache/verify" / str(job)))
 
     def test_python_packages_are_installed_from_the_files_that_name_them(self):
         work = self.tmp / "py"
         work.mkdir()
         self.assertEqual(setup_steps(work), ([], []))
         (work / "requirements-dev.txt").write_text("pytest\n")
-        self.assertEqual(setup_steps(work), ([PIP_ONLINE], []))
+        self.assertEqual(setup_steps(work), ([PIP_ONLINE], [PIP_OFFLINE]))
         (work / "uv.lock").write_text("")
         self.assertEqual(setup_steps(work), (UV_ONLINE, UV_OFFLINE))
         # Building a package runs its code, so nothing is built while the network is on.

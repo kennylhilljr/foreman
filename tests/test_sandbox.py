@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,11 +41,12 @@ class Commands(unittest.TestCase):
         self.run_dir.mkdir()
         (self.base / "private.txt").write_text("private")
 
-    def ok(self, command):
+    def ok(self, command, setup=False):
         spec = {
             "work": str(self.work),
-            "setup": [],
-            "commands": [command],
+            "cache": str(self.base / "cache"),
+            "setup": [command] if setup else [],
+            "commands": ["true" if setup else command],
             "sandbox": True,
             "timeout": 60,
         }
@@ -76,6 +78,21 @@ class Commands(unittest.TestCase):
             "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); socket.create_connection(s.getsockname())'",
         ):
             self.assertTrue(self.ok(c), c)
+
+    def test_setup_steps_work_but_reach_no_local_socket(self):
+        self.assertTrue(self.ok("python3 -c pass && git --version", setup=True))
+        # A short path: a Unix socket name has little room.
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(f"{tmp}/s")
+                server.listen()
+                reach = f"python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{tmp}/s\")'"
+                self.assertFalse(self.ok(reach, setup=True))
+
+    def test_the_job_folder_and_cache_cannot_be_moved_away(self):
+        for folder in ('"$PWD"', '"$XDG_CACHE_HOME"'):
+            self.assertFalse(self.ok(f'mv {folder} "$TMPDIR/gone"'), folder)
+        self.assertTrue(self.work.is_dir() and (self.base / "cache").is_dir())
 
     def test_escapes(self):
         other = subprocess.Popen(

@@ -24,7 +24,9 @@ TOOLCHAINS = [
     ".bun/bin",
     ".deno/bin",
     ".local/bin",
-    ".local/share/uv",
+    # Not all of .local/share/uv: uv keeps its stored credentials there too.
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
     ".local/share/claude",
     "go/bin",
     "go/pkg",
@@ -70,6 +72,17 @@ def model_for(cfg, provider, role, risk="normal", fresh=False):
     if role == "builder" and (risk == "high" or fresh) and "builder_high" in m:
         return m["builder_high"]
     return m.get(role, m["default"])
+
+
+def own_folder(path):
+    """The folder itself, made if needed. A run can swap a folder it may write for a link, so a link is removed and
+    never followed."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    path.mkdir(exist_ok=True)
+    return path.parent.resolve() / path.name
 
 
 def cache_env(cache):

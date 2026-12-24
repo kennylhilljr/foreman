@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from foreman.workers import TOOLCHAINS, cache_env  # noqa: E402
+from foreman.workers import TOOLCHAINS, cache_env, own_folder  # noqa: E402
 
 # Local services of the owner that a test has no business reaching: Foreman's page and the OpenClaw gateway.
 PRIVATE_PORTS = (8790, 18789)
@@ -26,19 +27,24 @@ NO_EXEC = (
 )
 
 
-def profile(work, own, cache, network):
+def profile(work, own, cache, network, ports=PRIVATE_PORTS):
     """The macOS sandbox for one command: it reads the system, the toolchains and the checkout, and writes only to the
-    checkout, its own temporary folder and this repository's cache."""
+    checkout, its own temporary folder and its job's cache. With network, a setup step can also download over HTTPS."""
     home = Path.home().resolve()
     reads = " ".join(f'(subpath "{home}/{d}")' for d in TOOLCHAINS)
     mine = " ".join(f'(subpath "{p}")' for p in (work, own, cache))
+    # No other Unix socket: the ssh agent and Docker listen on some.
+    online = (
+        '(allow network-outbound (remote tcp "*:443") (remote tcp "*:53") (remote udp "*:53")'
+        ' (literal "/private/var/run/mDNSResponder"))'
+    )
     net = (
-        ""
-        if network
-        else '(deny network*)(allow network* (local ip "localhost:*") (remote ip "localhost:*"))'
+        '(deny network*)(allow network* (local ip "localhost:*") (remote ip "localhost:*"))'
+        + (online if network else "")
         + "".join(
             f'(deny network-outbound (remote ip "localhost:{p}"))'
-            for p in PRIVATE_PORTS
+            f'(deny network-bind (local ip "localhost:{p}"))'
+            for p in ports
         )
         + f"(allow network* {mine})"
     )
@@ -49,12 +55,17 @@ def profile(work, own, cache, network):
         f'(deny file-read* (subpath "{home}"))(allow file-read* (literal "{home}") {reads} {mine})'
         f'(allow file-read-metadata (subpath "{home}"))'
         f'(deny file-write* (subpath "{work}/.git"))'
+        # The folders stay what they are: a run cannot move one away and leave a link in its place.
+        f'(deny file-write-create file-write-unlink (literal "{work}") (literal "{cache}"))'
+        # Ways to have another, unsandboxed process act for this one.
+        "(deny lsopen)(deny appleevent-send)(deny job-creation)(deny user-preference-write)"
         "(deny process-info*)(allow process-info* (target same-sandbox))"
         '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
         "(deny signal)(allow signal (target same-sandbox))"
         f"(deny process-exec {' '.join(f'(literal {json.dumps(p)})' for p in NO_EXEC)})"
         '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")'
-        ' (global-name "com.apple.securityd.xpc") (global-name-prefix "com.apple.secd"))'
+        ' (global-name "com.apple.securityd.xpc") (global-name-prefix "com.apple.secd")'
+        ' (global-name "com.apple.pasteboard.1"))'
     )
 
 
@@ -93,12 +104,14 @@ def main():
     # Foreman stops a run with SIGTERM; leaving through run() also ends the command's own group.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     spec = json.loads(Path(sys.argv[1]).read_text())
-    work, run_dir = Path(spec["work"]).resolve(), Path(sys.argv[1]).resolve().parent
+    work, run_dir = Path(spec["work"]), Path(sys.argv[1]).resolve().parent
+    work = work.parent.resolve() / work.name  # never where a link in its place points
     own = run_dir / "tmp"
-    cache = Path(spec.get("cache") or own / "cache").resolve()
+    own.mkdir(parents=True, exist_ok=True)
+    cache = own_folder(spec.get("cache") or own / "cache")
+    ports = (*PRIVATE_PORTS, *spec.get("ports", ()))
     real, home = Path.home(), own / "home"
-    for d in (own, cache, home):
-        d.mkdir(parents=True, exist_ok=True)
+    home.mkdir(exist_ok=True)
     env = dict(
         os.environ,
         CI="1",
@@ -110,6 +123,8 @@ def main():
         RUSTUP_HOME=str(real / ".rustup"),
         TMPDIR=str(own),
         **cache_env(cache),
+        # The environment outranks a checkout's .npmrc, which could otherwise name a script of its own as git.
+        npm_config_git=shutil.which("git") or "/usr/bin/git",
         PYTHONDONTWRITEBYTECODE="1",
         # A Python environment made by a setup step. Outside the checkout, so it never ends up in a commit.
         UV_PROJECT_ENVIRONMENT=str(own / "venv"),
@@ -138,7 +153,7 @@ def main():
             cmd = [
                 "/usr/bin/sandbox-exec",
                 "-p",
-                profile(work, own, cache, network),
+                profile(work, own, cache, network, ports),
                 *cmd,
             ]
         began = time.time()

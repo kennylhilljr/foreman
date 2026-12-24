@@ -4,12 +4,14 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,9 +38,45 @@ UV_ONLINE = [
     "setuptools wheel hatchling editables uv_build || true",
 ]
 UV_OFFLINE = ["uv sync --frozen --all-extras --offline || true"]
+# --only-binary does not cover a local folder, so "." or "-e ." in a requirements file would be built, and run, with the
+# network on. Only requirements named from an index are passed on; the rest is installed by the offline step.
+PIP_FILTER = r"""
+import re, sys
+from pathlib import Path
+
+PLAIN = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[^@/\\:;]*)?(;[^@/\\]*)?", re.A)
+ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
+seen = set()
+
+
+def walk(path):
+    if path in seen or not path.is_file():
+        return
+    seen.add(path)
+    for line in path.read_text(errors="replace").replace("\\\n", " ").splitlines():
+        line = re.sub(r"\s--hash[= ]\S+", "", re.split(r"(?:^|\s)#", line)[0]).strip()
+        more = re.match(r"(?:-r|--requirement)[= ]*(\S+)$", line)
+        if more:
+            walk(path.parent / more[1])
+        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://\S+$", line) or (
+            PLAIN.fullmatch(line)
+            and not re.search(r"\s-", line)
+            and not line.split(";")[0].strip().lower().endswith(ARCHIVE)
+        ):
+            print(line)
+
+
+walk(Path(sys.argv[1]))
+"""
 PIP_ONLINE = (
-    'python3 -m venv "$TMPDIR/venv" && for f in requirements*.txt; do '
-    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
+    'python3 -m venv "$TMPDIR/venv" && { "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
+    "setuptools wheel hatchling editables || true; for f in requirements*.txt; do "
+    f'python3 -I -c {shlex.quote(PIP_FILTER)} "$f" > "$TMPDIR/wheels.txt"; '
+    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$TMPDIR/wheels.txt" || true; done; }'
+)
+PIP_OFFLINE = (
+    'for f in requirements*.txt; do "$TMPDIR/venv/bin/pip" install -q --no-index --no-build-isolation '
+    '-r "$f" || true; done'
 )
 BROKE = "the default branch broke after a merge"
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
@@ -364,8 +402,7 @@ class Engine:
             files_json="[]",
             ctx_json=json.dumps({"notes": note}),
         )
-        shutil.rmtree(self.work_dir(jid), ignore_errors=True)
-        shutil.rmtree(self.job_cache(jid), ignore_errors=True)
+        self.drop_folders(jid)
 
     def drop(self, job, labels):
         """Someone labeled an issue as not for Foreman after its job was made."""
@@ -513,6 +550,19 @@ class Engine:
     def job_cache(self, job_id):
         return self.home / "cache" / "jobs" / str(job_id)
 
+    def verify_cache(self, job_id):
+        """Apart from the builder's cache and from other jobs', so that neither can plant what the tests run."""
+        return self.home / "cache" / "verify" / str(job_id)
+
+    def drop_checks(self, job_id):
+        for d in self.home.glob(f"work/check-{job_id}-*"):
+            shutil.rmtree(d, ignore_errors=True)
+
+    def drop_folders(self, job_id):
+        self.drop_checks(job_id)
+        for d in (self.work_dir, self.job_cache, self.verify_cache):
+            shutil.rmtree(d(job_id), ignore_errors=True)
+
     def launch(
         self,
         role,
@@ -548,8 +598,7 @@ class Engine:
         cache = None
         if job and role == "builder":
             # One per job: what one job's builder leaves here never reaches another's.
-            cache = self.job_cache(job["id"]).resolve()
-            cache.mkdir(parents=True, exist_ok=True)
+            cache = workers.own_folder(self.job_cache(job["id"]))
         env = workers.clean_env(self.cfg, workers.cache_env(cache) if cache else None)
         if local:
             cmd = local(rd)
@@ -1189,12 +1238,16 @@ class Engine:
             self.s.set_ctx(job["id"], verified=job["ctx"]["head"])
             return
         bad = r["results"][-1]
+        tail = bad["tail"][-4000:]
+        if policy.leaked_secret(tail):
+            # It would go on to the builder's model provider.
+            tail = "(left out: it held what looks like a secret)"
         self.fix(
             job,
             f"A command failed with exit code {bad['code']} when the controller ran it.\n"
             + prompts.fence("command", bad["command"])
             + "\nEnd of its output:\n"
-            + prompts.fence("test output", bad["tail"][-4000:]),
+            + prompts.fence("test output", tail),
         )
 
     def on_reviewer(self, job, a, r):
@@ -1435,6 +1488,8 @@ class Engine:
             keep_files=None,
         )
         if from_base and not job["pr_number"]:
+            # Forgotten first: a removal cut off halfway must not leave a folder that counts as checked out.
+            s.set_ctx(job["id"], checkout=None)
             shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
         # A question about the old attempt would be handed back in place of any new one.
         self.withdraw(job["id"])
@@ -1934,8 +1989,7 @@ class Engine:
     def merged(self, job, sha):
         with self.s.tx():
             self._merged(job, sha)
-        shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
-        shutil.rmtree(self.job_cache(job["id"]), ignore_errors=True)
+        self.drop_folders(job["id"])
 
     def _merged(self, job, sha):
         s = self.s
@@ -2456,6 +2510,9 @@ class Engine:
         """The job's folder at the right commit. It is rebuilt only when the branch moved without the worker."""
         s, ctx, repo = self.s, job["ctx"], self.repo(job)
         work = self.work_dir(job["id"])
+        # A worker or test may have left a link or a file here. It is never followed.
+        if work.is_symlink() or (work.exists() and not work.is_dir()):
+            work.unlink()
         at = ctx.get("head") or job["base_sha"]
         # Until the builder has work in the folder, it starts from the default branch as it is now.
         unstarted = (
@@ -2671,21 +2728,24 @@ class Engine:
     def start_verify(self, job):
         if self.live(verify=True) >= self.cfg["max_verify"]:
             return "waiting for a test slot"
-        ctx, repo, work = job["ctx"], self.repo(job), self.ensure_checkout(job)
-        if ctx.get("checkout") != ctx["head"]:
-            # The worker's own folder holds this commit's files already; only record it.
-            same = repo.collect(work, [ctx["head"]], "check") is None
-            if not same:
-                repo.checkout(work, ctx["head"], job["branch"])
-            self.s.set_ctx(job["id"], checkout=ctx["head"])
+        ctx, repo = job["ctx"], self.repo(job)
+        self.ensure_checkout(job)
         rc = self.repo_cfg(job["full_name"])
         if not job["acceptance"] + rc.get("checks", []):
             self.park(job, "there is no command to verify this change with")
             return None
+        # A new clone each time, under a name no earlier worker may write to. So the tests run on the commit and
+        # nothing else, and what they change is never seen by a model or committed.
+        self.drop_checks(job["id"])
+        (self.home / "work").mkdir(parents=True, exist_ok=True)
+        work = Path(
+            tempfile.mkdtemp(prefix=f"check-{job['id']}-", dir=self.home / "work")
+        )
+        repo.checkout(work, ctx["head"], job["branch"])
         setup, offline = rc.get("setup"), []
         if setup is None:
             setup, offline = setup_steps(work)
-        cache = self.home / "cache" / job["full_name"].replace("/", "__")
+        cache = self.verify_cache(job["id"])
 
         def cmd(rd):
             rd.mkdir(parents=True, exist_ok=True)
@@ -2694,6 +2754,7 @@ class Engine:
                 "setup": setup,
                 "commands": offline + job["acceptance"] + rc.get("checks", []),
                 "cache": str(cache),
+                "ports": [self.cfg["web_port"]],
                 "sandbox": self.cfg["sandbox"],
                 "timeout": 1800,
             }
@@ -2737,6 +2798,7 @@ def setup_steps(work):
         offline += UV_OFFLINE
     elif list(work.glob("requirements*.txt")):
         online += [PIP_ONLINE]
+        offline += [PIP_OFFLINE]
     return online, offline
 
 
