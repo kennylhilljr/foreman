@@ -248,7 +248,7 @@ The gate is 7 days on the new Mac, one pulled plug with a remote unlock and full
 
 ### Backup and restore
 
-`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. No test runs either one, and nothing leaves the Mac yet. After a restore, new attempts are numbered above the highest run folder on disk, so they never pick up an old worker's files. `foreman rebuild` covers the case with no backup.
+`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. No test runs either one, and nothing leaves the Mac yet. After a restore, new attempts are numbered above the highest run folder on disk, so they never pick up an old worker's files. `foreman rebuild` covers the case with no backup. It reads each job's checks from a hidden last line in the pull request, and parks a job whose pull request has none.
 
 ### AWS
 

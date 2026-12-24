@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import budgets, goals, marker, policy, prompts, workers
+from . import budgets, goals, marker, policy, prompts, rebuild, workers
 from .git import Conflict, GitError, Repo, Unreachable, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
@@ -93,9 +93,11 @@ class Engine:
             self.limits,
             self.start_work,
         )
-        if not marker.owns(self):
-            steps = (self.commands, self.sync)
+        watching = (self.commands, self.sync)
         for step in steps:
+            # Asked before each step: a tick can last longer than the wait of a Mac that takes over.
+            if step not in watching and not self.owns():
+                continue
             try:
                 step()
             except GitHubError as e:
@@ -114,6 +116,14 @@ class Engine:
                     error=f"{type(e).__name__}: {e}"[:500],
                 )
             self.beat()
+
+    def owns(self):
+        return marker.owns(self)
+
+    def hold(self):
+        """Called right before a push, a merge or a new worker: stop if another Mac took over meanwhile."""
+        if not self.owns():
+            raise GitHubError("this Mac does not hold the owner marker now")
 
     def beat(self):
         """Tell the watcher the loop is moving, without waiting for the tick to end."""
@@ -529,6 +539,7 @@ class Engine:
         local=None,
     ):
         """Start one attempt. The row exists before the process, so a crash here can't lose a worker."""
+        self.hold()
         s = self.s
         model = (
             "local"
@@ -1124,6 +1135,7 @@ class Engine:
 
     def publish(self, job, sha):
         s, repo = self.s, self.repo(job)
+        self.hold()
         repo.push(sha, job["branch"])
         s.set_ctx(job["id"], head=sha, verified=None, ci_since=s.now())
         s.update("job", job["id"], head_sha=sha)
@@ -1182,6 +1194,7 @@ class Engine:
         if job["issue_number"]:
             out.append(f"Closes #{job['issue_number']}")
         out.append(f"Built by {c.get('built_model')} under Foreman.")
+        out.append(rebuild.hidden(job["acceptance"]))
         return "\n\n".join(x for x in out if x)
 
     def on_verify(self, job, a, r):
@@ -1608,6 +1621,7 @@ class Engine:
             pr = self.gh.pr(repo["full_name"], int(n))
             # Only the commit the question was about.
             if pr["state"] == "open" and pr["head"]["sha"] == sha:
+                self.hold()
                 self.gh.merge(repo["full_name"], int(n), sha, pr["title"])
                 return
             if pr["state"] == "open":
@@ -1660,6 +1674,7 @@ class Engine:
             "AND enabled=1 ORDER BY job.priority, job.id"
         ):
             self.beat()
+            self.hold()
             job = s.job(j["id"])
             if job["ctx"].get("pending") or self.working(job["id"]):
                 continue
@@ -1861,6 +1876,7 @@ class Engine:
         if self.gh.ci(name, ctx["head"])[0] in ("pending", "failure", "cancelled"):
             s.move(job["id"], "verifying", "CI changed after the review")
             return
+        self.hold()
         s.event("merge_try", job["id"], sha=ctx["head"])
         try:
             sha = self.gh.merge(
@@ -1918,6 +1934,7 @@ class Engine:
                     count=False,
                 )
             return
+        self.hold()
         s.set_ctx(job["id"], pushing=new)
         repo.push(new, job["branch"])
         self.brought_in(job, new)
@@ -2160,6 +2177,7 @@ class Engine:
                 s.send(f"question-{did}", "question", decision=did)
             return
         if self.gh.ci(name, sha)[0] == "success":
+            self.hold()
             self.gh.merge(name, n, sha, pr["title"])
             s.meta(key, s.now())
             s.event("dependency_merged", repo=name, pr=n)
@@ -2274,6 +2292,7 @@ class Engine:
         rows.sort(key=lambda r: (order[r["state"]], r["priority"], r["id"]))
         for r in rows:
             self.beat()
+            self.hold()
             job = s.job(r["id"])
             try:
                 why = self.try_start(job, busy)

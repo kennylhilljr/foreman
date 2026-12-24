@@ -2,23 +2,29 @@
 
 import json
 import re
+import shutil
 
 from . import policy
 from .git import GitError
 from .github import BOT, GitHubError
 
-CHECKS = "Checks the controller runs:\n"
+
+def hidden(commands):
+    """The last line of a pull request: its checks, in a form that no command can break out of."""
+    text = json.dumps(commands).replace(">", "\\u003e")
+    return f"<!-- foreman-checks:{text} -->"
 
 
 def acceptance(body):
-    """The commands Foreman wrote into its own pull request."""
-    out = []
-    for line in body.partition(CHECKS)[2].splitlines():
-        m = re.fullmatch(r"- `(.+)`", line)
-        if not m:
-            break
-        out.append(m[1])
-    return out
+    """The commands Foreman wrote into its own pull request. Only the last line counts: a model wrote some of the
+    text above it."""
+    last = (body.rstrip().splitlines() or [""])[-1]
+    m = re.fullmatch(r"<!-- foreman-checks:(\[.*\]) -->", last)
+    try:
+        found = json.loads(m[1]) if m else []
+    except ValueError:
+        return []
+    return found if all(isinstance(c, str) and c for c in found) else []
 
 
 def run(e):
@@ -29,10 +35,14 @@ def run(e):
         )
     if not e.gh_ok():
         raise ValueError("GitHub asked for a pause. Try again in a few minutes")
+    # Jobs get new numbers, and these folders are named by the old ones.
+    shutil.rmtree(e.home / "cache" / "jobs", ignore_errors=True)
     e.poll_at.pop("sync", None)
     e.sync()
-    found, failed, names = 0, [], set()
+    found, failed, names, more = 0, [], set(), []
     for r in e.snap["repos"]:
+        if r["pr_count"] > len(r["prs"]):
+            more.append(f"{r['full_name']} ({len(r['prs'])} of {r['pr_count']})")
         for p in r["prs"]:
             m = re.match(r"foreman/(\d+)-", p["branch"])
             if not m or p["author"] != BOT:
@@ -57,6 +67,11 @@ def run(e):
     text = f"Rebuilt {jobs} jobs, {found} of them with an open pull request."
     if failed:
         text += f" Not recovered: {'; '.join(failed)}."
+    if more:
+        text += (
+            f" Only some open pull requests were read in {', '.join(more)}. Close or merge the old ones by hand: "
+            "a job whose pull request was not read starts over."
+        )
     if names:
         text += (
             " No repository was turned on. These have pull requests by Foreman: "

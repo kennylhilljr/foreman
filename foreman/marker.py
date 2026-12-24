@@ -36,6 +36,7 @@ def owns(e):
     if not e.cfg["marker_repo"]:
         return True
     if e.due("marker", CHECK):
+        e.owner = False  # until this check says otherwise
         e.owner = check(e)
     return e.owner and e.s.now() >= int(e.s.meta("marker_from") or 0)
 
@@ -50,8 +51,18 @@ def check(e):
         if holder is None:
             e.gh.set_marker(repo, me, version)
             holder = me
+            s.meta("marker", me)  # it was free, so there is nobody to wait for
             s.event("marker_claimed")
-    except GitHubError as x:
+    except (
+        GitHubError,
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as x:
+        if not isinstance(x, GitHubError):
+            x = GitHubError(f"{type(x).__name__}: {x}")
         if s.meta("marker") == me and s.now() - int(s.meta("marker_at") or 0) < TRUST:
             return True
         e.gh_error("marker", x)
@@ -61,6 +72,10 @@ def check(e):
         s.meta("marker", "")
         stand_by(e, "another Mac holds the owner marker")
         return False
+    if s.meta("marker") != me:
+        # This Mac did not hold it at the last check, so another one may still be at work. The wait starts here
+        # and not in take(), because GitHub's answer there can be lost after the marker has moved.
+        s.meta("marker_from", s.now() + HANDOVER)
     s.meta("marker", me)
     s.meta("marker_at", s.now())
     s.meta("standby", "")
@@ -75,6 +90,8 @@ def stand_by(e, why):
         rd = e.run_dir(a["id"])
         if rd.exists() and workers.alive(a["pid"], rd):
             workers.kill(a["pid"])
+        # Ended here, so it does not count later as a failure of its provider.
+        s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
     if not s.meta("standby"):
         s.event("standby", why=why)
         outbox.notice(f"Foreman is only watching: {why}")
@@ -90,7 +107,6 @@ def take(e):
     if holder == e.machine:
         return "This Mac already holds the owner marker."
     e.gh.set_marker(repo, e.machine, version)
-    s.meta("marker_from", s.now() + HANDOVER)
     s.event("marker_taken")
     e.poll_at.pop("marker", None)
     return (

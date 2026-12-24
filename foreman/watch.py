@@ -42,7 +42,9 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
         if now - tick > 240:
             out.append(f"the main loop last ran {int(now - tick)} s ago")
         if val("SELECT v FROM meta WHERE k='standby'"):
-            return out  # another Mac does the work, so nothing here can be late
+            if val("SELECT v FROM meta WHERE k='marker'") == "":
+                return out  # another Mac does the work, so nothing here can be late
+            out.append("the owner marker could not be checked, so no work runs")
         n = val(
             "SELECT count(*) FROM attempt WHERE state IN ('starting','running') AND lease_until<?",
             now - 300,

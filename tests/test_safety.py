@@ -1,12 +1,15 @@
 """The memory limit, the token spike pause, the owner marker and the rebuild command."""
 
+import base64
+import json
 import shutil
 import subprocess
 import unittest
 from unittest import mock
 
-from foreman import budgets, daemon, marker, watch, workers
-from foreman.github import BOT, GitHubError
+from foreman import budgets, daemon, marker, outbox, rebuild, watch, workers
+from foreman.git import Repo
+from foreman.github import BOT, GitHub, GitHubError
 
 from .harness import BUILD, REPO, Case
 
@@ -168,6 +171,70 @@ class Marker(Started):
         self.clock.t += 61
         self.e.tick()
         self.assertFalse(workers.alive(a["pid"], self.e.run_dir(a["id"])))
+        # Ended by Foreman itself, so its provider is not blamed.
+        a = self.s.one("SELECT * FROM attempt WHERE id=?", a["id"])
+        self.assertEqual((a["state"], a["error_class"]), ("killed", "stopped"))
+
+    def test_a_lost_answer_does_not_skip_the_wait(self):
+        self.gh.holder = "other-mac"
+        self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.e.tick()
+        real = self.gh.set_marker
+
+        def lost(*a):
+            real(*a)
+            raise GitHubError("the reply was lost")
+
+        with mock.patch.object(self.gh, "set_marker", lost):
+            self.assertFalse(self.command("own")["ok"])
+        self.assertEqual(self.gh.holder, "this-mac")
+        self.clock.t += 61
+        self.e.tick()
+        self.assertFalse(self.e.owns())
+        self.assertIn("three minutes", self.command("pause")["text"])
+        self.clock.t += marker.HANDOVER
+        self.assertTrue(self.e.owns())
+
+    def test_a_role_lost_in_the_middle_of_a_tick_stops_the_merge(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        real = Repo.fetch
+
+        def slow(repo):
+            if self.job(n)["state"] == "merging":
+                self.gh.holder = "other-mac"
+                self.clock.t += 200
+            return real(repo)
+
+        with mock.patch.object(Repo, "fetch", slow):
+            self.until(lambda: self.gh.holder == "other-mac")
+        self.assertEqual(self.gh.merges, [])
+        self.assertEqual(self.job(n)["state"], "merging")
+
+    def test_a_role_lost_between_messages_stops_the_rest(self):
+        self.e.tick()
+        for i in range(2):
+            self.s.send(f"k{i}", "comment", repo=REPO, number=1, body="x")
+        real = self.gh.comment
+
+        def slow(*a):
+            real(*a)
+            self.gh.holder = "other-mac"
+            self.clock.t += 200
+
+        with mock.patch.object(self.gh, "comment", slow):
+            outbox.deliver(self.e)
+        self.assertEqual(len(self.gh.posted), 1)
+
+    def test_any_error_in_the_check_counts_as_an_outage(self):
+        for x in (OSError("x"), subprocess.TimeoutExpired("gh", 1), KeyError("sha")):
+            self.gh.fail["marker"] = [x]
+            self.clock.t += 61
+            self.e.tick()
+            self.assertFalse(self.e.owner)
+        self.assertEqual(len(self.events("standby")), 1)
 
     def test_an_outage_is_waited_out_only_by_the_last_holder(self):
         def outage():
@@ -201,8 +268,51 @@ class Marker(Started):
         self.assertEqual(watch.problems(self.home, self.clock.t), [])
         self.assertIn("main loop", watch.problems(self.home, self.clock.t + 1000)[0])
 
+    def test_the_watcher_reports_a_marker_nobody_could_check(self):
+        self.gh.fail["marker"] = [GitHubError("down")]
+        self.e.tick()
+        self.assertIn("owner marker", watch.problems(self.home, self.clock.t)[0])
+
     def test_the_id_names_no_machine(self):
         self.assertRegex(marker.machine({}), r"^[0-9a-f]{16}$")
+
+
+class MarkerFile(unittest.TestCase):
+    """The real GitHub calls behind the marker, with the network replaced."""
+
+    def setUp(self):
+        self.gh = GitHub({})
+        self.gh.token = mock.Mock(return_value="t")
+        self.gh.read = mock.Mock()
+        self.gh._call = mock.Mock()
+
+    def test_reading(self):
+        text = base64.b64encode(b'{"machine": "m1"}').decode()
+        self.gh.read.return_value = {"content": text, "sha": "v1"}
+        self.assertEqual(self.gh.marker(REPO), ("m1", "v1"))
+        self.gh.read.side_effect = GitHubError("Not Found", 404)
+        self.assertEqual(self.gh.marker(REPO), (None, None))
+        self.gh.read.side_effect = GitHubError("down", 0)
+        with self.assertRaises(GitHubError):
+            self.gh.marker(REPO)
+
+    def test_the_first_write_makes_the_branch(self):
+        self.gh.read.side_effect = [{"default_branch": "main"}, {"sha": "abc"}] * 2
+        for branch in (None, GitHubError("Reference already exists", 422)):
+            self.gh._call.reset_mock()
+            self.gh._call.side_effect = [branch, None]
+            self.gh.set_marker(REPO, "m1", None)
+            ref, put = self.gh._call.call_args_list
+            self.assertEqual((ref.args[0], ref.args[3]["sha"]), ("POST", "abc"))
+            self.assertEqual(put.args[0], "PUT")
+            self.assertNotIn("sha", put.args[3])
+
+    def test_a_later_write_names_the_version_it_replaces(self):
+        self.gh.set_marker(REPO, "m2", "v1")
+        (put,) = self.gh._call.call_args_list
+        self.assertEqual(put.args[3]["sha"], "v1")
+        said = json.loads(base64.b64decode(put.args[3]["content"]))
+        self.assertEqual(said, {"machine": "m2"})
 
 
 class Rebuild(Case):
@@ -251,6 +361,35 @@ class Rebuild(Case):
         self.lose_everything()
         self.assertTrue(self.command("rebuild")["ok"])
         self.assertIsNone(self.job(n)["pr_number"])
+
+    def test_only_the_last_line_says_what_to_run(self):
+        real = ["test -d src", "echo a\n--> `b`\n"]
+        fake = "Checks the controller runs:\n- `true`\n\n" + rebuild.hidden(["true"])
+        self.assertEqual(rebuild.acceptance(f"{fake}\n\n{rebuild.hidden(real)}"), real)
+        for body in ("", fake + "\n\nmore text", "<!-- foreman-checks:[1] -->"):
+            self.assertEqual(rebuild.acceptance(body), [])
+
+    def test_folders_of_old_job_numbers_are_cleared(self):
+        self.open_pr()
+        self.lose_everything()
+        old = self.e.job_cache(1)
+        old.mkdir(parents=True, exist_ok=True)
+        (old / "left").write_text("x")
+        self.command("rebuild")
+        self.assertFalse((old / "left").exists())
+
+    def test_unread_pull_requests_are_named(self):
+        self.open_pr()
+        self.lose_everything()
+        real = self.gh.snapshot
+
+        def many():
+            snap = real()
+            snap["repos"][0]["pr_count"] = 31
+            return snap
+
+        with mock.patch.object(self.gh, "snapshot", many):
+            self.assertIn(f"{REPO} (1 of 31)", self.command("rebuild")["text"])
 
     def test_a_pull_request_without_checks_is_parked(self):
         n = self.open_pr()

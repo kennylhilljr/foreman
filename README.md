@@ -163,7 +163,7 @@ If no backup is left, start with an empty database and rebuild what GitHub still
 foreman rebuild
 ```
 
-It makes jobs from the open issues and joins them to Foreman's own open pull requests. Those are tested and reviewed again, and you are asked before each merge. Taught rules, goals, answers and spending are not in GitHub, so only a backup brings them back. No repository is turned on; the reply lists the ones to enable.
+It makes jobs from the open issues and joins them to Foreman's own open pull requests. Those are tested and reviewed again, and you are asked before each merge. Taught rules, goals, answers and spending are not in GitHub, so only a backup brings them back. No repository is turned on; the reply lists the ones to enable. After a lost database Foreman first waits about three minutes, in case another Mac was at work, so a rebuild before that is refused. The command can take several minutes.
 
 ## Move to a Mac Studio
 

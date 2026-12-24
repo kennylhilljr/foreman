@@ -62,7 +62,11 @@ def run(e, m):
             if not is_owner(e, m):
                 raise ValueError("only the owner can do that")
             if m["cmd"] != "own" and not marker.owns(e):
-                why = s.meta("standby") or "it just took over"
+                why = s.meta("standby")
+                if not why:
+                    raise ValueError(
+                        "this Mac just took over and gives the other one time to stop. Try again in three minutes"
+                    )
                 raise ValueError(
                     f"this Mac is only watching: {why}. To run Foreman here: foreman own"
                 )
