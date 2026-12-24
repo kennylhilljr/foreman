@@ -13,6 +13,7 @@ from . import policy
 
 API = "https://api.github.com"
 BOT = "openclaw-ops-assist[bot]"
+MARKER_BRANCH, MARKER_FILE = "foreman/owner-marker", "owner.json"
 APP_ID = 5509685
 KEY_SERVICE = "openclaw-ops-assist/private-key"
 QUERY = """query($login:String!){rateLimit{remaining resetAt} user(login:$login){repositories(first:70,isFork:false,
@@ -472,6 +473,47 @@ class GitHub:
         except GitHubError as e:
             if e.status not in (404, 422):
                 raise
+
+    # ---------- which Mac runs Foreman ----------
+
+    def marker(self, repo):
+        """(machine id, version) from the owner marker, or (None, None) when there is none."""
+        try:
+            f = self.read(f"repos/{repo}/contents/{MARKER_FILE}?ref={MARKER_BRANCH}")
+        except GitHubError as e:
+            if e.status == 404:
+                return None, None
+            raise
+        try:
+            return str(json.loads(base64.b64decode(f["content"]))["machine"]), f["sha"]
+        except (ValueError, KeyError, TypeError):
+            raise GitHubError("the owner marker cannot be read") from None
+
+    def set_marker(self, repo, machine, version):
+        """Write the marker. GitHub refuses it when the file is no longer at this version, so only one Mac can win."""
+        tok = self.token(repo, contents="write")
+        if version is None:
+            branch = self.read(f"repos/{repo}")["default_branch"]
+            head = self.read(f"repos/{repo}/commits/{branch}")["sha"]
+            try:
+                self._call(
+                    "POST",
+                    f"/repos/{repo}/git/refs",
+                    tok,
+                    {"ref": f"refs/heads/{MARKER_BRANCH}", "sha": head},
+                )
+            except GitHubError as e:
+                if e.status != 422:  # the branch is there already
+                    raise
+        text = json.dumps({"machine": machine}) + "\n"
+        body = {
+            "message": "Record which Mac runs Foreman",
+            "content": base64.b64encode(text.encode()).decode(),
+            "branch": MARKER_BRANCH,
+        }
+        if version:
+            body["sha"] = version
+        self._call("PUT", f"/repos/{repo}/contents/{MARKER_FILE}", tok, body)
 
     def remote(self, repo):
         return f"https://github.com/{repo}.git"

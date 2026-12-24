@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import goals, policy
+from . import goals, marker, policy, rebuild
 from .github import GitHubError
 
 
@@ -61,6 +61,11 @@ def run(e, m):
         with s.tx():
             if not is_owner(e, m):
                 raise ValueError("only the owner can do that")
+            if m["cmd"] != "own" and not marker.owns(e):
+                why = s.meta("standby") or "it just took over"
+                raise ValueError(
+                    f"this Mac is only watching: {why}. To run Foreman here: foreman own"
+                )
             text = HANDLERS[m["cmd"]](e, m, **m["args"])
             s.meta(f"cmd:{cid}", s.now())
         out = {"ok": True, "text": text or "Done."}
@@ -234,7 +239,19 @@ def do_resume(e, m, repo=None):
         e.s.update("repo", repo_id(e.s, repo), paused=None)
         return f"{repo} is running again."
     e.s.meta("paused", "")
+    if e.spike:
+        e.s.meta("spike_ok", e.s.now() // 86400)
+        e.spike = None
+        return "Foreman is running again, and token use will not pause it for the rest of today."
     return "Foreman is running again."
+
+
+def do_own(e, m):
+    return marker.take(e)
+
+
+def do_rebuild(e, m):
+    return rebuild.run(e)
 
 
 def do_enable(e, m, repo, on=True):
@@ -398,4 +415,6 @@ HANDLERS = {
     "cap": do_cap,
     "seen": do_seen,
     "rollout": do_rollout,
+    "own": do_own,
+    "rebuild": do_rebuild,
 }

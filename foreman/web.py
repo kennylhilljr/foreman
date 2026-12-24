@@ -308,6 +308,7 @@ def state(cfg):
         return {
             "now": now,
             "paused": r.meta("paused") or "",
+            "standby": r.meta("standby") or "",
             "stage": {"n": n, "name": rollout.NAMES[n], "checks": rollout.gate(E)},
             "jobs": jobs,
             "merged": merged,

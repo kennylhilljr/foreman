@@ -25,6 +25,11 @@ DEFAULTS = {
     "repo_max_active": 2,
     "load_factor": 1.5,
     "min_free_mb": 3000,
+    "worker_max_mb": 6144,
+    # A day under this many tokens is never a usage spike, however quiet the week before it was.
+    "spike_min_tokens": 50_000_000,
+    # Where the file that says which Mac runs Foreman is kept. Empty turns the check off.
+    "marker_repo": "kennylhilljr/foreman",
     "sync_seconds": 180,
     "start_timeout": 90,
     "silence_timeout": 600,

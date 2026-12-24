@@ -70,6 +70,8 @@ class FakeGitHub:
         self.reruns = []  # (repo, check URLs) asked to run again
         self.log = "boom"
         self.n = 100
+        self.holder, self.version = None, 0  # the owner marker
+        self.race = None  # another Mac that claims the marker just before this one does
 
     def boom(self, name):
         if self.fail.get(name):
@@ -253,6 +255,17 @@ class FakeGitHub:
     def delete_branch(self, repo, branch):
         self.deleted.append(branch)
 
+    def marker(self, repo):
+        self.boom("marker")
+        return self.holder, self.version if self.holder else None
+
+    def set_marker(self, repo, machine, version):
+        if self.race:
+            self.holder, self.race, self.version = self.race, None, self.version + 1
+        if version != (self.version if self.holder else None):
+            raise GitHubError("does not match", 409)
+        self.holder, self.version = machine, self.version + 1
+
     def token(self, repo, **perms):
         return "not-a-real-token"
 
@@ -299,6 +312,8 @@ class Case(unittest.TestCase):
                 "sandbox": False,
                 "load_factor": 10_000,
                 "min_free_mb": 0,
+                "machine_id": "this-mac",
+                "marker_repo": "",
                 "popups": False,
                 **self.config,
             },

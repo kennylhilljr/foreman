@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import budgets, goals, policy, prompts, workers
+from . import budgets, goals, marker, policy, prompts, workers
 from .git import Conflict, GitError, Repo, Unreachable, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
@@ -56,6 +56,10 @@ class Engine:
         self.offsets = {}
         self.poll_at = {}
         self.repos = {}
+        self.snap = None
+        self.spike = None
+        self.owner = False
+        self.machine = marker.machine(cfg)
         budgets.seed(store, cfg)
         gh.beat = self.beat  # git calls report progress through it
 
@@ -63,8 +67,8 @@ class Engine:
 
     def tick(self):
         s = self.s
-        for step in (
-            self.after_gap,
+        self.after_gap()
+        steps = (
             self.commands,
             self.apply_pending,
             self.sync,
@@ -73,7 +77,10 @@ class Engine:
             self.advance,
             self.limits,
             self.start_work,
-        ):
+        )
+        if not marker.owns(self):
+            steps = (self.commands, self.sync)
+        for step in steps:
             try:
                 step()
             except GitHubError as e:
@@ -162,7 +169,7 @@ class Engine:
     def sync(self):
         if not self.gh_ok() or not self.due("sync", self.cfg["sync_seconds"]):
             return
-        snap = self.gh.snapshot()
+        snap = self.snap = self.gh.snapshot()
         s = self.s
         path = self.home / "state" / "snapshot.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -742,6 +749,8 @@ class Engine:
                 self.stop(a, "silent", f"no event for {quiet} s")
             elif now > a["lease_until"]:
                 self.stop(a, "timeout", "ran past its time limit")
+            elif over := self.too_big(a):
+                self.stop(a, "memory", over)
             elif cap and st.input + st.output > cap:
                 self.stop(
                     a,
@@ -749,8 +758,21 @@ class Engine:
                     f"used {st.input + st.output:,} tokens, over its cap of {cap:,}",
                 )
 
+    def too_big(self, a):
+        """Why a worker has to stop for the memory it and its children hold, or None."""
+        limit = self.cfg["worker_max_mb"]
+        if not limit or not self.due(f"memory{a['id']}", 10):
+            return None
+        _, mb = workers.tree(a["pid"])
+        return f"used {mb:,} MB of memory, over {limit:,}" if mb > limit else None
+
     def stop(self, a, cls, why):
+        # Children that left the worker's group outlive a kill of the group.
+        pids = workers.tree(a["pid"])[0] if cls == "memory" else []
         workers.kill(a["pid"])
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
         if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
             self.failed(a, cls, why)
 
@@ -1302,7 +1324,7 @@ class Engine:
             else:
                 budgets.open_breaker(s, p, now + 1800, "repeated provider errors")
         elif (
-            cls in ("start", "lost", "silent", "timeout", "bad_output")
+            cls in ("start", "lost", "silent", "timeout", "memory", "bad_output")
             and tries[cls] < 2
         ):
             pass  # the next tick tries once more
@@ -2220,6 +2242,7 @@ class Engine:
                 )
             return
         self.canaries()
+        self.check_spike()
         busy = self.host_busy()
         order = {
             "merging": 0,
@@ -2269,8 +2292,27 @@ class Engine:
                     s.update("job", job["id"], wait_reason=why)
         goals.start(self, busy)
 
+    def check_spike(self):
+        """Pause new builds for the day when it uses three times the usual tokens, unless the owner said to go on."""
+        s, day = self.s, self.s.now() // budgets.DAY
+        over = budgets.spike(s, self.cfg)
+        if not over or s.meta("spike_ok") == str(day):
+            self.spike = None
+            return
+        used, average = (n / 1e6 for n in over)
+        self.spike = "today's token use is at least three times the last week's average"
+        s.send(
+            f"spike-{day}",
+            "notify",
+            urgent=True,
+            text=f"Today's token use, {used:.0f}M, is at least three times the last week's average of {average:.0f}M a "
+            "day. I start no new builds until tomorrow (UTC). Work under way finishes. To go on today: foreman resume",
+        )
+
     def blocked(self, job, busy):
         s = self.s
+        if self.spike and job["state"] == "ready" and not job["ctx"].get("revert"):
+            return self.spike
         if job["paused"] and job["state"] == "ready" and job["priority"] > 1:
             return f"repository paused: {job['paused']}"
         dep = s.one(

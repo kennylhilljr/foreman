@@ -109,6 +109,8 @@ def start_one(e, g, busy):
     ):
         return
     role = "planner" if g["state"] == "specifying" else "tester"
+    if role == "planner" and e.spike:
+        return
     provider, _ = budgets.pick(s, e.cfg, role)
     if not provider:
         return

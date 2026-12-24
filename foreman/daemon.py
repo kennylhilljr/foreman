@@ -10,7 +10,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import config, outbox, rollout
+from . import config, marker, outbox, rollout
 from .engine import Engine
 from .github import GitHub
 from .store import Store
@@ -43,9 +43,10 @@ def backup(e):
 
 def once(e):
     e.tick()
-    outbox.deliver(e)
-    outbox.daily(e)
-    rollout.run(e)
+    if marker.owns(e):
+        outbox.deliver(e)
+        outbox.daily(e)
+        rollout.run(e)
     backup(e)
 
 

@@ -1,0 +1,99 @@
+"""The owner marker: one small file in GitHub that says which Mac runs Foreman. Any other Mac only watches."""
+
+import hashlib
+import re
+import socket
+import subprocess
+
+from . import outbox, workers
+from .github import GitHubError
+
+# Seconds between reads, how long an earlier answer counts while GitHub cannot be reached, and how long a Mac that
+# takes the marker waits for the other one to notice.
+CHECK, TRUST, HANDOVER = 60, 3600, 150
+
+
+def machine(cfg):
+    """A stable id for this Mac. It is a hash because the marker may sit in a public repository."""
+    if cfg.get("machine_id"):
+        return cfg["machine_id"]
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+    name = m[1] if m else socket.gethostname()
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def owns(e):
+    """Whether this Mac may act now. Read again every minute, so a Mac that lost the marker soon stops."""
+    if not e.cfg["marker_repo"]:
+        return True
+    if e.due("marker", CHECK):
+        e.owner = check(e)
+    return e.owner and e.s.now() >= int(e.s.meta("marker_from") or 0)
+
+
+def check(e):
+    """Take a marker nobody holds, and never one another Mac holds."""
+    s, repo, me = e.s, e.cfg["marker_repo"], e.machine
+    try:
+        if not e.gh_ok():
+            raise GitHubError("GitHub asked for a pause")
+        holder, version = e.gh.marker(repo)
+        if holder is None:
+            e.gh.set_marker(repo, me, version)
+            holder = me
+            s.event("marker_claimed")
+    except GitHubError as x:
+        if s.meta("marker") == me and s.now() - int(s.meta("marker_at") or 0) < TRUST:
+            return True
+        e.gh_error("marker", x)
+        stand_by(e, f"the owner marker could not be checked: {x}")
+        return False
+    if holder != me:
+        s.meta("marker", "")
+        stand_by(e, "another Mac holds the owner marker")
+        return False
+    s.meta("marker", me)
+    s.meta("marker_at", s.now())
+    s.meta("standby", "")
+    return True
+
+
+def stand_by(e, why):
+    """Stop this Mac's own workers and say once why nothing runs."""
+    s = e.s
+    for a in s.all("SELECT * FROM attempt WHERE state IN ('starting','running')"):
+        # A restored database lists the other Mac's workers. Their process numbers mean nothing here.
+        rd = e.run_dir(a["id"])
+        if rd.exists() and workers.alive(a["pid"], rd):
+            workers.kill(a["pid"])
+    if not s.meta("standby"):
+        s.event("standby", why=why)
+        outbox.notice(f"Foreman is only watching: {why}")
+    s.meta("standby", why[:300])
+
+
+def take(e):
+    """The owner moves the write role to this Mac."""
+    s, repo = e.s, e.cfg["marker_repo"]
+    if not repo:
+        return "The owner marker is turned off, so this Mac already runs Foreman."
+    holder, version = e.gh.marker(repo)
+    if holder == e.machine:
+        return "This Mac already holds the owner marker."
+    e.gh.set_marker(repo, e.machine, version)
+    s.meta("marker_from", s.now() + HANDOVER)
+    s.event("marker_taken")
+    e.poll_at.pop("marker", None)
+    return (
+        "This Mac now holds the owner marker. It starts work in about three minutes, which gives the other Mac "
+        "time to notice and stop."
+    )
