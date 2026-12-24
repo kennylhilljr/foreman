@@ -41,6 +41,7 @@ PIP_ONLINE = (
     '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
 )
 BROKE = "the default branch broke after a merge"
+FIRST_REVIEW = "This is the first review. It covers the whole change."
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
     "You cannot open the repository or run anything. You see only what is in this message: the diff and, below it, "
@@ -2513,49 +2514,25 @@ class Engine:
                 self.cfg["token_cap"]["rereview"],
             )
         else:
-            scope, diff = (
-                "This is the first review. It covers the whole change.",
-                repo.diff(repo.default, ctx["head"], **limit),
-            )
-        fields = {
-            "repo": job["full_name"],
-            "title": title,
-            "issue": issue,
-            "scope": scope,
-        }
+            scope, diff = FIRST_REVIEW, repo.diff(repo.default, ctx["head"], **limit)
+        fields = review_fields(job, title, issue, scope)
         if api:
             return self.api_review(job, repo, fields, diff), cap
-        text = prompts.render(
-            "reviewer", **fields, access=CAN_READ, diff=prompts.fence("diff", diff)
-        )
-        return text, cap
+        return reviewer_text(fields, diff), cap
 
     def start_model(self, job, role, provider):
         s, ctx, name = self.s, job["ctx"], job["full_name"]
-        issue = prompts.fence(f"issue {job['issue_number'] or ''}", job["body"])
-        session, resume, cap, risk = None, False, None, job["risk"]
-        if (ctx.get("facts") or {}).get("risk") == "high":
-            risk = "high"
+        title, issue = quoted(job)
+        session, resume, cap, risk = None, False, None, worker_risk(job)
         work = self.ensure_checkout(job)
         ctx = s.job(job["id"])["ctx"]
-        title = prompts.fence("title", job["title"])
         if role == "triage":
             others = s.all(
                 "SELECT issue_number, title FROM job WHERE repo_id=? AND id!=? AND state!='done' LIMIT 40",
                 job["repo_id"],
                 job["id"],
             )
-            text = prompts.render(
-                "triage",
-                repo=name,
-                number=job["issue_number"] or "",
-                title=title,
-                issue=issue + "\n" + (ctx.get("notes") or ""),
-                others=prompts.fence(
-                    "other issues",
-                    "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
-                ),
-            )
+            text = triage_text(job, ctx.get("notes"), others)
         elif role == "builder":
             if job["state"] == "ready":
                 s.move(job["id"], "building", "a worker is free")
@@ -2746,6 +2723,53 @@ def sweep(pid, run_dir):
     if pid and not workers.reused(pid, run_dir):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pid, signal.SIGKILL)
+
+
+# The replay suite builds its prompts with these too, so it compares what Foreman would really send.
+
+
+def quoted(job):
+    """(title, issue) of a job, fenced as data."""
+    return (
+        prompts.fence("title", job["title"]),
+        prompts.fence(f"issue {job['issue_number'] or ''}", job["body"]),
+    )
+
+
+def worker_risk(job):
+    facts = job["ctx"].get("facts") or {}
+    return "high" if facts.get("risk") == "high" else job["risk"]
+
+
+def triage_text(job, notes, others, folder=prompts.DIR):
+    title, issue = quoted(job)
+    return prompts.render(
+        "triage",
+        folder,
+        repo=job["full_name"],
+        number=job["issue_number"] or "",
+        title=title,
+        issue=issue + "\n" + (notes or ""),
+        others=prompts.fence(
+            "other issues",
+            "\n".join(f"#{o['issue_number']} {o['title']}" for o in others),
+        ),
+    )
+
+
+def review_fields(job, title, issue, scope):
+    return {"repo": job["full_name"], "title": title, "issue": issue, "scope": scope}
+
+
+def reviewer_text(fields, diff, folder=prompts.DIR):
+    """The review prompt for a model that can read the checkout."""
+    return prompts.render(
+        "reviewer",
+        folder,
+        **fields,
+        access=CAN_READ,
+        diff=prompts.fence("diff", diff),
+    )
 
 
 def usable_triage(r):

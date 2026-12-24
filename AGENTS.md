@@ -24,6 +24,7 @@ Write prose, comments and UI text in plain words and sentence case, with no emoj
 | `foreman/git.py` | Foreman's own mirrors, commits and pushes |
 | `foreman/github.py` | Reads through `gh`, writes with App tokens |
 | `foreman/goals.py` | Planner, issue filing, final acceptance check |
+| `foreman/replay.py` | Runs past issues through triage and review again to compare models and prompts |
 | `foreman/inbox.py`, `cli.py` | Commands and who may give them |
 | `foreman/outbox.py`, `popup.py` | Slack, popups, notifications, daily summary |
 | `foreman/web.py`, `ui/` | Local page and API |
