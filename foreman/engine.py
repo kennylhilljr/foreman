@@ -19,6 +19,14 @@ from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
 BACKOFF = (60, 300, 900)
+# Waits before asking GitHub to run cut-short CI again; the last one repeats, and reaching it tells the owner.
+CI_WAITS = (60, 300, 900, 1800, 3600, 7200)
+# Fetches Node's headers while the network is on, so native parts can be built with it off. npm's own node-gyp,
+# never one the repository installed.
+NODE_HEADERS = (
+    'node "$(dirname "$(command -v node)")/../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"'
+    " install --ensure || true"
+)
 BROKE = "the default branch broke after a merge"
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
@@ -182,6 +190,7 @@ class Engine:
                             "ci",
                             "draft",
                             "branch",
+                            "sha",
                         )
                     }
                     for p in r["prs"]
@@ -334,6 +343,7 @@ class Engine:
             ctx_json=json.dumps({"notes": note}),
         )
         shutil.rmtree(self.work_dir(jid), ignore_errors=True)
+        shutil.rmtree(self.job_cache(jid), ignore_errors=True)
 
     def drop(self, job, labels):
         """Someone labeled an issue as not for Foreman after its job was made."""
@@ -478,6 +488,9 @@ class Engine:
     def work_dir(self, job_id):
         return self.home / "work" / f"job-{job_id}"
 
+    def job_cache(self, job_id):
+        return self.home / "cache" / "jobs" / str(job_id)
+
     def launch(
         self,
         role,
@@ -510,14 +523,19 @@ class Engine:
             goal_id=goal["id"] if goal else None,
         )
         rd = self.run_dir(aid)
-        env = workers.clean_env(self.cfg)
+        cache = None
+        if job and role == "builder":
+            # One per job: what one job's builder leaves here never reaches another's.
+            cache = self.job_cache(job["id"]).resolve()
+            cache.mkdir(parents=True, exist_ok=True)
+        env = workers.clean_env(self.cfg, workers.cache_env(cache) if cache else None)
         if local:
             cmd = local(rd)
         elif provider == budgets.API:
             cmd = self.api_worker(aid, role, model, rd, prompt)
         elif provider == "claude":
             session = session or workers.new_session()
-            cmd = workers.claude_cmd(self.cfg, role, model, session, resume, cwd)
+            cmd = workers.claude_cmd(self.cfg, role, model, session, resume, cwd, cache)
         else:
             cmd = workers.codex_cmd(
                 self.cfg,
@@ -527,6 +545,7 @@ class Engine:
                 session,
                 resume and session,
                 high=risk == "high",
+                cache=cache,
             )
         try:
             p = workers.spawn(cmd, cwd, rd, prompt, env)
@@ -1641,20 +1660,30 @@ class Engine:
         ctx = job["ctx"]
         if ctx.get("verified") != ctx["head"] or not self.due(f"ci{job['id']}", 30):
             return
-        s, repo = self.s, self.repo(job)
-        state, bad = self.gh.ci(job["full_name"], ctx["head"])
+        s, repo, name = self.s, self.repo(job), job["full_name"]
+        state, bad = self.gh.ci(name, ctx["head"])
+        cut = f"cut:{name}@{ctx['head']}"
+        if state in ("success", "failure"):
+            s.db.execute("DELETE FROM meta WHERE k=?", (cut,))
         if state == "none" and repo.has_ci():
-            if s.now() - ctx.get("ci_since", 0) < 900:
-                return
-            self.doctor(
-                job,
-                "ci_missing",
-                "the repository has CI for pull requests, but none ran on this commit in 15 minutes",
-            )
+            # A run that is being started again may not show for a moment.
+            if not s.meta(cut):
+                self.no_ci(job)
         elif state == "pending":
             return
-        elif state in ("failure", "cancelled"):
-            main_state, main_bad = self.gh.ci(job["full_name"], repo.rev(repo.default))
+        elif state == "cancelled":
+            # Says nothing about the code: no builder, no fix round, no doctor.
+            names = ", ".join(sorted({n for n, _ in bad}))
+            s.update(
+                "job",
+                job["id"],
+                wait_reason=f"CI was cut short, so GitHub is asked to run it again: {names}"[
+                    :500
+                ],
+            )
+            self.cut_short(name, ctx["head"], bad, job["id"])
+        elif state == "failure":
+            main_state, main_bad = self.gh.ci(name, repo.rev(repo.default))
             names = {n for n, _ in bad}
             if main_state == "failure" and names <= {n for n, _ in main_bad}:
                 s.move(
@@ -1664,7 +1693,18 @@ class Engine:
                     wake_at=s.now() + 3600,
                 )
                 return
-            log = self.gh.failed_log(job["full_name"], bad[0][1] or "")
+            log = self.gh.failed_log(name, bad[0][1] or "")
+            tries = f"nolog:{job['id']}:{ctx['head']}"
+            if not log:
+                n = int(s.meta(tries) or 0) + 1
+                s.meta(tries, n)
+                if n < 4:
+                    self.poll_at[f"ci{job['id']}"] = self.clock() + 60 * n
+                    return
+                log = (
+                    "GitHub did not return the log. Run the tests to find the failure."
+                )
+            s.db.execute("DELETE FROM meta WHERE k=?", (tries,))
             self.fix(
                 job,
                 f"CI failed: {', '.join(sorted(names))[:300]}\n\n"
@@ -1677,6 +1717,59 @@ class Engine:
                 "tests and CI passed"
                 if state == "success"
                 else "tests passed; the repository has no CI",
+            )
+
+    def no_ci(self, job):
+        """No CI has appeared. GitHub runs none on a pull request that conflicts with the default branch."""
+        s, ctx, repo = self.s, job["ctx"], self.repo(job)
+        waited = s.now() - ctx.get("ci_since", 0)
+        if waited < 120:
+            return
+        pr = self.our_pr(job)
+        if (
+            not pr or pr.get("mergeable", True) is None
+        ):  # GitHub is still working it out
+            return
+        main = repo.fetch()
+        if not repo.contains(main, ctx["head"]) and (
+            pr.get("mergeable") is False or waited >= 900
+        ):
+            # A paused repository or Foreman takes nothing from the default branch.
+            if not (s.meta("paused") or job["paused"] and not ctx.get("revert")):
+                self.bring_in(job, main)
+        elif waited >= 900:
+            self.doctor(
+                job,
+                "ci_missing",
+                "the repository has CI for pull requests, but none ran on this commit in 15 minutes",
+            )
+
+    def cut_short(self, name, sha, bad, job_id=None):
+        """CI on a commit was cancelled before it said anything. Ask GitHub to run it again, waiting longer each
+        time, for as long as it takes. The owner hears once."""
+        s, key = self.s, f"cut:{name}@{sha}"
+        c = json.loads(s.meta(key) or '{"n": 0}')
+        if not c.get("at"):
+            c["at"] = s.now() + CI_WAITS[min(c["n"], len(CI_WAITS) - 1)]
+            s.meta(key, json.dumps(c))
+            return
+        if s.now() < c["at"]:
+            return
+        try:
+            asked = self.gh.rerun(name, [url for _, url in bad])
+            s.event("ci_rerun", job_id, repo=name, sha=sha, runs=asked)
+        except GitHubError as e:
+            if e.retry_at:
+                raise
+            self.gh_error("rerun", e)
+        c = {"n": c["n"] + 1}
+        s.meta(key, json.dumps(c))
+        if c["n"] >= len(CI_WAITS) - 1:
+            s.send(
+                f"cut-{name}-{sha}",
+                "notify",
+                text=f"CI in {name} keeps being cancelled before it finishes, on commit {sha[:10]}. GitHub may have "
+                "no free runner. I will keep asking it to run again, less often.",
             )
 
     def check_review(self, job):
@@ -1698,43 +1791,11 @@ class Engine:
         if not self.due(f"merge{job['id']}", 20):
             return
         s, ctx, repo, name = self.s, job["ctx"], self.repo(job), job["full_name"]
-        pr = self.gh.pr(name, job["pr_number"])
-        if pr.get("merged"):
-            self.merged(job, pr.get("merge_commit_sha"))
-            return
-        if pr["state"] != "open":
-            self.park(job, "someone closed the pull request")
-            return
-        if pr["head"]["sha"] == ctx.get("pushing") != ctx["head"]:
-            # Foreman pushed this merge of the default branch and stopped before recording it.
-            self.brought_in(job, ctx["pushing"])
-            return
-        if pr["head"]["sha"] != ctx["head"]:
-            self.park(job, "someone else pushed to the branch")
+        if not self.our_pr(job):
             return
         main = repo.fetch()
         if not repo.contains(main, ctx["head"]):
-            try:
-                new = repo.merge_main(ctx["head"])
-            except Conflict:
-                _, files, notes = repo.conflicted(ctx["head"], main)
-                n = ctx.get("conflicts", 0) + 1
-                s.set_ctx(job["id"], conflicts=n, merge_parent=main)
-                if n > 3:
-                    self.park(job, "four merge conflicts in a row")
-                else:
-                    self.fix(
-                        job,
-                        "The default branch changed and conflicts with this work. The controller has already merged it "
-                        "into your folder, so do not run git to merge. Resolve every conflict in these files, keep both "
-                        "sides' behavior, remove all conflict markers, and run the tests.\n"
-                        + prompts.fence("files", "\n".join(files) + "\n\n" + notes),
-                        count=False,
-                    )
-                return
-            s.set_ctx(job["id"], pushing=new)
-            repo.push(new, job["branch"])
-            self.brought_in(job, new)
+            self.bring_in(job, main)
             return
         f = ctx.get("facts") or {}
         if (
@@ -1782,6 +1843,48 @@ class Engine:
             raise
         self.merged(job, sha)
 
+    def our_pr(self, job):
+        """The job's pull request while it is open at the commit Foreman knows. Otherwise deal with it, and None."""
+        ctx = job["ctx"]
+        pr = self.gh.pr(job["full_name"], job["pr_number"])
+        if pr.get("merged"):
+            self.merged(job, pr.get("merge_commit_sha"))
+        elif pr["state"] != "open":
+            self.park(job, "someone closed the pull request")
+        elif pr["head"]["sha"] == ctx.get("pushing") != ctx["head"]:
+            # Foreman pushed this merge of the default branch and stopped before recording it.
+            self.brought_in(job, ctx["pushing"])
+        elif pr["head"]["sha"] != ctx["head"]:
+            self.park(job, "someone else pushed to the branch")
+        else:
+            return pr
+        return None
+
+    def bring_in(self, job, main):
+        """Merge the default branch into the work branch, or send the builder the conflicts."""
+        s, ctx, repo = self.s, job["ctx"], self.repo(job)
+        try:
+            new = repo.merge_main(ctx["head"])
+        except Conflict:
+            _, files, notes = repo.conflicted(ctx["head"], main)
+            n = ctx.get("conflicts", 0) + 1
+            s.set_ctx(job["id"], conflicts=n, merge_parent=main)
+            if n > 3:
+                self.park(job, "four merge conflicts in a row")
+            else:
+                self.fix(
+                    job,
+                    "The default branch changed and conflicts with this work. The controller has already merged it "
+                    "into your folder, so do not run git to merge. Resolve every conflict in these files, keep both "
+                    "sides' behavior, remove all conflict markers, and run the tests.\n"
+                    + prompts.fence("files", "\n".join(files) + "\n\n" + notes),
+                    count=False,
+                )
+            return
+        s.set_ctx(job["id"], pushing=new)
+        repo.push(new, job["branch"])
+        self.brought_in(job, new)
+
     def brought_in(self, job, sha):
         s = self.s
         with s.tx():
@@ -1795,6 +1898,7 @@ class Engine:
         with self.s.tx():
             self._merged(job, sha)
         shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
+        shutil.rmtree(self.job_cache(job["id"]), ignore_errors=True)
 
     def _merged(self, job, sha):
         s = self.s
@@ -1955,13 +2059,16 @@ class Engine:
             )
             for p in r["prs"] if repo else ():
                 key = f"dep:{r['full_name']}#{p['number']}"
-                if (
-                    p["author"] != "dependabot[bot]"
-                    or p["ci"] != "success"
-                    or s.meta(key)
-                ):
+                if p["author"] != "dependabot[bot]" or s.meta(key):
                     continue
                 try:
+                    # A cancelled run shows as a failure here, and nothing else would ever run it again.
+                    if p["ci"] == "failure" and p.get("sha"):
+                        state, bad = self.gh.ci(r["full_name"], p["sha"])
+                        if state == "cancelled":
+                            self.cut_short(r["full_name"], p["sha"], bad)
+                    if p["ci"] != "success":
+                        continue
                     self.dependency_pr(repo, p, key)
                 except GitHubError as e:
                     s.event(
@@ -2053,6 +2160,8 @@ class Engine:
                 j["state"] in ("verifying", "merging")
                 and not job["ctx"].get("pending")
                 and not self.working(job["id"])
+                # Waiting for GitHub to run cut-short CI is not the job's fault, however long it takes.
+                and not s.meta(f"cut:{job['full_name']}@{job['ctx'].get('head')}")
             ):
                 self.doctor(
                     job,
@@ -2292,8 +2401,10 @@ class Engine:
         work = self.work_dir(job["id"])
         at = ctx.get("head") or job["base_sha"]
         # Until the builder has work in the folder, it starts from the default branch as it is now.
-        unstarted = not ctx.get("head") and (
-            job["state"] == "ready" or not work.exists()
+        unstarted = (
+            not ctx.get("head")
+            and not ctx.get("keep_files")
+            and (job["state"] == "ready" or not work.exists())
         )
         if unstarted or not at or not repo.has(at):
             main = repo.fetch()
@@ -2521,7 +2632,7 @@ class Engine:
                 work / "node_modules"
             ).exists():
                 # Install with no package scripts while online; build native parts with the network off.
-                setup = ["npm ci --ignore-scripts --no-audit --no-fund"]
+                setup = ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS]
                 offline = ["npm rebuild || true"]
         cache = self.home / "cache" / job["full_name"].replace("/", "__")
 

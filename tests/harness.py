@@ -67,6 +67,8 @@ class FakeGitHub:
         self.fail = {}  # method name -> list of exceptions to raise first
         self.merges = []
         self.files = {}  # (repo, number) -> paths a pull request touches
+        self.reruns = []  # (repo, check URLs) asked to run again
+        self.log = "boom"
         self.n = 100
 
     def boom(self, name):
@@ -175,7 +177,13 @@ class FakeGitHub:
         return self.files[(repo, number)]
 
     def failed_log(self, repo, url):
-        return "boom"
+        self.boom("failed_log")
+        return self.log
+
+    def rerun(self, repo, urls):
+        self.boom("rerun")
+        self.reruns.append((repo, tuple(urls)))
+        return 1
 
     def create_pr(self, repo, branch, base, title, body):
         self.boom("create_pr")

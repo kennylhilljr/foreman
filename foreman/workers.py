@@ -31,6 +31,7 @@ TOOLCHAINS = [
 ]
 REGISTRIES = [
     "registry.npmjs.org",
+    "nodejs.org",  # node-gyp downloads Node's headers to build native packages
     "pypi.org",
     "files.pythonhosted.org",
     "crates.io",
@@ -70,7 +71,18 @@ def model_for(cfg, provider, role, risk="normal", fresh=False):
     return m.get(role, m["default"])
 
 
-def claude_cmd(cfg, role, model, session, resume, work):
+def cache_env(cache):
+    """Point the package tools at a folder a sandbox can write. Their usual ones are in the home folder."""
+    return {
+        "XDG_CACHE_HOME": str(cache),
+        "npm_config_cache": str(Path(cache) / "npm"),
+        "npm_config_devdir": str(Path(cache) / "node-gyp"),
+        "PIP_CACHE_DIR": str(Path(cache) / "pip"),
+        "UV_CACHE_DIR": str(Path(cache) / "uv"),
+    }
+
+
+def claude_cmd(cfg, role, model, session, resume, work, cache=None):
     """User settings, plugins, hooks and MCP servers stay out. File tools reach only the checkout. Bash runs in Claude
     Code's own OS sandbox, where the home folder is hidden except for the checkout and the toolchains."""
     home = Path.home()
@@ -96,6 +108,9 @@ def claude_cmd(cfg, role, model, session, resume, work):
             "blockWritesOutsideWorkingDirectories": True,
         },
     }
+    if cache:
+        settings["sandbox"]["filesystem"]["allowRead"].append(str(cache))
+        settings["sandbox"]["filesystem"]["allowWrite"] = [str(cache)]
     tools, allow = "Read,Grep,Glob", [f"Read(/{work}/**)"]
     if role == "canary":
         tools, allow = "", []
@@ -131,7 +146,7 @@ def claude_cmd(cfg, role, model, session, resume, work):
     return cmd + (["--allowedTools", *allow] if allow else [])
 
 
-def codex_profile(role):
+def codex_profile(role, cache=None):
     """A permission profile: system files and toolchains readable, the checkout writable for builders, nothing else."""
     access = "read" if role in READ_ONLY or role == "canary" else "write"
     files = {":minimal": "read", ":workspace_roots": {".": access, ".git": "read"}}
@@ -145,6 +160,8 @@ def codex_profile(role):
             "/Library/Developer",
         )
     }
+    if cache:
+        files[str(cache)] = "write"
     net = {"enabled": access == "write", "domains": {d: "allow" for d in REGISTRIES}}
     return [
         "-c",
@@ -166,7 +183,7 @@ def toml(v):
     return json.dumps(v)
 
 
-def codex_cmd(cfg, role, model, run_dir, session, resume, high=False):
+def codex_cmd(cfg, role, model, run_dir, session, resume, high=False, cache=None):
     cmd = [
         cfg["bin"]["codex"],
         "exec",
@@ -179,7 +196,7 @@ def codex_cmd(cfg, role, model, run_dir, session, resume, high=False):
         "multi_agent_v2",
         "--disable",
         "fast_mode",
-        *codex_profile(role),
+        *codex_profile(role, cache),
         "-m",
         model,
         "-c",

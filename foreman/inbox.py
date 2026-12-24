@@ -269,13 +269,66 @@ def do_retry(e, m, job, switch=False):
         merge_tries=None,
         conflicts=None,
     )
+    said = f"Job {j['id']} will run again."
+    keep = False
     if j["state"] == "parked":
+        if not switch and only_ci_left(e, j):
+            # A leftover merge_parent would hand the next builder an old conflicted tree.
+            s.set_ctx(
+                j["id"],
+                feedback=None,
+                failure=None,
+                merge_parent=None,
+                ci_since=s.now(),
+            )
+            s.db.execute(
+                "DELETE FROM meta WHERE k=? OR k=?",
+                (
+                    f"cut:{j['full_name']}@{j['ctx']['head']}",
+                    f"nolog:{j['id']}:{j['ctx']['head']}",
+                ),
+            )
+            s.move(j["id"], "verifying", f"retried by {m['by']}")
+            return f"Job {j['id']} will look at CI again on the same commit, without a builder."
+        keep = unpushed_work(e, j)
         s.move(
             j["id"], "fixing" if j["pr_number"] else "ready", f"retried by {m['by']}"
         )
     if switch:
         e.restart(s.job(j["id"]), j["ctx"].get("feedback") or "Try again.", switch=True)
-    return f"Job {j['id']} will run again."
+    if keep:
+        s.set_ctx(j["id"], keep_files=True)
+        said += " The builder starts with the uncommitted work in its folder."
+    return said
+
+
+def only_ci_left(e, j):
+    """Whether a parked job's commit passed Foreman's own tests and only CI is unsettled, so no builder is needed."""
+    ctx = j["ctx"]
+    head = ctx.get("head")
+    if not j["pr_number"] or not head or ctx.get("verified") != head:
+        return False
+    if ctx.get("open_review"):
+        return False
+    if e.gh.pr(j["full_name"], j["pr_number"])["state"] != "open":
+        return False
+    return (
+        ctx.get("failure") == "ci_missing"
+        or (ctx.get("feedback") or "").startswith("CI failed:")
+        or e.gh.ci(j["full_name"], head)[0] in ("none", "pending", "cancelled")
+    )
+
+
+def unpushed_work(e, j):
+    """Whether the folder holds a builder's work that was never committed. A retry must not rebuild over it."""
+    ctx = j["ctx"]
+    return bool(
+        not j["pr_number"]
+        and not ctx.get("head")
+        and ctx.get("provider")
+        and ctx.get("checkout") == j["base_sha"]
+        and e.work_dir(j["id"]).exists()
+    )
 
 
 def do_park(e, m, job):

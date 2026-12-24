@@ -83,7 +83,7 @@ foreman resume ctxd
 
 `foreman pause` stops new workers, test runs and every merge, Dependabot updates included. Workers that are already running finish. Pausing one repository stops its merges and new jobs there, though jobs already building carry on up to the merge. To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
 
-`foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model.
+`foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model. A job that only waits on CI looks at CI again without a builder. CI that GitHub cancels is run again with growing waits, and you are told if it keeps happening.
 
 ## See status
 

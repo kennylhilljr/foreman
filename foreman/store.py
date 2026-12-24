@@ -42,7 +42,7 @@ MOVES = {
     "merging": {"done", "verifying", "fixing", "waiting", "needs_decision", "parked"},
     "waiting": set(WORK) | {"parked", "done", "needs_decision"},
     "needs_decision": set(WORK) | {"waiting", "parked", "done"},
-    "parked": {"ready", "fixing", "building", "done"},
+    "parked": {"ready", "fixing", "building", "verifying", "done"},
     "done": {"ready"},
 }
 

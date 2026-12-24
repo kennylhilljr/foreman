@@ -15,6 +15,8 @@ from foreman import budgets, inbox, outbox, watch, workers
 from foreman.git import GitError, Repo, Unreachable
 from foreman.github import GitHubError
 
+from foreman.engine import NODE_HEADERS
+
 from .harness import BUILD, REPO, Case, git
 
 KEY = "AKIA" + "Q" * 16
@@ -493,8 +495,10 @@ class Safety(Fault):
 
         self.e.launch = launch
         self.until(lambda: specs)
+        # The second setup step is npm's own node-gyp fetching headers, not a package script.
         self.assertEqual(
-            specs[0]["setup"], ["npm ci --ignore-scripts --no-audit --no-fund"]
+            specs[0]["setup"],
+            ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS],
         )
         self.assertEqual(specs[0]["commands"][0], "npm rebuild || true")
         self.assertEqual(specs[0]["cache"], str(self.home / "cache" / "me__demo"))
