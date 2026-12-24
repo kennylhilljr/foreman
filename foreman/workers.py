@@ -398,6 +398,34 @@ def kill(pid, grace=5):
             time.sleep(0.05)
 
 
+def orphans(work):
+    """{pid: folder name} of processes whose parent is gone and that still sit in a folder under work.
+
+    A test can start a server in a process group of its own, which killing the worker's group does not reach."""
+    try:
+        rows = subprocess.run(
+            ["ps", "-xo", "pid=,ppid="], capture_output=True, text=True, timeout=30
+        ).stdout.split("\n")
+        pids = [r.split()[0] for r in rows if r.split()[1:] == ["1"]]
+        if not pids:
+            return {}
+        out = subprocess.run(
+            ["/usr/sbin/lsof", "-w", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fpn"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    root, found, pid = os.path.realpath(work) + "/", {}, None
+    for line in out.splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:])
+        elif line[:1] == "n" and line[1:].startswith(root):
+            found[pid] = line[1:].removeprefix(root).split("/")[0]
+    return found
+
+
 def reset_time(message, now):
     """Unix time named in a CLI limit message (local time), or None."""
     m = TRY_AT.search(message or "")

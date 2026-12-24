@@ -123,7 +123,7 @@ stateDiagram-v2
   merging --> done
 ```
 
-The diagram shows the usual path. A job can also go to `waiting` (it has a time to wake), `needs_decision` (it has an open question) or `parked` (it needs the owner). `store.MOVES` lists every allowed move, and any other move raises `BadMove`.
+The diagram shows the usual path. A job can also go to `waiting` (it has a time to wake, and one behind a parked job wakes as soon as that job moves), `needs_decision` (it has an open question) or `parked` (it needs the owner). `store.MOVES` lists every allowed move, and any other move raises `BadMove`.
 
 1. Sync finds an issue from the owner or a trusted opener. If it has no acceptance commands, a triage worker reads the code and writes them.
 2. A builder works in its own checkout. When it finishes, Foreman takes the files out, scans them for secrets, commits and pushes them itself, and opens a pull request.
@@ -289,7 +289,6 @@ A change to `engine.py`, `github.py`, `verify_run.py` and `workers.py` is being 
 | 2 | Read every page of repositories and pull requests in `github.py` | A test with 71 repositories and 31 pull requests sees all of them | FR-4 |
 | 3 | Test `daemon.backup` and a restore | A test restores a copy and finds the same jobs | FR-64 |
 | 4 | Test the worker limits and the 80% and 100% daily caps | Four tests fail when the matching check is removed | FR-15, FR-21 |
-| 5 | Resume a parked goal when its jobs finish | A test retries the parked job, and the goal reaches its final check | FR-12 |
 | 6 | Encrypt and upload backups | A test decrypts an uploaded copy from a fake `aws` command. Needs answers to questions 3 and 4 | FR-65 |
 
 Splitting `engine.py` waits for question 7 and for the work in progress to merge.

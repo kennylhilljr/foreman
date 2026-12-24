@@ -1,5 +1,6 @@
 """Spec section 16 and the ways a job can get lost: kills, crashes, limits, outages and hostile input."""
 
+import contextlib
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import random
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -24,6 +26,19 @@ KEY = "AKIA" + "Q" * 16
 
 class Crash(BaseException):
     """foremand dies here: nothing in the code under test may catch it."""
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def end(pid):
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def blocker():
@@ -1442,6 +1457,53 @@ class Stuck(Fault):
         self.until(self.state_is(b, "waiting"))
         self.assertIn("parked", self.job(b)["wait_reason"])
         self.assertTrue(self.job(b)["wake_at"])
+
+    def test_a_waiting_job_wakes_as_soon_as_the_parked_one_moves(self):
+        a, b = self.gh.issue(REPO, "A"), self.gh.issue(REPO, "B")
+        self.enable()
+        self.s.db.execute(
+            "INSERT INTO job_dep VALUES(?,?)", (self.job(b)["id"], self.job(a)["id"])
+        )
+        self.plan("builder", {"result": {"status": "blocked"}})
+        self.until(self.state_is(b, "waiting"))
+        self.e.wake()
+        self.assertEqual(self.job(b)["state"], "waiting", "still blocked")
+        self.command("retry", job=self.job(a)["id"], switch=True)
+        self.e.wake()
+        self.assertEqual(self.job(b)["state"], "ready")
+
+    @unittest.skipUnless(sys.platform == "darwin", "orphans go to launchd on a Mac")
+    def test_processes_a_finished_job_detached_are_killed(self):
+        work = self.home / "work"
+        n = self.issue()
+        self.plan("builder", {"hang": 60})
+        self.running("builder")
+        mine = f"job-{self.job(n)['id']}"
+        start = (
+            "import subprocess, sys; print(subprocess.Popen(['sleep', '60'], cwd=sys.argv[1], "
+            "start_new_session=True, stdin=-3, stdout=-3, stderr=-3).pid)"
+        )
+        pids = {}
+        for where in ("job-9999", mine, "elsewhere"):
+            (work / where).mkdir(parents=True, exist_ok=True)
+            out = subprocess.run(
+                [sys.executable, "-c", start, str(work / where)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            pids[where] = int(out)
+            self.addCleanup(end, pids[where])
+        self.e.poll_at.pop("leftovers", None)
+        self.e.leftovers()
+        for _ in range(100):
+            if not running(pids["job-9999"]):
+                break
+            self.pause_for()
+        self.assertEqual(
+            {k: running(p) for k, p in pids.items()},
+            {"job-9999": False, mine: True, "elsewhere": True},
+        )
 
     def test_one_broken_job_does_not_stop_the_others(self):
         a, b = self.gh.issue(REPO, "A"), self.gh.issue(REPO, "B")
