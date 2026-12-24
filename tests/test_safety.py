@@ -13,12 +13,21 @@ from .harness import BUILD, REPO, Case
 DAY = 86400
 
 
-class Memory(Case):
+class Started(Case):
+    def start_one(self):
+        """A repository just turned on is read once before its first worker starts."""
+        self.e.tick()
+        self.clock.t += 20
+        self.e.tick()
+        self.assertEqual(len(self.live()), 1)
+
+
+class Memory(Started):
     def test_a_worker_over_the_limit_is_stopped(self):
         self.gh.issue(REPO, "Eat memory")
         self.enable()
         self.plan("triage", {"hang": 60})
-        self.e.tick()
+        self.start_one()
         a = self.live()[0]
         with mock.patch("foreman.workers.tree", return_value=([a["pid"]], 6145)):
             self.clock.t += 20
@@ -31,7 +40,7 @@ class Memory(Case):
         self.gh.issue(REPO, "Stay small")
         self.enable()
         self.plan("triage", {"hang": 60})
-        self.e.tick()
+        self.start_one()
         with mock.patch("foreman.workers.tree", return_value=([], 6143)):
             self.clock.t += 20
             self.e.tick()
@@ -109,7 +118,7 @@ class Spike(Case):
         self.until(self.state_is(n, "done"))
 
 
-class Marker(Case):
+class Marker(Started):
     config = {"marker_repo": REPO}
 
     def test_a_free_marker_is_claimed_and_kept(self):
@@ -153,7 +162,7 @@ class Marker(Case):
         self.gh.issue(REPO, "Change one to two")
         self.enable()
         self.plan("triage", {"hang": 60})
-        self.e.tick()
+        self.start_one()
         a = self.live()[0]
         self.gh.holder = "other-mac"
         self.clock.t += 61

@@ -69,6 +69,7 @@ class Store:
         self.db = connect(path)
         self.clock = clock
         self.depth = 0
+        self.last_run = 0  # the highest attempt number that has a run folder
         self.db.executescript((Path(__file__).parent / "schema.sql").read_text())
 
     def now(self):
@@ -211,8 +212,11 @@ class Store:
             fence = (
                 self.val(f"SELECT max(fence) FROM attempt WHERE {key}=?", value) or 0
             ) + 1
+            # A restored database counts from an older number, and a used run folder would end the new worker at once.
+            last = self.val("SELECT max(id) FROM attempt") or 0
             aid = self.insert(
                 "attempt",
+                id=max(last, self.last_run) + 1,
                 job_id=job_id,
                 goal_id=goal_id,
                 role=role,

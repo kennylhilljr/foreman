@@ -64,6 +64,8 @@ class Engine:
     def __init__(self, store, gh, cfg, clock=time.time):
         self.s, self.gh, self.cfg, self.clock = store, gh, cfg, clock
         self.home = Path(cfg["home"])
+        runs = (d.name for d in self.home.glob("runs/*"))
+        store.last_run = max((int(n) for n in runs if n.isdecimal()), default=0)
         self.host = socket.gethostname().split(".")[0]
         self.streams = {}
         self.offsets = {}
