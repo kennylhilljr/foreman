@@ -297,6 +297,21 @@ class Silence(Quiet):
         self.e.limits()
         self.assertIn("has been fixing", self.queued("late-%")[0])
 
+    def test_a_late_job_with_a_worker_says_so(self):
+        self.enable()
+        jid = self.add_job("ready")
+        self.s.move(jid, "building", "a worker is free")
+        for failed in (True, False):
+            aid, fence = self.s.start_attempt("builder", "claude", "m", "h", 9000, jid)
+            if failed:
+                self.s.finish_attempt(aid, fence, "killed", "timeout")
+        self.clock.t += 7300
+        self.e.limits()
+        text = self.queued("late-%")[0]
+        self.assertIn("a worker is still running", text)
+        self.assertIn("failed (timeout)", text)
+        self.assertNotIn("a worker is free", text)
+
     def test_a_pause_is_not_reported_as_a_late_job(self):
         self.enable()
         self.add_job("fixing")

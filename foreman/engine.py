@@ -2259,11 +2259,21 @@ class Engine:
             # The owner knows of a pause, and cut_short tells of the other.
             elif j["state"] != "ready" and not cut and not s.meta("paused"):
                 # No doctor for this one, so the owner hears of it, once a day.
+                reason = job["wait_reason"] or why
+                if self.working(job["id"]):  # then wait_reason is only how it got here
+                    reason = "a worker is still running"
+                    if ended := s.val(
+                        "SELECT error_class FROM attempt WHERE job_id=? AND ended_at>=? AND error_class IS NOT NULL "
+                        "ORDER BY id DESC LIMIT 1",
+                        job["id"],
+                        j["state_since"],
+                    ):
+                        reason += f", and the one before it failed ({ended})"
                 s.send(
                     f"late-{j['id']}-{j['state']}-{now // budgets.DAY}",
                     "notify",
                     text=f"{short(job)} has been {j['state']} for {(now - j['state_since']) // 3600} hours: "
-                    f"{job['wait_reason'] or why}",
+                    f"{reason}",
                 )
         self.revert_left_paused()
         for d in s.all(

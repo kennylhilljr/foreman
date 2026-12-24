@@ -248,7 +248,7 @@ The gate is 7 days on the new Mac, one pulled plug with a remote unlock and full
 
 ### Backup and restore
 
-`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. No test runs either one, and nothing leaves the Mac yet. After a restore, new attempts are numbered above the highest run folder on disk, so they never pick up an old worker's files. `foreman rebuild` covers the case with no backup. It reads each job's checks from a hidden last line in the pull request, and parks a job whose pull request has none.
+`daemon.backup` copies the database each hour on the same disk. The README has the restore steps. A test covers a copy that was cut short. No test covers the restore or the limits of 24 and 30 copies, and nothing leaves the Mac yet. After a restore, new attempts are numbered above the highest run folder on disk, so they never pick up an old worker's files. `foreman rebuild` covers the case with no backup. It reads each job's checks from a hidden last line in the pull request, and parks a job whose pull request has none.
 
 ### AWS
 
@@ -266,13 +266,14 @@ The suite uses `unittest`, with fake models and a fake GitHub, a real SQLite dat
 | `tests/test_openai.py` | Reviews through the API and the dollar cap |
 | `tests/test_web.py` | Sign-in, commands and page data |
 | `tests/test_safety.py` | The memory limit, the token spike, the owner marker and the rebuild |
+| `tests/test_watcher.py` | More of the watcher, the daily summary, the backup, and places where Foreman could go quiet |
 | `tests/test_sandbox.py` | Sandbox settings and, where the system allows it, real escapes |
 
 CI runs the suite on macOS 15 and Ubuntu 24.04 for each pull request and each push to `main`. Both jobs passed on `c13d8a4`.
 
 The full suite ran on 24 December 2026 in a fresh clone on a Mac: 268 tests passed in 340 seconds, with none skipped. The macOS sandbox tests were among them. The suite needs to open a local port, so it fails inside a shell that forbids that.
 
-What has no test: the views in a real browser, backup and restore, worker limits, the daily cap thresholds, the daily summary and reminders. No automated test calls a live model or GitHub.
+What has no test: the views in a real browser, the restore and the number of backups kept, worker limits, the daily cap thresholds and reminders. No automated test calls a live model or GitHub.
 
 ## 12. Work to do
 
