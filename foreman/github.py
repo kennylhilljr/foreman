@@ -172,6 +172,14 @@ class GitHub:
             (s["context"], s["state"], s.get("target_url"))
             for s in self.listed(f"repos/{repo}/commits/{sha}/status", "statuses")
         ]
+        fine = ("success", "neutral", "skipped", "pending", None)
+        cut_short = ("cancelled", "stale")
+        # The workflow runs that already show a failed or cancelled job of their own, by that job's name.
+        shown = {"failed": set(), "cut": set()}
+        for _, s, u in states:
+            m = re.search(r"/actions/runs/(\d+)", u or "")
+            if m and s not in fine:
+                shown["cut" if s in cut_short else "failed"].add(m[1])
         # A workflow that is queued or held back has no check run yet, so the runs are read too.
         for w in self.listed(
             f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
@@ -186,29 +194,21 @@ class GitHub:
                 "cancelled",
                 "stale",
             ):
-                states.append((w["name"], w["conclusion"], w.get("html_url")))
+                # Its own name would look like one more failing check, and names are compared between commits.
+                told = shown["failed"]
+                if w["conclusion"] in cut_short:
+                    told = told | shown["cut"]
+                if str(w.get("id")) not in told:
+                    states.append((w["name"], w["conclusion"], w.get("html_url")))
         if not states:
             return "none", []
-        bad = [
-            (n, u)
-            for n, s, u in states
-            if s
-            not in (
-                "success",
-                "neutral",
-                "skipped",
-                "pending",
-                "cancelled",
-                "stale",
-                None,
-            )
-        ]
+        bad = [(n, u) for n, s, u in states if s not in fine + cut_short]
         if bad:
             return "failure", bad
         if any(s in ("pending", None) for _, s, _ in states):
             return "pending", []
         # A run that was cut short says nothing about the code, and is no pass either.
-        cut = [(n, u) for n, s, u in states if s in ("cancelled", "stale")]
+        cut = [(n, u) for n, s, u in states if s in cut_short]
         if cut:
             return "cancelled", cut
         passed = any(s == "success" for _, s, _ in states)

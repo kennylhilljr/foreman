@@ -219,7 +219,10 @@ class DependencyCI(Base):
 
 
 class Checks(unittest.TestCase):
-    def ci(self, runs=(), statuses=(), workflows=()):
+    def ci(self, *args, **kw):
+        return self.read(*args, **kw)[0]
+
+    def read(self, runs=(), statuses=(), workflows=()):
         rows = {
             "check_runs": list(runs),
             "statuses": list(statuses),
@@ -232,7 +235,7 @@ class Checks(unittest.TestCase):
 
         gh = github.GitHub.__new__(github.GitHub)
         gh.read = read
-        return gh.ci("me/demo", "abc")[0]
+        return gh.ci("me/demo", "abc")
 
     def done(self, conclusion):
         return {"name": "c", "status": "completed", "conclusion": conclusion}
@@ -263,6 +266,23 @@ class Checks(unittest.TestCase):
         ):
             run = [{**self.done(conclusion), "html_url": "u"}]
             self.assertEqual(self.ci(statuses=status, workflows=run), state, conclusion)
+
+    def test_a_failed_job_is_named_once_and_not_by_its_workflow(self):
+        base = "https://github.com/me/demo/actions/runs"
+        for conclusion, state in (("failure", "failure"), ("cancelled", "cancelled")):
+            job = {**self.done(conclusion), "name": "test"}
+            job["details_url"] = f"{base}/5/job/7"
+            run = {**self.done(conclusion), "name": "PR checks", "id": 5}
+            got, bad = self.read([job], workflows=[run])
+            self.assertEqual((got, [n for n, _ in bad]), (state, ["test"]))
+            # Another workflow that failed before it had a job still counts.
+            other = {**run, "name": "Lint", "id": 6}
+            _, bad = self.read([job], workflows=[run, other])
+            self.assertEqual([n for n, _ in bad], ["test", "Lint"])
+        # A job cut short does not hide that its workflow failed.
+        cut = {**self.done("cancelled"), "details_url": f"{base}/5/job/7"}
+        failed = {**self.done("failure"), "id": 5}
+        self.assertEqual(self.ci([cut], workflows=[failed]), "failure")
 
     def test_a_run_with_no_job_is_run_again_whole(self):
         gh = github.GitHub.__new__(github.GitHub)
