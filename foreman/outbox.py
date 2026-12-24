@@ -116,7 +116,7 @@ def question_text(e, d):
 
 
 GITHUB = ("claim", "comment", "pickup", "delete_branch")
-REFUSED_TRIES = 72  # hourly after the first few, so about three days
+REFUSED_TOLD, REFUSED_TRIES = 5, 72  # hourly after the first few, so about three days
 
 
 def forbidden(x):
@@ -161,15 +161,15 @@ def deliver(e, limit=6):
                 e.gh_error("outbox", x)
             s.event("outbox_error", target=m["target"], error=str(x)[:200])
             ok = hopeless(x, m["tries"])
-            refused = forbidden(x)
-            if bool(p.get("refused")) != refused:
-                # The owner hears of a refusal below, so the watcher does not count it as a fault.
+            # Refusals in a row, apart from other failures. The watcher leaves a write out once the owner was told.
+            refused = p.get("refused", 0) + 1 if forbidden(x) else 0
+            if refused != p.get("refused", 0):
                 p["refused"] = refused
                 s.update("outbox", m["id"], payload_json=json.dumps(p))
             if refused:
                 on = s.val("SELECT enabled FROM repo WHERE full_name=?", p["repo"])
                 # A repository that was turned off has no repair to wait for.
-                ok = on == 0 or m["tries"] >= REFUSED_TRIES
+                ok = on == 0 or refused > REFUSED_TRIES
                 if ok:
                     s.send(
                         f"gave-up-{p['repo']}-{s.now() // 86400}",
@@ -179,7 +179,7 @@ def deliver(e, limit=6):
                     )
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
-            elif refused and m["tries"] == 5:
+            elif refused == REFUSED_TOLD:
                 s.send(
                     f"refused-{p['repo']}-{s.now() // 86400}",
                     "notify",

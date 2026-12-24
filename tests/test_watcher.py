@@ -237,6 +237,16 @@ class Messages(Quiet):
             gh.tokens.clear()
             self.clock.t += 86400  # the owner is told at most once a day
 
+    def test_a_refusal_after_other_failures_is_still_reported(self):
+        errors = [GitHubError("down")] * 80 + [GitHubError("no", 403)] * 12
+        self.gh.fail["comment"] = errors
+        self.s.send("k", "comment", repo=REPO, number=1, body="x")
+        while self.gh.fail["comment"]:
+            outbox.deliver(self.e)
+            self.clock.t += 3600
+        self.assertEqual(sum("refusing" in t for t in self.sent), 1)
+        self.assertIsNone(self.confirmed())
+
     def test_a_refusal_that_never_ends_is_given_up(self):
         self.enable()
         gone = GitHubError("no installation", 404)

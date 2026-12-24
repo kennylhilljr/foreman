@@ -88,7 +88,7 @@ def problems(home, now=None, limits=config.DEFAULTS["state_limit"]):
             out.append("messages to you are not getting through")
         n = val(
             "SELECT count(*) FROM outbox WHERE confirmed_at IS NULL AND (next_try_at<? "
-            "OR tries>=8 AND NOT coalesce(json_extract(payload_json,'$.refused'),0)) "
+            "OR tries>=8 AND coalesce(json_extract(payload_json,'$.refused'),0)<5) "
             "AND target NOT IN ('question','notify')",
             now - 7200,
         )
