@@ -190,7 +190,9 @@ class Engine:
         return self.repo_cfg(name).get("risk") == "high"
 
     def repo_cfg(self, name):
-        return self.cfg["repos"].get(name, {})
+        repos = self.cfg["repos"]
+        # A renamed repository keeps its old entry until config.json has one under the new name.
+        return repos.get(name) or repos.get(self.s.meta(f"cfg:{name}"), {})
 
     # ---------- commands from the CLI, web page and chat ----------
 
@@ -272,9 +274,9 @@ class Engine:
 
     def sync_repo(self, r):
         s = self.s
-        risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
         if r.get("id"):
             self.renamed(r["id"], r["full_name"])
+        risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
         s.db.execute(
             "INSERT INTO repo(full_name,default_branch,risk,max_active) VALUES(?,?,?,?) ON CONFLICT(full_name) "
             "DO UPDATE SET default_branch=excluded.default_branch, risk=excluded.risk",
@@ -386,27 +388,34 @@ class Engine:
                 "UPDATE OR REPLACE meta SET k=? WHERE k=?",
                 (f"{kind}:{name}", f"{kind}:{old}"),
             )
-        s.send(
-            f"renamed-{github_id}-{s.now()}",
-            "notify",
-            text=f"{old} is now called {name}. Settings under repos in config.json still use the old name.",
-        )
+        repos, said = self.cfg["repos"], f"{old} is now called {name}."
+        entry = old if old in repos else s.meta(f"cfg:{old}")
+        if entry in repos and name not in repos:
+            s.meta(f"cfg:{name}", entry)
+            said += (
+                f" The settings under repos.{entry} in config.json still apply. They stop if you remove that "
+                f"entry before adding repos.{name}."
+            )
+        s.send(f"renamed-{github_id}-{s.now()}", "notify", text=said)
 
     def issue_closed(self, job):
         """The issue of an unfinished job was closed, so its work stops."""
         s, jid, pr = self.s, job["id"], None
         if job["pr_number"]:
             pr = self.gh.pr(job["full_name"], job["pr_number"])
-            if pr.get("merged"):  # the job's own merge closed it
-                self.merged(job, pr.get("merge_commit_sha"))
-                return
+        # First, whether the job's own merge closed the issue or a person did.
         goals.kill_attempts(self, "job_id", jid, "the issue was closed on GitHub")
+        goals.drop_split(self, jid, "its issue was closed")
         s.db.execute(
             "UPDATE decision SET answer='closed elsewhere', decided_by='github', answered_at=? "
             "WHERE job_id=? AND answer IS NULL",
             (s.now(), jid),
         )
-        s.set_ctx(jid, pending=None, closed=True)
+        s.set_ctx(jid, pending=None)
+        if pr and pr.get("merged"):
+            self.merged(job, pr.get("merge_commit_sha"))
+            return
+        s.set_ctx(jid, closed=True)
         s.move(jid, "done", "the issue was closed on GitHub")
         if pr and pr["state"] == "open":
             s.send(
@@ -436,6 +445,7 @@ class Engine:
         # The revert check needs what the reset below forgets.
         self.check_revert(job)
         goals.kill_attempts(self, "job_id", jid, "the issue was reopened")
+        self.withdraw(jid)
         note = "This issue was closed and then reopened, so the earlier work was not enough."
         s.move(jid, "ready", "the issue was reopened")
         s.update(
@@ -1078,6 +1088,8 @@ class Engine:
 
     def on_triage(self, job, a, r):
         s = self.s
+        if r["action"] != "split":
+            goals.drop_split(self, job["id"], "triage no longer splits the job")
         if r["action"] == "build" and r["acceptance"]:
             s.update(
                 "job",
@@ -1559,6 +1571,7 @@ class Engine:
         s = self.s
         s.set_ctx(job["id"], pending=None)
         self.withdraw(job["id"])
+        goals.drop_split(self, job["id"], "the job it was split from stopped")
         if job["ctx"].get("revert"):
             s.send(
                 # state_since differs each time it parks, so a second stop is told too.

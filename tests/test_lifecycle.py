@@ -1,7 +1,9 @@
 """Stopping, retrying and filing work: each case is one way a job used to go wrong."""
 
 import json
+import subprocess
 import unittest
+from unittest import mock
 
 from foreman import goals, workers
 from foreman.github import GitHubError
@@ -221,6 +223,147 @@ class Plans(Case):
         goals.file_one(self.e, REPO, 1, {**A, "risk": "high"}, "mark", None)
         self.assertEqual(self.live(), [])
         self.assertEqual(self.s.job(jid)["risk"], "high")
+
+
+class Settled(Case):
+    """Nothing is left open or held behind a job that has ended."""
+
+    def sync_again(self):
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+
+    def asked(self):
+        n = self.gh.issue(REPO, "Ask")
+        self.enable()
+        jid = self.job(n)["id"]
+        self.s.ask(
+            "Which?", [{"label": "A", "action": "answer"}], "A", "other", {}, jid
+        )
+        return n, jid
+
+    def test_a_merge_by_hand_closes_the_open_question(self):
+        n, jid = self.asked()
+        self.s.move(jid, "needs_decision", "asked")
+        self.s.update("job", jid, pr_number=7, branch="foreman/x")
+        self.gh.prs[(REPO, 7)] = {
+            "state": "closed",
+            "merged": True,
+            "merge_commit_sha": self.gh.sha(REPO),
+            "author": "someone",
+        }
+        del self.gh.issues[(REPO, n)]
+        self.sync_again()
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertEqual(len(self.events("merged")), 1)
+        self.assertIsNone(self.s.val("SELECT 1 FROM decision WHERE answer IS NULL"))
+
+    def test_reopening_closes_the_open_question(self):
+        n, jid = self.asked()
+        self.s.move(jid, "done", "closed")
+        self.s.set_ctx(jid, closed=True)
+        self.sync_again()
+        self.assertEqual(self.job(n)["state"], "ready")
+        self.assertIsNone(self.s.val("SELECT 1 FROM decision WHERE answer IS NULL"))
+
+    def half_split(self):
+        """A split with part a filed and part b refused."""
+        n = self.gh.issue(REPO, "Large")
+        self.enable()
+        jid = self.job(n)["id"]
+        aid, fence = self.s.start_attempt("triage", "claude", "m", "h", 60, job_id=jid)
+        self.s.finish_attempt(aid, fence, "succeeded")
+        self.s.set_ctx(jid, pending="split", parts=[A, B])
+        self.gh.fail["create_issue"] = [None, GitHubError("no", 422)]
+        with self.assertRaises(GitHubError):
+            goals.split(self.e, self.s.job(jid), [A, B])
+        part = self.s.job(self.s.job(jid)["ctx"]["split"]["a"])
+        self.assertTrue(part["ctx"]["held"])
+        return n, jid, part["id"]
+
+    def check_let_go(self, part):
+        job = self.s.job(part)
+        self.assertEqual(job["state"], "parked")
+        self.assertIn("the split did not finish", job["wait_reason"])
+        self.assertNotIn("held", job["ctx"])
+
+    def test_parking_a_half_split_job_parks_its_parts(self):
+        _, jid, part = self.half_split()
+        self.command("park", job=jid)
+        self.check_let_go(part)
+
+    def test_a_label_on_a_half_split_job_parks_its_parts(self):
+        n, _, part = self.half_split()
+        self.gh.issues[(REPO, n)]["labels"].append("bot:stop")
+        self.sync_again()
+        self.check_let_go(part)
+
+    def test_closing_a_half_split_job_parks_its_parts(self):
+        n, _, part = self.half_split()
+        del self.gh.issues[(REPO, n)]
+        self.sync_again()
+        self.check_let_go(part)
+
+    def test_triage_that_no_longer_splits_parks_the_parts(self):
+        _, jid, part = self.half_split()
+        self.command("retry", job=jid)
+        build = {"action": "build", "acceptance": ["true"], "files": [], "plan": "x"}
+        self.e.on_triage(self.s.job(jid), None, {**build, "risk": "normal"})
+        self.check_let_go(part)
+
+    def goal_that_raises(self, error):
+        self.enable()
+        self.command("goal", repo="demo", text="Build it")
+
+        def fail(*args):
+            raise error
+
+        patch = mock.patch("foreman.goals.start_one", fail)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def tries(seconds):
+            goals.start(self.e, None)
+            self.clock.t += seconds
+            goals.start(self.e, None)
+            return self.s.val("SELECT state FROM goal")
+
+        return tries
+
+    def test_a_slow_command_never_parks_a_goal(self):
+        tries = self.goal_that_raises(subprocess.TimeoutExpired("git", 60))
+        self.assertEqual(tries(7200), "specifying")
+
+    def test_an_unexpected_error_parks_a_goal_only_when_it_lasts(self):
+        tries = self.goal_that_raises(TypeError("odd value"))
+        self.assertEqual(tries(60), "specifying")
+        self.assertEqual(tries(3700), "parked")
+
+
+class Renamed(Case):
+    config = {"repos": {REPO: {"risk": "high", "protected": ["src/**"]}}}
+
+    def test_a_renamed_repository_keeps_its_settings(self):
+        snapshot = self.gh.snapshot
+        name = REPO
+
+        def with_id():
+            out = snapshot()
+            out["repos"][0].update(id=7, full_name=name)
+            return out
+
+        self.gh.snapshot = with_id
+        for name in (REPO, "me/renamed", "me/again"):
+            self.e.poll_at.pop("sync", None)
+            self.e.sync()
+            self.assertTrue(self.e.high_risk(name), name)
+            self.assertEqual(self.e.repo_cfg(name)["protected"], ["src/**"])
+            self.assertEqual(self.s.val("SELECT risk FROM repo"), "high")
+        self.assertIn(
+            "still apply",
+            self.s.val(
+                "SELECT payload_json FROM outbox WHERE idem_key LIKE 'renamed%'"
+            ),
+        )
 
 
 class Broken(Case):

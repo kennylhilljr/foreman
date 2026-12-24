@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import subprocess
 
 from . import budgets, policy, prompts
 from .git import GitError, Repo
@@ -91,20 +92,25 @@ def start(e, busy):
         "SELECT id FROM goal WHERE state IN ('specifying','testing','active') ORDER BY id"
     ):
         g = goal_row(s, row["id"])
+        key = f"broken:goal:{g['id']}"
         try:
             start_one(e, g, busy)
+            s.db.execute("DELETE FROM meta WHERE k=?", (key,))
         except GitHubError as x:
             if x.retry_at:
                 raise  # GitHub asked everyone to pause
             e.gh_error("goals", x)
-        except (GitError, OSError) as x:
+        except (GitError, OSError, subprocess.SubprocessError) as x:
             s.event("step_error", goal=g["id"], step="goals", error=str(x)[:400])
         except sqlite3.OperationalError:
             raise  # the database is the problem, not this goal
         except Exception as x:  # one broken goal must not stop the others
             why = f"{type(x).__name__}: {x}"[:400]
             s.event("step_error", goal=g["id"], step="goals", error=why)
-            park(e, g, why)
+            first = int(s.meta(key) or s.now())
+            s.meta(key, first)
+            if s.now() - first > 3600:  # as start_work does for a job
+                park(e, g, why)
 
 
 def start_one(e, g, busy):
@@ -326,13 +332,37 @@ def add_job(s, repo_id, number, i, body, goal_id=None):
 
 def link(s, issues, filed):
     """Record the dependencies and let the filed jobs start. Call it in a transaction."""
-    for jid in filed.values():
+    # A part labeled not for Foreman before it started has no job any more.
+    there = {k: j for k, j in filed.items() if s.val("SELECT 1 FROM job WHERE id=?", j)}
+    for jid in there.values():
         s.set_ctx(jid, held=None)
     for i in issues:
         for d in i["depends_on"]:
-            s.db.execute(
-                "INSERT OR IGNORE INTO job_dep VALUES(?,?)", (filed[i["key"]], filed[d])
-            )
+            if i["key"] in there and d in there:
+                s.db.execute(
+                    "INSERT OR IGNORE INTO job_dep VALUES(?,?)",
+                    (there[i["key"]], there[d]),
+                )
+
+
+def drop_split(e, job_id, why):
+    """A split that will not finish: the parts already filed are linked as far as they can be, then parked."""
+    s = e.s
+    ctx = s.job(job_id)["ctx"]
+    parts = [s.job(j) for j in (ctx.get("split") or {}).values()]
+    if not any(p and p["ctx"].get("held") for p in parts):
+        return  # nothing was split, or every part was already let go
+    filed = ctx["split"]
+    known = [
+        i
+        for i in ctx.get("parts") or []
+        if i["key"] in filed and all(d in filed for d in i["depends_on"])
+    ]
+    with s.tx():
+        link(s, known, filed)
+        for p in parts:
+            if p:
+                kill_job(e, p["id"], f"the split did not finish: {why}")
 
 
 def split(e, job, parts):
