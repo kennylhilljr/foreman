@@ -1,6 +1,7 @@
 """Starting model processes, reading their event streams, and stopping them."""
 
 import datetime
+import functools
 import json
 import os
 import re
@@ -260,6 +261,7 @@ def spawn(cmd, cwd, run_dir, prompt, env):
         'echo $? > "$RUN_DIR/exit.tmp"; mv "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"'
     )
     env.update(RUN_DIR=str(run_dir), WORK_DIR=str(cwd))
+    (run_dir / "boot").write_text(boot_id())
     p = subprocess.Popen(
         ["/bin/sh", "-c", script, "worker", *cmd],
         cwd=str(run_dir),
@@ -272,12 +274,37 @@ def spawn(cmd, cwd, run_dir, prompt, env):
     return p
 
 
+@functools.cache
+def boot_id():
+    """A name for this boot that no clock correction changes, or "" when the system will not say."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        pass
+    try:
+        return subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def stale(run_dir):
     """Whether the pid on file was written before this boot, so the number may now mean anything."""
     try:
         written = (run_dir / "pid").stat().st_mtime
     except OSError:
         return False
+    try:
+        then = (run_dir / "boot").read_text().strip()
+    except OSError:
+        then = ""
+    if then and boot_id():
+        return then != boot_id()
+    # No name to compare, so go by the clock.
     # Time since boot, counting sleep: that is CLOCK_MONOTONIC on macOS and CLOCK_BOOTTIME on Linux.
     since_boot = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
     return written < time.time() - time.clock_gettime(since_boot)
@@ -386,7 +413,11 @@ def reset_time(message, now):
         ).timestamp()
     except ValueError:
         return None
-    return at + 86400 if at < now and not mon else at
+    if at >= now or mon:
+        return at
+    # Only a time of day. Long past means tomorrow. Just past means the limit is about to lift: the message
+    # drops the seconds, so ask again shortly.
+    return at + 86400 if now - at > 43200 else now + 300
 
 
 class Stream:

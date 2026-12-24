@@ -96,7 +96,7 @@ Prompts for the model roles are in `prompts/`, the JSON schemas for their answer
 | `provider` | Breaker state and caps for a model provider |  |
 | `api_spend` | The cost of one paid call | One for each attempt |
 | `event` | Something that happened | Rows are only added |
-| `outbox` | A message to send | Unique key, so a repeat cannot send twice |
+| `outbox` | A message to send | Unique key, so a repeat cannot queue twice. Slack takes no key, so a send whose reply is lost goes again |
 | `meta` | Small values such as the current phase |  |
 
 ### Files

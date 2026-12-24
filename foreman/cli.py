@@ -78,13 +78,18 @@ def main(argv=None):
     )
     q.add_argument("--phone", action="store_true", help="a link for the Tailscale name")
     a = p.parse_args(argv)
-    cfg = config.load()
-    if a.cmd in ("daemon", "web", "watch"):
-        from . import daemon, watch, web
+    if a.cmd == "watch":
+        # Before config.load: the watcher has to report a config.json that cannot be read.
+        from . import watch
 
-        found = {"daemon": daemon.main, "web": web.main, "watch": watch.main}[a.cmd]()
-        if a.cmd == "watch":
-            print("; ".join(found) if found else "ok")
+        found = watch.main()
+        print("; ".join(found) if found else "ok")
+        return 0
+    cfg = config.load()
+    if a.cmd in ("daemon", "web"):
+        from . import daemon, web
+
+        {"daemon": daemon.main, "web": web.main}[a.cmd]()
         return 0
     if a.cmd == "open":
         return open_page(cfg, a)

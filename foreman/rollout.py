@@ -129,8 +129,11 @@ def quality(s, since):
         )
     ]
     med = statistics.median(tokens) if tokens else None
+    # Grouped by round as well: a reopened issue rightly gets a new pull request.
     dup = s.val(
-        "SELECT count(*) FROM (SELECT job_id FROM event WHERE kind='pr_open' AND at>=? GROUP BY job_id HAVING count(*)>1)",
+        "SELECT count(*) FROM (SELECT job_id FROM event p WHERE kind='pr_open' AND at>=? GROUP BY job_id, "
+        "(SELECT count(*) FROM event r WHERE r.job_id=p.job_id AND r.id<p.id AND r.kind='state' "
+        "AND json_extract(r.data_json,'$.old')='done') HAVING count(*)>1)",
         since,
     )
     red = s.val(

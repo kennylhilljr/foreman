@@ -1,9 +1,12 @@
 """Everything Foreman sends out. A message counts as delivered only when the other side confirms it."""
 
+import datetime
 import json
+import re
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import policy, workers
@@ -36,8 +39,18 @@ def slack(e, text):
         )
     except (OSError, subprocess.SubprocessError) as x:
         print(f"Slack: {type(x).__name__}", file=sys.stderr, flush=True)
-        return False
-    return r.returncode == 0 and "messageId" in r.stdout
+        # One that hung after Slack answered has still delivered, and must not send again.
+        return sent(getattr(x, "output", None))
+    if r.returncode:
+        return sent(r.stdout)
+    return "messageId" in r.stdout
+
+
+def sent(out):
+    """Whether output from a run that then failed already holds Slack's message id."""
+    if isinstance(out, bytes):
+        out = out.decode(errors="replace")
+    return bool(re.search(r'"messageId"\s*:\s*"[^"]+"', out or ""))
 
 
 def popup(e, did):
@@ -109,8 +122,9 @@ def hopeless(x, tries):
     """Whether sending again cannot help: the text holds a secret, or GitHub keeps refusing it."""
     if not isinstance(x, GitHubError):
         return False
+    # A 403 that asks for a pause is a rate limit, and clears by itself.
     return bool(getattr(x, "secret", None)) or (
-        x.status in (404, 410, 422) and tries >= 5
+        x.status in (403, 404, 410, 422) and not x.retry_at and tries >= 5
     )
 
 
@@ -138,6 +152,13 @@ def deliver(e, limit=6):
             ok = hopeless(x, m["tries"])
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
+                if getattr(x, "status", 0) == 403:
+                    s.send(
+                        f"refused-{p['repo']}-{s.now() // 86400}",
+                        "notify",
+                        text=f"GitHub keeps refusing to let me write to {p['repo']}, so I gave up on a "
+                        f"{m['target'].replace('_', ' ')}. Check the App's permissions there. {str(x)[:200]}",
+                    )
         if ok:
             s.update("outbox", m["id"], confirmed_at=s.now())
         else:
@@ -186,42 +207,49 @@ def send(e, m, p):
 
 
 def daily(e):
-    """One summary a day, after 17:00 local time."""
-    import time
-
+    """One summary for each 17:00 local time, sent late when Foreman was not running then."""
     s, lt = e.s, time.localtime(e.clock())
-    if lt.tm_hour < 17:
-        return
-    day = time.strftime("%Y-%m-%d", lt)
-    if s.meta("daily") == day:
+    early = lt.tm_hour < 17  # the last 17:00 was yesterday's
+    day = str(datetime.date.fromtimestamp(e.clock()) - datetime.timedelta(days=early))
+    last = s.meta("daily")
+    if last == day:
         return
     s.meta("daily", day)
-    since = s.now() - 86400
+    since = int(s.meta("daily_at") or s.now() - 86400)
+    if last is None and early:  # a new install: the first one goes out this evening
+        s.meta("daily_at", since)
+        return
+    s.meta("daily_at", s.now())
     n = {
-        k: s.val("SELECT count(*) FROM event WHERE kind=? AND at>?", k, since)
+        k: s.val("SELECT count(*) FROM event WHERE kind=? AND at>=?", k, since)
         for k in ("merged", "dependency_merged", "question", "failure")
     }
     parked = s.all(
-        "SELECT title, wait_reason, full_name FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND state_since>? LIMIT 8",
+        "SELECT title, wait_reason, full_name FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND state_since>=?",
         since,
     )
     own = s.all(
-        "SELECT question, answer, rule_id FROM decision WHERE decided_by='decider' AND answered_at>? LIMIT 8",
+        "SELECT question, answer, rule_id FROM decision WHERE decided_by='decider' AND answered_at>=? LIMIT 8",
         since,
     )
     use = s.all(
-        "SELECT provider, sum(input_tokens+output_tokens) t FROM attempt WHERE provider!='local' AND started_at>? GROUP BY provider",
+        "SELECT provider, sum(input_tokens+output_tokens) t FROM attempt WHERE provider!='local' AND started_at>=? GROUP BY provider",
         since,
     )
     if not (sum(n.values()) or parked or own):
         return
+    head = "Foreman today"
+    if s.now() - since > 90000:
+        head = f"Foreman since {datetime.date.fromtimestamp(since)}"
     text = [
-        f"Foreman today: {n['merged']} merged, {n['dependency_merged']} dependency updates merged, {n['question']} questions raised."
+        f"{head}: {n['merged']} merged, {n['dependency_merged']} dependency updates merged, {n['question']} questions raised."
     ]
     text += [
         f"Parked: {p['full_name'].split('/')[1]}: {p['title'][:80]} ({(p['wait_reason'] or '')[:100]})"
-        for p in parked
+        for p in parked[:8]
     ]
+    if len(parked) > 8:
+        text.append(f"{len(parked) - 8} more are parked. The page lists them.")
     text += [
         f"I decided: {d['question'][:120]} -> {d['answer']}"
         + (f" (rule {d['rule_id']})" if d["rule_id"] else "")

@@ -1,6 +1,7 @@
 """The database. Only foremand writes it; every state change is one transaction with its event row."""
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -310,8 +311,15 @@ class Store:
         )
 
     def backup(self, path):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        dst = sqlite3.connect(path)
-        with dst:
-            self.db.backup(dst)
-        dst.close()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Renamed into place, so a copy cut short never stands for a finished one.
+        part = path.with_name(path.name + ".part")
+        part.unlink(missing_ok=True)
+        dst = sqlite3.connect(part)
+        try:
+            with dst:
+                self.db.backup(dst)
+        finally:
+            dst.close()
+        os.replace(part, path)

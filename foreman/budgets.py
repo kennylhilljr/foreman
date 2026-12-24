@@ -37,6 +37,18 @@ def seed(store, cfg):
         store.meta(key, cap)
 
 
+def estimate_killed(store, cfg, a):
+    """Codex counts tokens only when a turn ends, so a killed run would count as nothing. It is charged the share of
+    its token cap that matches the share of its time limit it ran for."""
+    if a["provider"] != "codex" or a["state"] != "running":
+        return
+    if a["input_tokens"] + a["output_tokens"]:
+        return
+    share = (store.now() - a["started_at"]) / cfg["role_timeout"][a["role"]]
+    cap = int(store.meta(f"cap:{a['id']}") or 0)
+    store.update("attempt", a["id"], input_tokens=int(cap * min(1, max(0, share))))
+
+
 def used_today(store, provider):
     midnight = store.now() - store.now() % DAY
     return store.val(

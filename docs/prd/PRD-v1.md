@@ -116,7 +116,7 @@ The owner made these in the design or since. They are Decided.
 | ID | Requirement, stated as its acceptance criterion | Priority | Basis | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | FR-13 | If a worker emits no event within 90 seconds, then Foreman shall stop it, try once more, and then treat the job as failed. | P1 | Decided | Built and tested | faults `test_a_worker_that_never_starts` |
-| FR-14 | If a worker is silent for 10 minutes, passes its time limit or passes its token cap, then Foreman shall stop it and record why. | P1 | Decided | Built and tested | faults `test_a_silent_worker`, `test_past_its_lease`, `test_over_the_token_cap` |
+| FR-14 | If a worker is silent for 10 minutes, passes its time limit or passes its token cap, then Foreman shall stop it and record why. Codex reports tokens only when a run ends, so the token cap stops only Claude workers; a killed Codex run is charged an estimate. | P1 | Decided | Built and tested | faults `test_a_silent_worker`, `test_past_its_lease`, `test_over_the_token_cap` |
 | FR-15 | While 4 model workers run, or 2 jobs are active in one repository, Foreman shall start no more there. Both limits shall come from the settings. | P1 | Decided | Built but untested | `engine.try_start` and `engine.blocked`; no test sets or reaches either limit |
 | FR-16 | While a job is changing a file, Foreman shall not start another job in that repository that names the same path. | P1 | Decided | Built and tested | flow `test_two_jobs_never_touch_one_file_together`. Only identical entries match; a glob does not match a path inside it |
 | FR-17 | While the load is above 1.5 times the core count or available memory is under 3,000 MB, Foreman shall start no new work. | P2 | Decided | Built but untested | `engine.host_busy`; `tests/harness.py` switches both checks off |
@@ -170,7 +170,7 @@ The owner made these in the design or since. They are Decided.
 | FR-50 | Foreman shall show each question in a Mac window and send it to Slack when that is set, and shall retry until a channel confirms delivery. | P1 | Decided | Built and tested | faults `test_slack_down_falls_back_to_a_popup`; units `test_without_slack_a_mac_notification_is_delivery` |
 | FR-51 | While a question is unanswered, Foreman shall remind the owner after 4 hours and then daily. | P2 | Decided | Built but untested | `engine.limits` |
 | FR-52 | When the owner answers, teaches, pauses, starts a goal or asks for status in Slack, OpenClaw shall pass it to Foreman, which shall accept it only for a listed owner id. | P2 | Decided | Partly built | The `--slack-user` option and `inbox.is_owner` exist without a test; the chat tools are not in this repository |
-| FR-53 | When it is past 17:00 local time, Foreman shall send one summary of merges, parked jobs, decisions made alone and token use, unless nothing happened. | P2 | Decided | Built but untested | `outbox.daily` |
+| FR-53 | For each 17:00 local time, Foreman shall send one summary of merges, parked jobs, decisions made alone and token use since the last one, at its next run if it was not running then, unless nothing happened. | P2 | Decided | Built but untested | `outbox.daily` |
 
 ### Web page and command line
 
