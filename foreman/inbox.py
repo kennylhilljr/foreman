@@ -272,6 +272,12 @@ def do_enable(e, m, repo, on=True):
     if on and not e.s.val("SELECT enabled FROM repo WHERE id=?", rid):
         e.s.restart_clocks(rid)
     e.s.update("repo", rid, enabled=1 if on else 0)
+    # A claim that was refused or given up is queued again by the next sync that finds the repository enabled.
+    e.s.db.execute(
+        "DELETE FROM outbox WHERE target='claim' AND json_extract(payload_json,'$.repo')=? "
+        "AND json_extract(payload_json,'$.refused')>0",
+        (name,),
+    )
     # An owner's "disable" holds against the rollout until they enable it again.
     if on:
         e.s.db.execute("DELETE FROM meta WHERE k=?", (f"off:{name}",))

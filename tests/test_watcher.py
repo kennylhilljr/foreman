@@ -270,6 +270,46 @@ class Messages(Quiet):
         found = watch.problems(self.home, self.s.now())
         self.assertFalse(any("writes to" in p for p in found), found)
 
+    def test_a_claim_given_up_is_sent_once_the_repository_is_repaired(self):
+        def sync():
+            self.e.poll_at.pop("sync", None)
+            self.e.sync()
+
+        for how in ("three days", "turned off", "turned off by the owner"):
+            for labels in ((), ("build:goal",)):
+                with self.subTest(how, labels=labels):
+                    n = self.gh.issue(REPO, how, labels=labels)
+                    self.s.db.execute("UPDATE repo SET enabled=1")
+                    sync()
+                    self.s.db.execute("UPDATE repo SET enabled=1")
+                    sync()
+                    no = GitHubError("no", 403)
+                    with mock.patch.object(self.gh, "label", side_effect=no):
+                        for hour in range(80 if how == "three days" else 3):
+                            outbox.deliver(self.e)
+                            self.clock.t += 3600
+                        self.assertGreater(
+                            self.s.val(
+                                "SELECT count(*) FROM outbox WHERE payload_json LIKE '%refused%'"
+                            ),
+                            0,
+                        )
+                        if how == "turned off":
+                            self.s.db.execute("UPDATE repo SET enabled=0")
+                            outbox.deliver(self.e)
+                    if how == "turned off by the owner":
+                        self.command("enable", repo="demo", on=False)
+                    outbox.deliver(self.e)
+                    self.assertNotIn("foreman", self.gh.issues[(REPO, n)]["labels"])
+                    if how == "turned off":  # the rollout, not the owner, enables it
+                        self.s.db.execute("UPDATE repo SET enabled=1")
+                    else:
+                        self.command("enable", repo="demo")
+                    sync()
+                    outbox.deliver(self.e)
+                    found = set(self.gh.issues[(REPO, n)]["labels"])
+                    self.assertLessEqual({"foreman", "bot:skip"}, found)
+
     def test_a_rate_limit_is_not_a_refusal(self):
         limit = GitHubError("slow down", 410, retry_at=self.s.now() + 60)
         self.assertFalse(outbox.hopeless(limit, 9))

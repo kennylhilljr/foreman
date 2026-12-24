@@ -175,10 +175,14 @@ def deliver(e, limit=6):
                         f"gave-up-{p['repo']}-{s.now() // 86400}",
                         "notify",
                         text=f"I gave up on a write to {p['repo']} ({m['target'].replace('_', ' ')}), "
-                        "because GitHub kept refusing it. Others waiting there end the same way.",
+                        "because GitHub kept refusing it. Others waiting there end the same way. Once that "
+                        "is repaired, enable the repository again and I claim its issues again.",
                     )
             if ok:
                 s.event("outbox_dropped", target=m["target"], error=str(x)[:200])
+                if m["target"] == "claim" and refused and on == 0:
+                    # A sync queues it again once the repository is enabled, but only while no row has its key.
+                    s.db.execute("DELETE FROM outbox WHERE id=?", (m["id"],))
             elif refused == REFUSED_TOLD:
                 s.send(
                     f"refused-{p['repo']}-{s.now() // 86400}",
