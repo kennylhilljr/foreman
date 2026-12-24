@@ -201,6 +201,7 @@ class FakeGitHub:
             "merged": False,
             "author": "bot",
             "head": {"ref": branch, "sha": self.sha(repo, branch)},
+            "base": {"ref": base},
         }
         self.boom("create_pr_after")
         return self.n

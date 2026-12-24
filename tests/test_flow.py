@@ -160,7 +160,10 @@ class Flow(Case):
         self.until(self.state_is(n, "verifying"))
         self.gh.checks[self.job(n)["head_sha"]] = "failure"
         self.until(self.state_is(n, "done"))
-        self.assertIn("CI failed: test", self.calls("builder")[1]["prompt"])
+        self.assertRegex(
+            self.calls("builder")[1]["prompt"],
+            r'CI failed:\n<data-\w+ source="checks">\ntest\n',
+        )
 
     def test_same_failure_on_main_waits(self):
         n = self.gh.issue(REPO, "Main is red")

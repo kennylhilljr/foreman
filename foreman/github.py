@@ -142,11 +142,21 @@ class GitHub:
         )
         return found[0] if found else None
 
+    def listed(self, path, key):
+        """Every row of a list that GitHub returns in pages under one key."""
+        out = []
+        join = "&" if "?" in path else "?"
+        for page in range(1, 31):
+            rows = self.read(f"{path}{join}per_page=100&page={page}")[key]
+            out += rows
+            if len(rows) < 100:
+                return out
+        raise GitHubError(f"too many {key} to check", 422)
+
     def ci(self, repo, sha):
-        """("none"|"pending"|"success"|"failure"|"cancelled", names of the failed or cancelled checks) for a commit."""
-        runs = self.read(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")[
-            "check_runs"
-        ]
+        """("none"|"pending"|"success"|"skipped"|"failure"|"cancelled", names of the failed or cancelled checks) for a
+        commit. "skipped" means checks exist and none of them ran."""
+        runs = self.listed(f"repos/{repo}/commits/{sha}/check-runs", "check_runs")
         states = [
             (
                 c["name"],
@@ -157,8 +167,16 @@ class GitHub:
         ]
         states += [
             (s["context"], s["state"], s.get("target_url"))
-            for s in self.read(f"repos/{repo}/commits/{sha}/status")["statuses"]
+            for s in self.listed(f"repos/{repo}/commits/{sha}/status", "statuses")
         ]
+        # A workflow that is queued or held back has no check run yet, so the runs are read too.
+        for w in self.listed(
+            f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
+        ):
+            if w["status"] != "completed":
+                states.append((w["name"], "pending", w.get("html_url")))
+            elif w["conclusion"] in ("failure", "startup_failure", "timed_out"):
+                states.append((w["name"], w["conclusion"], w.get("html_url")))
         if not states:
             return "none", []
         bad = [
@@ -181,7 +199,10 @@ class GitHub:
             return "pending", []
         # A run that was cut short says nothing about the code, and is no pass either.
         cut = [(n, u) for n, s, u in states if s in ("cancelled", "stale")]
-        return ("cancelled", cut) if cut else ("success", [])
+        if cut:
+            return "cancelled", cut
+        passed = any(s == "success" for _, s, _ in states)
+        return ("success" if passed else "skipped"), []
 
     def rerun(self, repo, urls):
         """Run again the Actions jobs that were cut short, given their check URLs. A run that is already going again

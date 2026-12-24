@@ -156,6 +156,17 @@ def teach_from(e, d, scope, by, guidance, confirmed=False, action="decide"):
                 s, facts.get("categories", []), facts, o["repo_id"]
             ):
                 continue
+            # Questions that routing kept for the owner stay with the owner.
+            cats = [o["category"]] + [
+                c
+                for c in facts.get("categories", [])
+                if c in policy.ASK and c != o["category"]
+            ]
+            if (
+                facts.get("owner_only")
+                or policy.route(s, cats, facts, o["repo_id"])[0] != "decide"
+            ):
+                continue
             if job["state"] == "needs_decision" and policy.matches(
                 rule, o["category"], facts, o["repo_id"]
             ):

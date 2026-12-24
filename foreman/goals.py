@@ -170,6 +170,7 @@ def result(e, a, r):
             acceptance=r["acceptance"],
             design=r["design"],
             assumptions=r["assumptions"],
+            contradictions=r.get("contradictions", []),
         )
         lines = "\n".join(f"- {i['title']}" for i in r["issues"][:15])
         extra = (
@@ -177,6 +178,10 @@ def result(e, a, r):
             if r["assumptions"]
             else ""
         )
+        if r.get("contradictions"):
+            extra += "\nThe request contradicts itself: " + "; ".join(
+                r["contradictions"][:6]
+            )
         s.send(
             f"goal-plan-{g['id']}-{a['id']}",
             "notify",
