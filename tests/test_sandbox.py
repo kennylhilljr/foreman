@@ -155,6 +155,16 @@ class VerifyRun(unittest.TestCase):
         workers.kill(p.pid)
         self.assert_gone("shell")
 
+    def test_commands_find_the_environment_a_setup_step_made(self):
+        r = self.verify(
+            'mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" && cd "$UV_PROJECT_ENVIRONMENT/bin" '
+            "&& printf '#!/bin/sh\\necho found\\n' > probe && chmod +x probe",
+            "probe",
+        )
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["results"][-1]["tail"], "found\n")
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_output_that_is_not_utf8(self):
         r = self.verify("printf 'a\\377b'")
         self.assertTrue(r["ok"])

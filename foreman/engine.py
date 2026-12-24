@@ -27,6 +27,19 @@ NODE_HEADERS = (
     'node "$(dirname "$(command -v node)")/../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"'
     " install --ensure || true"
 )
+# Python packages go to an environment in the run's own temporary folder, which verify_run.py puts first on PATH.
+# Online only ready-made wheels are fetched, because building a package runs its code. The last step also saves the
+# usual build tools, so that the project itself can be built with the network off.
+UV_ONLINE = [
+    "uv sync --frozen --all-extras --no-install-project --no-build || true",
+    'uv pip install -q --only-binary :all: --target "$TMPDIR/build-tools" '
+    "setuptools wheel hatchling editables uv_build || true",
+]
+UV_OFFLINE = ["uv sync --frozen --all-extras --offline || true"]
+PIP_ONLINE = (
+    'python3 -m venv "$TMPDIR/venv" && for f in requirements*.txt; do '
+    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
+)
 BROKE = "the default branch broke after a merge"
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
@@ -2627,13 +2640,7 @@ class Engine:
             return None
         setup, offline = rc.get("setup"), []
         if setup is None:
-            setup = []
-            if (work / "package-lock.json").exists() and not (
-                work / "node_modules"
-            ).exists():
-                # Install with no package scripts while online; build native parts with the network off.
-                setup = ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS]
-                offline = ["npm rebuild || true"]
+            setup, offline = setup_steps(work)
         cache = self.home / "cache" / job["full_name"].replace("/", "__")
 
         def cmd(rd):
@@ -2672,6 +2679,21 @@ class Engine:
             cwd = self.home / "work" / "canary"
             cwd.mkdir(parents=True, exist_ok=True)
             self.launch("canary", p["name"], prompt, cwd)
+
+
+def setup_steps(work):
+    """(commands to run online, commands to run offline) that install what a checkout's lock files name."""
+    online, offline = [], []
+    if (work / "package-lock.json").exists() and not (work / "node_modules").exists():
+        # Install with no package scripts while online; build native parts with the network off.
+        online += ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS]
+        offline += ["npm rebuild || true"]
+    if (work / "uv.lock").exists():
+        online += UV_ONLINE
+        offline += UV_OFFLINE
+    elif list(work.glob("requirements*.txt")):
+        online += [PIP_ONLINE]
+    return online, offline
 
 
 def sweep(pid, run_dir):

@@ -169,7 +169,7 @@ Issue text, repository files and model output are data. Only the owner's own cha
 | Risk | What the code does | What remains |
 | --- | --- | --- |
 | A worker reads private files or tokens | The sandbox hides the home folder except the checkout and toolchains. Workers get no GitHub or OpenAI credentials | Workers run as the owner's macOS user. The separate user in the design is not built (INV-4, question 1) |
-| A worker leaks code | Network access from a worker is limited to its model provider and package registries. Test commands get localhost only, after an online `npm ci` that runs no install scripts | A worker could send the one repository it holds to a package registry |
+| A worker leaks code | Network access from a worker is limited to its model provider and package registries. Test commands get localhost only, after an online install step. That step runs no npm install scripts and builds no Python package | A worker could send the one repository it holds to a package registry |
 | Hostile hooks or git settings in a checkout | Git with a token runs only in Foreman's own mirror (INV-9) |  |
 | A secret in a change | Known formats are blocked before a push, a post or an OpenAI call (INV-7) | A secret in an unknown format gets through |
 | Instructions planted in an issue | Text is fenced and labeled as data. Risk comes from paths, and a worker can only raise it | The model may still be misled. Tests, review and path rules are the defense |
