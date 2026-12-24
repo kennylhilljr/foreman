@@ -104,6 +104,9 @@ def main():
         TMPDIR=str(own),
         **cache_env(cache),
         PYTHONDONTWRITEBYTECODE="1",
+        # A Python environment made by a setup step. Outside the checkout, so it never ends up in a commit.
+        UV_PROJECT_ENVIRONMENT=str(own / "venv"),
+        PATH=f"{own / 'venv' / 'bin'}:{os.environ['PATH']}",
     )
     say("start")
     if not spec["commands"]:

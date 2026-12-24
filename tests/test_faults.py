@@ -15,7 +15,7 @@ from foreman import budgets, inbox, outbox, watch, workers
 from foreman.git import GitError, Repo, Unreachable
 from foreman.github import GitHubError
 
-from foreman.engine import NODE_HEADERS
+from foreman.engine import NODE_HEADERS, PIP_ONLINE, UV_OFFLINE, UV_ONLINE, setup_steps
 
 from .harness import BUILD, REPO, Case, git
 
@@ -502,6 +502,21 @@ class Safety(Fault):
         )
         self.assertEqual(specs[0]["commands"][0], "npm rebuild || true")
         self.assertEqual(specs[0]["cache"], str(self.home / "cache" / "me__demo"))
+
+    def test_python_packages_are_installed_from_the_files_that_name_them(self):
+        work = self.tmp / "py"
+        work.mkdir()
+        self.assertEqual(setup_steps(work), ([], []))
+        (work / "requirements-dev.txt").write_text("pytest\n")
+        self.assertEqual(setup_steps(work), ([PIP_ONLINE], []))
+        (work / "uv.lock").write_text("")
+        self.assertEqual(setup_steps(work), (UV_ONLINE, UV_OFFLINE))
+        # Building a package runs its code, so nothing is built while the network is on.
+        self.assertIn("--no-build", UV_ONLINE[0])
+        self.assertIn("--no-install-project", UV_ONLINE[0])
+        for step in (UV_ONLINE[1], PIP_ONLINE):
+            self.assertIn("--only-binary :all:", step)
+        self.assertIn("--offline", UV_OFFLINE[0])
 
 
 class Questions(Fault):
