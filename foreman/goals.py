@@ -378,12 +378,11 @@ def park_parts(e, issues, filed, why):
                 s.set_ctx(jid, dropped=1)  # a later split takes it up again
 
 
-def stop_filing(e, gid):
+def stop_filing(e, gid, why):
     """A goal that stops while its plan is being filed will file no more of it."""
     ctx = goal_row(e.s, gid)["ctx"]
     if ctx.get("to_file"):
         with e.s.tx():
-            why = "the rest of the plan could not be filed"
             park_parts(e, ctx["to_file"], ctx.get("filed") or {}, why)
             set_ctx(e.s, gid, to_file=None, filed=None)
 
@@ -489,7 +488,7 @@ def finish_check(e, g):
 
 
 def park(e, g, why):
-    stop_filing(e, g["id"])
+    stop_filing(e, g["id"], why)
     e.s.update("goal", g["id"], state="parked", result=why)
     e.s.event("goal_parked", goal=g["id"], why=why)
     e.s.send(
@@ -512,7 +511,7 @@ def failure(e, a, cls, why):
 def stop(e, gid, why="stopped by the owner"):
     s = e.s
     kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
-    stop_filing(e, gid)  # before the jobs are parked, so their order is recorded
+    stop_filing(e, gid, why)  # before the jobs are parked, so their order is recorded
     for j in s.all(
         "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
     ):

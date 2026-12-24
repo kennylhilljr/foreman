@@ -2548,6 +2548,8 @@ class Engine:
             self.beat()
             self.hold()
             job = s.job(r["id"])
+            if job["state"] not in order:
+                continue  # an earlier job in this round parked it
             try:
                 why = self.try_start(job, busy)
                 s.db.execute("DELETE FROM meta WHERE k=?", (f"broken:{job['id']}",))

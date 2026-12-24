@@ -143,6 +143,30 @@ class Commands(Case):
             self.step()
         self.assertEqual(self.gh.prs, {})
 
+    def test_a_review_is_applied_after_a_rename(self):
+        snapshot = self.gh.snapshot
+
+        def with_id():
+            out = snapshot()
+            out["repos"][0]["id"] = 7
+            return out
+
+        self.gh.snapshot = with_id
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        self.until(lambda: any(a["role"] == "reviewer" for a in self.live()))
+        new = "me/renamed"
+        self.gh.repos[new] = self.gh.repos.pop(REPO)
+        for table in (self.gh.issues, self.gh.prs):
+            for key in list(table):
+                table[(new, key[1])] = table.pop(key)
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+        self.until(self.state_is(n, "done", "parked"))
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertEqual(len(self.gh.merges), 1)
+
     def test_a_renamed_repository_stays_disabled(self):
         self.e.sync()
         self.command("enable", repo="demo", on=False)
@@ -311,6 +335,22 @@ class Settled(Case):
         self.e.on_triage(self.s.job(jid), None, {**build, "risk": "normal"})
         self.check_let_go(part)
 
+    def test_a_part_parked_earlier_in_the_round_is_not_started(self):
+        _, jid, part = self.half_split()
+        self.sync_again()  # no work starts until the first read after enabling
+        self.s.update("job", jid, priority=0)  # the parent is looked at first
+        self.gh.fail["create_issue"] = [GitHubError("no", 422)] * 2
+        self.e.start_work()
+        self.clock.t += 3700
+        self.e.start_work()
+        self.assertEqual(self.s.job(jid)["state"], "parked")
+        self.check_let_go(part)
+
+    def test_stopping_a_goal_says_why_its_parts_are_parked(self):
+        gid, part = self.half_plan()
+        self.command("stop_goal", goal=gid)
+        self.assertEqual(self.s.job(part)["wait_reason"], "stopped by the owner")
+
     def split_again(self, jid, parts):
         self.command("park", job=jid)
         self.command("retry", job=jid)
@@ -442,6 +482,7 @@ class Settled(Case):
         self.clock.t += 3700
         goals.start(self.e, None)
         self.assertEqual(goals.goal_row(self.s, gid)["state"], "parked")
+        self.assertIn("malformed reply", self.s.job(part)["wait_reason"])
         self.assertEqual(self.s.job(part)["state"], "parked")
         self.assertNotIn("held", self.s.job(part)["ctx"])
 

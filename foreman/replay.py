@@ -165,7 +165,7 @@ def load_cases(path):
 
 
 def is_finding(f):
-    """check_shape does not look inside a list, and the counting below needs these three."""
+    """A cases file is not checked against a schema, and the counting below needs these three."""
     return (
         isinstance(f, dict)
         and isinstance(f.get("file"), str)
@@ -406,8 +406,6 @@ def outcome(role, st, run_dir):
         return error, None
     shape = json.loads(workers.schema(role).read_text())
     if not workers.check_shape(st.result, shape):
-        return "bad_output", None
-    if role == "reviewer" and not all(map(is_finding, st.result["findings"])):
         return "bad_output", None
     if why := useless(role, st.result):
         st.failed = why  # the report's detail
