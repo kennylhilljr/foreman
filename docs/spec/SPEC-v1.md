@@ -103,7 +103,7 @@ Prompts for the model roles are in `prompts/`, the JSON schemas for their answer
 
 ### Files
 
-Everything else sits in Foreman's state folder: settings, the inbox and its replies, one folder for each attempt with its prompt and log, repository mirrors, checkouts, patches, a snapshot for the page, and database backups. `FOREMAN_HOME` moves the whole folder.
+Everything else sits in Foreman's state folder: settings, the inbox and its replies, one folder for each attempt with its prompt and log, repository mirrors, checkouts, a snapshot for the page, and database backups. `FOREMAN_HOME` moves the whole folder.
 
 Finished checkouts are deleted. Old events, attempt folders and mirrors are kept, and nothing prunes them. Proposed: delete attempt folders after 90 days, once the owner confirms the period.
 
