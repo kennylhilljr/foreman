@@ -302,6 +302,7 @@ def do_retry(e, m, job, switch=False):
     s.set_ctx(
         j["id"],
         held=None,
+        dropped=None,
         fresh_used=None,
         doctored=None,
         tries=None,

@@ -87,7 +87,9 @@ class Engine:
         self.spike = None
         self.owner = False
         self.noted = {}  # what the last marker checks found
-        self.unsure = False  # the marker could not be read, and an earlier answer still counts
+        self.unsure = (
+            False  # the marker could not be read, and an earlier answer still counts
+        )
         self.leaving = ""  # why this Mac has to stop its workers, until it has
         self.machine = marker.machine(cfg)
         budgets.seed(store, cfg)
@@ -1293,7 +1295,8 @@ class Engine:
         self.publish(s.job(job["id"]), sha)
 
     def on_earlier_push(self, repo, branch, sha):
-        """A push that was never recorded may be on the branch already. Go on top of it, so no force is needed."""
+        """A push that was never recorded may be on the branch already. Go on top of it, so no force is needed.
+        None when it holds work from the default branch that sha lacks: replacing it would undo that work."""
         repo.fetch()
         if not repo.has(f"refs/heads/{branch}"):
             return sha
@@ -1308,13 +1311,33 @@ class Engine:
             and tree == repo.m("rev-parse", f"{tip}^{{tree}}").strip()
         ):
             return tip
+        for base in repo.m("merge-base", "--all", repo.default, tip).split():
+            if not repo.contains(base, sha):
+                return None
         return repo.m(
             "commit-tree", tree, "-p", sha, "-p", tip, "-m", "Replace an earlier try"
         ).strip()
 
+    def redo_on(self, job, tip):
+        """Nothing is pushed. The branch's commit becomes the job's, and the builder makes its change again on it."""
+        s = self.s
+        s.set_ctx(job["id"], head=tip, verified=None, pushing=None, merge_parent=None)
+        s.update("job", job["id"], head_sha=tip)
+        s.event("redo_on_branch", job["id"], sha=tip)
+        self.fix(
+            s.job(job["id"]),
+            "Your change was not pushed: the work branch already holds newer work from the default branch. Your "
+            "folder now starts from the branch as it is. Make your change again there, keeping what is in it.",
+            count=False,
+        )
+
     def publish(self, job, sha):
         s, repo = self.s, self.repo(job)
-        sha = self.on_earlier_push(repo, job["branch"], sha)
+        new = self.on_earlier_push(repo, job["branch"], sha)
+        if new is None:
+            self.redo_on(job, repo.rev(f"refs/heads/{job['branch']}"))
+            return
+        sha = new
         self.hold()
         repo.push(sha, job["branch"])
         s.set_ctx(job["id"], head=sha, verified=None, ci_since=s.now())

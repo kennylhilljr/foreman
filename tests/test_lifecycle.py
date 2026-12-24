@@ -310,6 +310,79 @@ class Settled(Case):
         self.e.on_triage(self.s.job(jid), None, {**build, "risk": "normal"})
         self.check_let_go(part)
 
+    def split_again(self, jid, parts):
+        self.command("park", job=jid)
+        self.command("retry", job=jid)
+        self.s.set_ctx(jid, pending="split", parts=parts)
+        goals.split(self.e, self.s.job(jid), parts)
+        self.assertEqual(self.s.job(jid)["state"], "done")
+
+    def check_can_start(self, *numbers):
+        for job in (self.s.job(j) for j in numbers):
+            self.assertEqual(job["state"], "ready", job["title"])
+            self.assertNotIn("held", job["ctx"])
+
+    def test_a_retried_split_takes_its_parked_parts_up_again(self):
+        _, jid, part = self.half_split()
+        self.split_again(jid, [A, B])
+        b = self.s.val("SELECT id FROM job WHERE title='Add b'")
+        self.check_can_start(part, b)
+        deps = self.s.all("SELECT job_id, needs_job_id FROM job_dep")
+        self.assertEqual(deps, [{"job_id": b, "needs_job_id": part}])
+
+    def test_new_work_under_an_old_key_is_filed(self):
+        _, jid, part = self.half_split()
+        self.split_again(jid, [{**A, "title": "Something else"}, B])
+        new = self.s.val("SELECT id FROM job WHERE title='Something else'")
+        b = self.s.val("SELECT id FROM job WHERE title='Add b'")
+        self.check_can_start(new, b)
+        self.assertEqual(self.s.val("SELECT needs_job_id FROM job_dep"), new)
+        self.assertEqual(self.s.job(part)["state"], "parked")
+
+    def test_a_deleted_part_does_not_break_giving_up_a_plan(self):
+        self.enable()
+        gid = goals.create(self.e, REPO, "Build it", "cli", "owner")
+        goals.set_ctx(self.s, gid, to_file=[A, C, B])
+        self.s.update("goal", gid, state="active")
+        refused = [GitHubError("too long", 422) for _ in range(5)]
+        self.gh.fail["create_issue"] = [None, None, *refused]
+        for n in range(5):
+            with self.assertRaises(GitHubError):
+                goals.file_or_give_up(self.e, goals.goal_row(self.s, gid))
+            if not n:
+                first = self.s.job(self.s.val("SELECT min(id) FROM job"))
+                self.e.drop(first, {"bot:stop"})
+        goal = goals.goal_row(self.s, gid)
+        self.assertEqual(goal["state"], "parked")
+        self.assertIn("GitHub refused", goal["result"])
+        left = self.s.job(self.s.val("SELECT id FROM job WHERE title='Add c'"))
+        self.assertEqual(left["state"], "parked")
+        self.assertNotIn("held", left["ctx"])
+
+    def test_a_push_that_would_undo_the_default_branch_is_redone(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        again = {"files": {"src/a.txt": "three\n"}}
+        self.plan("builder", BUILD, again, again)  # the third is the redo
+        self.until(self.state_is(n, "reviewing"))
+        self.s.meta("paused", "test")
+        self.until(self.state_is(n, "merging"))
+        # The default branch is brought in and pushed, and the reply is lost.
+        self.gh.commit(REPO, {"src/other.txt": "x\n"})
+        job = self.job(n)
+        repo = self.e.repo(job)
+        repo.fetch()
+        merge = repo.merge_main(job["ctx"]["head"])
+        repo.push(merge, job["branch"])
+        self.s.set_ctx(job["id"], pushing=merge)
+        self.command("retry", job=job["id"], switch=True)
+        self.s.meta("paused", "")
+        self.until(self.state_is(n, "done", "parked"), limit=100)
+        self.assertEqual(self.job(n)["state"], "done", self.job(n)["wait_reason"])
+        self.assertEqual(self.gh.show(REPO, "src/other.txt"), "x")
+        self.assertEqual(self.gh.show(REPO, "src/a.txt"), "three")
+        self.assertEqual(len(self.events("redo_on_branch")), 1)
+
     def goal_that_raises(self, error):
         self.enable()
         self.command("goal", repo="demo", text="Build it")

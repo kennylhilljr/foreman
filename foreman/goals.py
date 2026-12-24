@@ -361,8 +361,26 @@ def drop_split(e, job_id, why):
     with s.tx():
         link(s, known, filed)
         for p in parts:
-            if p:
+            if p and p["state"] not in ("parked", "done"):
                 kill_job(e, p["id"], f"the split did not finish: {why}")
+                s.set_ctx(p["id"], dropped=1)  # a later split takes it up again
+
+
+def dropped(s, job_id):
+    """Whether drop_split parked this part, and nobody has taken it up since."""
+    job = s.job(job_id)
+    return bool(job and job["ctx"].get("dropped"))
+
+
+def take_up(s, job_id):
+    """A part that an earlier, unfinished split parked is wanted again."""
+    with s.tx():
+        if not dropped(s, job_id):
+            return
+        # Its dependencies are the new plan's, which link() records.
+        s.db.execute("DELETE FROM job_dep WHERE job_id=?", (job_id,))
+        s.set_ctx(job_id, dropped=None)
+        s.move(job_id, "ready", "the issue was split again")
 
 
 def split(e, job, parts):
@@ -376,14 +394,19 @@ def split(e, job, parts):
     # A reopened issue is split again: its new parts must not match the closed ones of the earlier round.
     again = job["ctx"].get("round")
     for i in parts:
-        if i["key"] not in filed:
+        if i["key"] not in filed or dropped(s, filed[i["key"]]):
             mark = f"Split from #{job['issue_number']}, part {i['key']}." + (
                 f" Round {again}." if again else ""
             )
+            # The same title finds the issue already filed. New work under an old key is filed anew.
             filed[i["key"]] = file_one(
                 e, job["full_name"], job["repo_id"], i, mark, job["goal_id"]
             )
+            take_up(s, filed[i["key"]])
             s.set_ctx(job["id"], split=filed)
+    # A parked part the new plan no longer names stays parked, and nothing waits for it.
+    keys = {i["key"] for i in parts}
+    filed = {k: j for k, j in filed.items() if k in keys or not dropped(s, j)}
     with s.tx():
         link(s, parts, filed)
     names = ", ".join(
@@ -485,5 +508,6 @@ def kill_job(e, job_id, why):
     s = e.s
     kill_attempts(e, "job_id", job_id, why)
     job = s.job(job_id)
-    if job["state"] not in ("parked", "done"):
+    # None: a part labeled not for Foreman before it started has no job any more.
+    if job and job["state"] not in ("parked", "done"):
         e.park(job, why)
