@@ -81,7 +81,9 @@ foreman pause ctxd
 foreman resume ctxd
 ```
 
-`foreman pause` stops new workers, test runs and every merge, Dependabot updates included. Workers that are already running finish. Pausing one repository stops its merges and new jobs there, though jobs already building carry on up to the merge. To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
+`foreman pause` stops new workers, test runs and every merge, Dependabot updates included. Workers that are already running finish. Pausing one repository stops its merges and new jobs there, though jobs already building carry on up to the merge. If a day (UTC) uses three times the tokens of the last week's daily average, Foreman starts no new builds until the next day and tells you; `foreman resume` lets it go on.
+
+To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
 
 `foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model. A job that only waits on CI looks at CI again without a builder. CI that GitHub cancels is run again with growing waits, and you are told if it keeps happening.
 
@@ -155,9 +157,17 @@ sh deploy/install.sh
 
 Anything that happened after the backup is missing from the database, so look over open pull requests afterwards.
 
+If no backup is left, start with an empty database and rebuild what GitHub still knows:
+
+```sh
+foreman rebuild
+```
+
+It makes jobs from the open issues and joins them to Foreman's own open pull requests. Those are tested and reviewed again, and you are asked before each merge. Taught rules, goals, answers and spending are not in GitHub, so only a backup brings them back. A goal that was filed as an issue is parked, because planning it again could file its issues twice. No repository is turned on; the reply lists the ones to enable. After a lost database Foreman first waits about three minutes, in case another Mac was at work, so a rebuild before that is refused. If the reply says to rebuild again, run the command once more before you turn any repository on. The command can take several minutes.
+
 ## Move to a Mac Studio
 
-Only one Mac may run Foreman at a time, and nothing enforces that yet. Stop the services on the old Mac first and leave them stopped.
+Only one Mac may run Foreman at a time. A small file on the `foreman/owner-marker` branch of this repository says which one, by an id that does not name the Mac. A second Mac only watches: it reads GitHub and shows its status, and starts no work. The two databases do not follow each other. To hand the role over, first [restore](#back-up-and-restore) the working Mac's latest backup on the new Mac, then run `foreman own` there. Without that backup the new Mac builds work again that already has a pull request, and it does not know the rules you taught. The old Mac stops its workers within about a minute, and the new one waits a few minutes before it starts. An old Mac that cannot reach GitHub may keep its workers for up to an hour, but it pushes, merges and starts nothing until it has read the file again. The GitHub App needs write access to the repository that `marker_repo` in `config.json` names.
 
 On the new Mac:
 
@@ -167,7 +177,7 @@ On the new Mac:
 4. Clone this repository, copy `config.json` and the latest daily backup into `~/.foreman` (the backup goes to `state/foreman.db`), then run `sh deploy/install.sh`.
 5. Check `foreman status`, and start with 4 workers. Raise `max_workers` to 8 after two clean days.
 
-Keep the old Mac as a standby with its services stopped. Test a restore there and one pulled plug.
+Keep the old Mac as a standby. Its services may run, because it only watches and sends no heartbeat. Test a restore there and one pulled plug.
 
 ## Turn it off and return to the old pipeline
 

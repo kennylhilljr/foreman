@@ -128,7 +128,9 @@ def main(argv=None):
     elif cmd in ("pause", "resume") and a.repo:
         args = {"repo": a.repo}
     who, via = (a.slack_user, "slack") if a.slack_user else ("owner", "cli")
-    out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args))
+    # A rebuild fetches every repository that has a pull request, and its answer says what was not recovered.
+    wait = 1800 if cmd == "rebuild" else 20
+    out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args), wait)
     print(out["text"])
     return 0 if out["ok"] else 1
 

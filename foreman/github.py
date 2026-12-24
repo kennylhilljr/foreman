@@ -508,7 +508,8 @@ class GitHub:
         try:
             return str(json.loads(base64.b64decode(f["content"]))["machine"]), f["sha"]
         except (ValueError, KeyError, TypeError):
-            raise GitHubError("the owner marker cannot be read") from None
+            # The version is still good, so the owner can replace a broken file.
+            return "", f["sha"]
 
     def set_marker(self, repo, machine, version):
         """Write the marker. GitHub refuses it when the file is no longer at this version, so only one Mac can win."""
