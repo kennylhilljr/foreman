@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import goals, marker, policy, rebuild
+from .engine import ASKED, BUSY
 from .github import GitHubError
 
 
@@ -75,7 +76,7 @@ def run(e, m):
         e.gh_error("command", x)
         out = {
             "ok": False,
-            "text": f"GitHub did not accept it, so nothing changed. Try again. {x}",
+            "text": f"GitHub returned an error, so this was not recorded. Try again. {x}",
         }
     except sqlite3.OperationalError:
         raise  # the command stays and runs again
@@ -211,14 +212,16 @@ def do_rule(e, m, rule, state):
 
 def do_goal(e, m, repo, text):
     gid = goals.create(e, repo, text, m["via"], m["by"])
-    on = e.s.val(
-        "SELECT enabled FROM repo JOIN goal ON repo.id=repo_id WHERE goal.id=?", gid
-    )
-    return f"Goal {gid} saved. " + (
-        "Planning starts now."
-        if on
-        else "Foreman does not own that repository yet, so planning waits until it does."
-    )
+    g = goals.goal_row(e.s, gid)
+    if not g["enabled"]:
+        when = (
+            "Foreman does not own that repository yet, so planning waits until it does."
+        )
+    elif g["paused"]:
+        when = "That repository is paused, so planning waits until it is resumed."
+    else:
+        when = "Planning starts now."
+    return f"Goal {gid} saved. {when}"
 
 
 def do_stop_goal(e, m, goal):
@@ -275,9 +278,20 @@ def do_retry(e, m, job, switch=False):
     j = s.job(find(s, "job", "job", job)["id"])
     if j["state"] == "done":
         raise ValueError("that job is finished")
+    # A worker or result that belongs to what is being replaced must not act after this.
+    if (
+        switch
+        or j["state"] == "parked"
+        or j["ctx"].get("pending") in ("doctor", "decider")
+    ):
+        goals.kill_attempts(e, "job_id", j["id"], f"retried by {m['by']}")
+    # An open question the decider never got to would be sent in place of the next one.
+    if j["state"] != "needs_decision":
+        e.withdraw(j["id"])
     s.update("job", j["id"], fix_rounds=0)
     s.set_ctx(
         j["id"],
+        held=None,
         fresh_used=None,
         doctored=None,
         tries=None,
@@ -288,6 +302,11 @@ def do_retry(e, m, job, switch=False):
     )
     said = f"Job {j['id']} will run again."
     keep = False
+    if j["state"] == "waiting":
+        why = j["wait_reason"] or ""
+        if why in (ASKED, BUSY) or "already covers this" in why:
+            return f"Job {j['id']} is still waiting: {why}."
+        s.move(j["id"], j["ctx"].get("resume_state", "ready"), f"retried by {m['by']}")
     if j["state"] == "parked":
         if not switch and only_ci_left(e, j):
             # A leftover merge_parent would hand the next builder an old conflicted tree.
@@ -408,12 +427,7 @@ def do_rollout(e, m, advance=False):
 
 
 def repo_id(s, name):
-    found = s.val(
-        "SELECT id FROM repo WHERE full_name=? OR full_name LIKE ?", name, f"%/{name}"
-    )
-    if not found:
-        raise ValueError(f"I do not know a repository called {name}")
-    return found
+    return goals.find_repo(s, name)["id"]
 
 
 HANDLERS = {

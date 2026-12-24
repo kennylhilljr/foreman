@@ -513,30 +513,32 @@ def parse_json(text):
 
 
 def check_shape(value, spec):
-    """A small check that value fits our own flat schemas."""
-    if not isinstance(value, dict):
+    """A small check that value fits our own schemas, all the way down."""
+    if "enum" in spec and value not in spec["enum"]:
         return False
-    if any(k not in value for k in spec.get("required", [])):
+    kinds = spec.get("type")
+    ok = {
+        "string": str,
+        "array": list,
+        "object": dict,
+        "boolean": bool,
+        "integer": int,
+        "number": (int, float),
+        "null": type(None),
+    }
+    if kinds and not any(
+        isinstance(value, ok[t])
+        for t in (kinds if isinstance(kinds, list) else [kinds])
+    ):
         return False
-    for k, s in spec["properties"].items():
-        if k in value and "enum" in s and value[k] not in s["enum"]:
-            return False
-        kinds = s.get("type")
-        kinds = kinds if isinstance(kinds, list) else [kinds]
-        ok = {
-            "string": str,
-            "array": list,
-            "object": dict,
-            "boolean": bool,
-            "integer": int,
-            "null": type(None),
-        }
-        if (
-            k in value
-            and kinds != [None]
-            and not any(isinstance(value[k], ok[t]) for t in kinds)
-        ):
-            return False
+    if isinstance(value, dict):
+        return all(k in value for k in spec.get("required", [])) and all(
+            check_shape(value[k], s)
+            for k, s in spec.get("properties", {}).items()
+            if k in value
+        )
+    if isinstance(value, list) and "items" in spec:
+        return all(check_shape(v, spec["items"]) for v in value)
     return True
 
 

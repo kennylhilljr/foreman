@@ -1,21 +1,31 @@
 """Goals: from a short prompt or a full spec to issues, and a final check of the finished product."""
 
 import json
+import sqlite3
 
 from . import budgets, policy, prompts
 from .git import GitError, Repo
 from .github import GitHubError
 
 
+def find_repo(s, name):
+    """The one repository with this full or short name. Compared whole: _ and % are letters like any other."""
+    want = name.lower()
+    rows = s.all("SELECT * FROM repo ORDER BY id")
+    found = [r for r in rows if r["full_name"].lower() == want] or [
+        r for r in rows if r["full_name"].lower().split("/", 1)[-1] == want
+    ]
+    if not found:
+        raise ValueError(f"I do not know a repository called {name[:100]}")
+    if len(found) > 1:
+        both = ", ".join(r["full_name"] for r in found)
+        raise ValueError(f"more than one repository is called {name}: {both}")
+    return found[0]
+
+
 def create(e, repo_name, text, source, by):
     s = e.s
-    repo = s.one(
-        "SELECT * FROM repo WHERE full_name=? OR full_name LIKE ?",
-        repo_name,
-        f"%/{repo_name}",
-    )
-    if not repo:
-        raise ValueError(f"I do not know a repository called {repo_name}")
+    repo = find_repo(s, repo_name)
     gid = s.insert(
         "goal",
         repo_id=repo["id"],
@@ -87,23 +97,32 @@ def start(e, busy):
             if x.retry_at:
                 raise  # GitHub asked everyone to pause
             e.gh_error("goals", x)
-        except GitError as x:
+        except (GitError, OSError) as x:
             s.event("step_error", goal=g["id"], step="goals", error=str(x)[:400])
+        except sqlite3.OperationalError:
+            raise  # the database is the problem, not this goal
+        except Exception as x:  # one broken goal must not stop the others
+            why = f"{type(x).__name__}: {x}"[:400]
+            s.event("step_error", goal=g["id"], step="goals", error=why)
+            park(e, g, why)
 
 
 def start_one(e, g, busy):
     s = e.s
     if e.working(goal_id=g["id"]):
         return
+    # A paused or disabled repository takes no planner, no new issues and no final check.
+    held = not g["enabled"] or g["paused"]
     if g["ctx"].get("to_file"):
-        file_issues(e, g)
+        if not held and e.gh_ok() and g["ctx"].get("wake", 0) <= s.now():
+            file_or_give_up(e, g)
         return
     if g["state"] == "active":
         finish_check(e, g)
         return
     if (
         busy
-        or not g["enabled"]
+        or held
         or e.live() >= e.cfg["max_workers"]
         or g["ctx"].get("wake", 0) > s.now()
     ):
@@ -226,8 +245,35 @@ def file_issues(e, g):
         mark = f"Foreman goal {g['id']}, round {g['rounds']}, part {i['key']}"
         filed[i["key"]] = file_one(e, g["full_name"], g["repo_id"], i, mark, g["id"])
         set_ctx(s, g["id"], filed=filed)
-    link(s, g["ctx"]["to_file"], filed)
-    set_ctx(s, g["id"], to_file=None, filed=None)
+    with s.tx():
+        link(s, g["ctx"]["to_file"], filed)
+        set_ctx(s, g["id"], to_file=None, filed=None, refused=None, wake=None)
+
+
+def file_or_give_up(e, g):
+    """File the plan. GitHub refusing an issue is tried five times with longer waits; an outage without limit."""
+    s = e.s
+    try:
+        file_issues(e, g)
+    except GitHubError as x:
+        if x.retry_at or not 400 <= x.status < 500:
+            raise
+        ctx = goal_row(s, g["id"])["ctx"]
+        n = ctx.get("refused", 0) + 1
+        set_ctx(s, g["id"], refused=n, wake=s.now() + 60 * 2**n)
+        if n >= 5:
+            with s.tx():
+                filed = ctx.get("filed") or {}
+                known = [
+                    i
+                    for i in ctx["to_file"]
+                    if i["key"] in filed and all(d in filed for d in i["depends_on"])
+                ]
+                link(s, known, filed)
+                for jid in filed.values():
+                    kill_job(e, jid, "the rest of the plan could not be filed")
+                park(e, g, f"GitHub refused an issue {n} times: {str(x)[:300]}")
+        raise
 
 
 def file_one(e, repo_name, repo_id, i, mark, goal_id):
@@ -240,7 +286,14 @@ def file_one(e, repo_name, repo_id, i, mark, goal_id):
     if not n:
         n = e.gh.create_issue(repo_name, i["title"], body, ["foreman"])
     with s.tx():
-        return add_job(s, repo_id, n, i, body, goal_id)
+        old = s.val("SELECT id FROM job WHERE repo_id=? AND issue_number=?", repo_id, n)
+        if old:
+            # A sync adopted the issue first. What its triage says must not replace the plan.
+            kill_attempts(e, "job_id", old, "the planned issue replaces this work")
+        jid = add_job(s, repo_id, n, i, body, goal_id)
+        # Held until link() has recorded what it depends on.
+        s.set_ctx(jid, held=1, pending=None)
+        return jid
 
 
 def add_job(s, repo_id, number, i, body, goal_id=None):
@@ -272,6 +325,9 @@ def add_job(s, repo_id, number, i, body, goal_id=None):
 
 
 def link(s, issues, filed):
+    """Record the dependencies and let the filed jobs start. Call it in a transaction."""
+    for jid in filed.values():
+        s.set_ctx(jid, held=None)
     for i in issues:
         for d in i["depends_on"]:
             s.db.execute(
@@ -287,20 +343,25 @@ def split(e, job, parts):
         e.doctor(job, "bad_split", bad)
         return
     filed = dict(job["ctx"].get("split") or {})
+    # A reopened issue is split again: its new parts must not match the closed ones of the earlier round.
+    again = job["ctx"].get("round")
     for i in parts:
         if i["key"] not in filed:
-            mark = f"Split from #{job['issue_number']}, part {i['key']}."
+            mark = f"Split from #{job['issue_number']}, part {i['key']}." + (
+                f" Round {again}." if again else ""
+            )
             filed[i["key"]] = file_one(
                 e, job["full_name"], job["repo_id"], i, mark, job["goal_id"]
             )
             s.set_ctx(job["id"], split=filed)
-    link(s, parts, filed)
+    with s.tx():
+        link(s, parts, filed)
     names = ", ".join(
         f"#{s.val('SELECT issue_number FROM job WHERE id=?', j)}"
         for j in filed.values()
     )
     s.send(
-        f"split-{job['id']}",
+        e.key(job, "split"),
         "comment",
         repo=job["full_name"],
         number=job["issue_number"],
@@ -356,27 +417,38 @@ def failure(e, a, cls, why):
         park(e, g, f"{a['role']} failed {n} times: {str(why)[:300]}")
 
 
-def stop(e, gid):
+def stop(e, gid, why="stopped by the owner"):
     s = e.s
     kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
     for j in s.all(
         "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
     ):
         kill_job(e, j["id"], "the goal was stopped")
-    s.update("goal", gid, state="parked", result="stopped by the owner")
+    s.update("goal", gid, state="parked", result=why)
 
 
 def kill_attempts(e, column, key, why):
-    """Stop the live workers of one job or goal. The column is job_id or goal_id."""
+    """Stop the live workers of one job or goal, and drop results not yet applied. The column is job_id or goal_id."""
     from . import workers
+    from .engine import saved_pid, sweep
 
     for a in e.s.all(
         f"SELECT * FROM attempt WHERE {column}=? AND state IN ('starting','running')",
         key,
     ):
-        if workers.alive(a["pid"], e.run_dir(a["id"])):
-            workers.kill(a["pid"])
+        rd = e.run_dir(a["id"])
+        pid = a["pid"] or saved_pid(rd)
+        if workers.alive(pid, rd):
+            workers.kill(pid)
+        sweep(pid, rd)  # a worker that just exited may have left a server running
         e.s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
+    for a in e.s.all(
+        f"SELECT id, job_id FROM attempt WHERE {column}=? AND EXISTS "
+        "(SELECT 1 FROM meta WHERE k='apply:'||attempt.id)",
+        key,
+    ):
+        e.s.db.execute("DELETE FROM meta WHERE k=?", (f"apply:{a['id']}",))
+        e.s.event("stale_result", a["job_id"], a["id"], why=why)
 
 
 def kill_job(e, job_id, why):
