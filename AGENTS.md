@@ -59,4 +59,4 @@ python3 -m unittest
 python3 -m unittest tests.test_flow
 ```
 
-When you fix a bug, add a test that fails without the fix. `tests/test_flow.py` shows how to drive a job from issue to merge. CI runs the suite on macOS and Ubuntu; production is macOS only, and the tests turn off `sandbox-exec`, popups and the memory check, so those paths are not covered there.
+When you fix a bug, add a test that fails without the fix. `tests/test_flow.py` shows how to drive a job from issue to merge. CI runs the suite on macOS and Ubuntu, several tests at once (`tests/__init__.py`), so a test must not share files or fixed ports with another; production is macOS only, and the tests turn off `sandbox-exec`, popups and the memory check, so those paths are not covered there.
