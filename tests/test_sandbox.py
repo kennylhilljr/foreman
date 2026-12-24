@@ -70,6 +70,9 @@ class Commands(unittest.TestCase):
             "echo x > made.txt",
             "python3 -c 'import subprocess; subprocess.run([\"true\"], check=True)'",
             "git init -q t && git -C t status -s",
+            # A program that drops git's own variables still finds a home folder it may read.
+            "git init -q u && env -u GIT_CONFIG_GLOBAL git -C u status -s",
+            'touch "$HOME/x"',
             "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); socket.create_connection(s.getsockname())'",
         ):
             self.assertTrue(self.ok(c), c)
@@ -154,6 +157,16 @@ class VerifyRun(unittest.TestCase):
             time.sleep(0.02)
         workers.kill(p.pid)
         self.assert_gone("shell")
+
+    def test_commands_find_the_environment_a_setup_step_made(self):
+        r = self.verify(
+            'mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" && cd "$UV_PROJECT_ENVIRONMENT/bin" '
+            "&& printf '#!/bin/sh\\necho found\\n' > probe && chmod +x probe",
+            "probe",
+        )
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["results"][-1]["tail"], "found\n")
+        self.assertEqual(list(self.work.iterdir()), [])
 
     def test_output_that_is_not_utf8(self):
         r = self.verify("printf 'a\\377b'")

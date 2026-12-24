@@ -96,14 +96,24 @@ def main():
     work, run_dir = Path(spec["work"]).resolve(), Path(sys.argv[1]).resolve().parent
     own = run_dir / "tmp"
     cache = Path(spec.get("cache") or own / "cache").resolve()
-    for d in (own, cache):
+    real, home = Path.home(), own / "home"
+    for d in (own, cache, home):
         d.mkdir(parents=True, exist_ok=True)
     env = dict(
         os.environ,
         CI="1",
+        # An empty home folder. The real one is hidden, and git stops when it may not read the settings there.
+        HOME=str(home),
+        UV_PYTHON_INSTALL_DIR=str(real / ".local/share/uv/python"),
+        PLAYWRIGHT_BROWSERS_PATH=str(real / "Library/Caches/ms-playwright"),
+        PYENV_ROOT=str(real / ".pyenv"),
+        RUSTUP_HOME=str(real / ".rustup"),
         TMPDIR=str(own),
         **cache_env(cache),
         PYTHONDONTWRITEBYTECODE="1",
+        # A Python environment made by a setup step. Outside the checkout, so it never ends up in a commit.
+        UV_PROJECT_ENVIRONMENT=str(own / "venv"),
+        PATH=f"{own / 'venv' / 'bin'}:{os.environ['PATH']}",
     )
     say("start")
     if not spec["commands"]:
