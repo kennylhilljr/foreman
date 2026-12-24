@@ -251,23 +251,25 @@ These need no purchase, account or decision from the owner. The first is already
 
 Version 1 is done when every P1 requirement is built and tested, the phase 4 checks pass (14 days, with a 90th percentile under 4 hours from pull request to merge), and the owner has answered the questions below. The phase 5 move has its own gate in section 10 of the specification. This definition is Proposed.
 
-## 13. Open questions for the owner
+## 13. Questions answered by the owner
 
-- [ ] Q: 1. Should model workers run under a separate low-privilege macOS user before the move to the Mac Studio?
+On 24 December 2026 the owner accepted every recommendation below. Each one is now the decision.
+
+- [x] Q: 1. Should model workers run under a separate low-privilege macOS user before the move to the Mac Studio?
   - Recommendation: Wait for the move. The per-command sandboxes hide the home folder today, and a new user means signing in to each model again. Set the user up as the first step on the new Mac.
-- [ ] Q: 2. May code from every repository, private ones included, go to OpenAI for review?
+- [x] Q: 2. May code from every repository, private ones included, go to OpenAI for review?
   - Recommendation: Add a setting that keeps a named repository away from the API, and list any private repository you would not want sent. Today turning the provider on covers all of them.
-- [ ] Q: 3. Who holds the key that decrypts offsite backups?
+- [x] Q: 3. Who holds the key that decrypts offsite backups?
   - Recommendation: Encrypt on the Mac with a public key, and keep the private key somewhere that is neither this Mac nor AWS. Losing the Mac then does not lose the backups.
-- [ ] Q: 4. Should the AWS heartbeat and bucket go live now, before the move?
+- [x] Q: 4. Should the AWS heartbeat and bucket go live now, before the move?
   - Recommendation: Yes. The design put them in phase 2. Have an agent validate the module and show you the plan, then apply it yourself.
-- [ ] Q: 5. Should minor and patch Dependabot updates keep merging with no model review?
+- [x] Q: 5. Should minor and patch Dependabot updates keep merging with no model review?
   - Recommendation: Yes, once the default branch is watched after those merges too (FR-42). Until then a bad update can break a branch with nobody told.
-- [ ] Q: 6. Which unbuilt parts of the design do you still want: the scout, new private repositories, offered rules, the usage spike pause, `foreman rebuild` and the replay suite?
+- [x] Q: 6. Which unbuilt parts of the design do you still want: the scout, new private repositories, offered rules, the usage spike pause, `foreman rebuild` and the replay suite?
   - Recommendation: Keep the usage spike pause and a replay suite of about ten issues. Drop the other four until you miss one.
-- [ ] Q: 7. Does the 600 line limit for a module still stand?
+- [x] Q: 7. Does the 600 line limit for a module still stand?
   - Recommendation: Yes. Split `engine.py` into sync, attempts, merging and questions once the CI cancellation work has landed, with no change in behavior.
-- [ ] Q: 8. Should this repository stay public? The design called for a private one, and the code names your other repositories and local services.
+- [x] Q: 8. Should this repository stay public? The design called for a private one, and the code names your other repositories and local services.
   - Recommendation: Keep it public, and move those names from the code into `config.json`, which is not in git.
 
 ## 14. Approval

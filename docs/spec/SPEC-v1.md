@@ -314,9 +314,9 @@ Splitting `engine.py` waits for question 7 and for the work in progress to merge
 
 `foreman rebuild` appears in the requirements as something not built. It does not exist.
 
-## 15. Open questions
+## 15. Owner decisions
 
-The open questions are in [section 13 of the requirements](../prd/PRD-v1.md#13-open-questions-for-the-owner), so there is one list. Questions 1, 3, 4 and 7 affect the build order above.
+The questions and their decisions are in [section 13 of the requirements](../prd/PRD-v1.md#13-questions-answered-by-the-owner), so there is one list. Questions 1, 3, 4 and 7 affect the build order above.
 
 ## 16. Approval
 
