@@ -39,10 +39,12 @@ class Repo:
         600,
     )  # seconds between progress reports, and before a call is given up
 
-    def __init__(self, cfg, gh, full_name, default):
+    def __init__(self, cfg, gh, full_name, default, temps=None):
+        """temps is where private folders are made, for a caller that is not the daemon: see clear_temps."""
         self.cfg, self.gh, self.name, self.default = cfg, gh, full_name, default
         self.beat = getattr(gh, "beat", lambda: None)
         self.dir = Path(cfg["home"]) / "git" / (full_name.replace("/", "__") + ".git")
+        self.temps = Path(temps) if temps else self.dir.parent
 
     def git(self, *args, token=None, env=None, check=True, data=None):
         e = {
@@ -161,9 +163,9 @@ class Repo:
         )
 
     def private(self):
-        """A temporary folder beside the mirrors. No worker or test command can write there."""
+        """A temporary folder, by default beside the mirrors. No worker or test command can write there."""
         return tempfile.TemporaryDirectory(
-            dir=self.dir.parent, prefix="tmp-", ignore_cleanup_errors=True
+            dir=self.temps, prefix="tmp-", ignore_cleanup_errors=True
         )
 
     def checkout(self, dest, commit, branch):
@@ -369,7 +371,8 @@ class Repo:
 
 def clear_temps(home):
     """Remove what a daemon that was killed left in its private folders. Only for a daemon that holds the lock and has
-    made no folder yet: nobody else makes them. No link is followed."""
+    made no folder yet: only the daemon makes them here, and any other caller passes Repo its own temps. No link is
+    followed."""
     for path in (Path(home) / "git").glob("tmp-*"):
         if path.name.endswith(".git"):
             continue  # the mirror of a repository whose owner's name starts with tmp-
@@ -383,11 +386,17 @@ def replaced(work, sub):
     """Whether a submodule's folder is gone, or holds something that is not a submodule. An empty one is how every clone
     starts. Only the file system is read: git in there would run the folder's own settings."""
     path = work
-    for part in sub.split("/"):
-        path = path / part
-        if path.is_symlink() or not path.is_dir():
-            return True
-    names = os.listdir(path)
+    try:
+        for part in sub.split("/"):
+            path = path / part
+            if path.is_symlink() or not path.is_dir():
+                return True
+        names = os.listdir(path)
+    except OSError as e:
+        # A GitError goes back to the builder. An OSError would be waited out as an outage, for ever.
+        raise GitError(
+            f"the submodule folder {sub!r} cannot be read ({e.strerror}). Put it back as an empty folder."
+        ) from None
     return bool(names) and ".git" not in names
 
 

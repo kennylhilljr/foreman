@@ -73,6 +73,16 @@ class Checkouts(Case):
         with self.assertRaisesRegex(GitError, "submodule 'lib'"):
             repo.collect(work, [head], "plain files")
 
+    def test_a_submodule_folder_that_cannot_be_read_is_refused(self):
+        self.with_submodule()
+        repo, head = self.repo()
+        work = self.tmp / "work"
+        repo.checkout(work, head, "foreman/1-x")
+        (work / "lib").chmod(0)
+        self.addCleanup((work / "lib").chmod, 0o755)
+        with self.assertRaisesRegex(GitError, "submodule folder 'lib' cannot be read"):
+            repo.collect(work, [head], "change")
+
     def test_a_link_in_place_of_the_job_folder_is_not_committed(self):
         repo, head = self.repo()
         outside, work = self.tmp / "outside", self.tmp / "work"
@@ -183,6 +193,31 @@ class Jobs(Case):
         for folder in (*folders, self.e.job_cache(job)):
             self.assertFalse(folder.exists(), folder)
         self.assertEqual(self.gh.merges, [])
+
+    def test_a_test_clone_with_a_read_only_folder_is_removed(self):
+        clone, outside = self.home / "work" / "check-99-x", self.tmp / "outside"
+        outside.mkdir()
+        (clone / "locked" / "inner").mkdir(parents=True)
+        (clone / "locked" / "inner" / "f").write_text("x")
+        (clone / "locked" / "link").symlink_to(outside)
+        for folder in (outside, clone / "locked" / "inner", clone / "locked"):
+            folder.chmod(0o555)
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.tmp)])
+        self.e.tidy()
+        self.assertFalse(clone.exists())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o555, "a link was followed")
+
+    def test_a_test_clone_that_stays_is_recorded_once_and_left_alone(self):
+        clone = self.home / "work" / "check-99-x"
+        clone.mkdir(parents=True)
+        with (
+            mock.patch("foreman.engine.shutil.rmtree"),
+            mock.patch.object(self.e, "kill_orphans") as looked,
+        ):
+            self.e.tidy()
+            self.e.tidy()
+        self.assertEqual(self.events("stuck_folder"), [{"folder": "check-99-x"}])
+        self.assertEqual(looked.call_count, 1)
 
     def test_the_builder_hears_what_setup_could_not_install(self):
         job, _ = self.built()
@@ -433,6 +468,24 @@ class Requirements(unittest.TestCase):
             self.assertRegex(
                 said, f"foreman setup: requirements.txt line {line}: .*{why}"
             )
+
+    def test_a_python3_without_tomllib_is_said(self):
+        self.write("pyproject.toml", '[project]\ndependencies = ["six"]\n')
+        self.write("requirements.txt", "-e .\nrich\n")
+        old = "import sys\nsys.modules['tomllib'] = None\n"  # makes the import fail
+        r = subprocess.run(
+            [sys.executable, "-I", "-c", old + PIP_FILTER, "requirements.txt", "."],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(self.rows("wheels.txt"), ["rich"])
+        self.assertIn(
+            "requirements.txt line 1: python3 is older than 3.11, so pyproject.toml cannot be read",
+            r.stderr,
+        )
+        self.assertNotIn("no readable", r.stderr)
 
     def test_a_failed_offline_install_is_said(self):
         self.write(

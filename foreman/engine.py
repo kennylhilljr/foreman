@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,11 @@ def project(folder, extras, where):
 
     try:
         import tomllib  # here, so that an older python3 still filters the rest
+    except ImportError:
+        why = "python3 is older than 3.11, so pyproject.toml cannot be read"
+        return note(why + " and the dependencies are not installed")
 
+    try:
         root = Path.cwd().resolve()
         path = (root / folder / "pyproject.toml").resolve()
         if not path.is_relative_to(root) or not path.is_file():
@@ -113,7 +118,7 @@ def project(folder, extras, where):
                 local.append(dep)
             else:
                 note("a dependency that is not a plain package from an index is not installed")
-    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         note("pyproject.toml has no readable [project] table, so the dependencies are not installed")
 
 
@@ -208,6 +213,7 @@ class Engine:
         store.last_run = max((int(n) for n in runs if n.isdecimal()), default=0)
         self.host = socket.gethostname().split(".")[0]
         self.streams = {}
+        self.stuck = set()  # test clones that could not be deleted
         self.offsets = {}
         self.poll_at = {}
         self.repos = {}
@@ -679,11 +685,19 @@ class Engine:
         self.remove_checks(list(self.home.glob(f"work/check-{job_id}-*")))
 
     def remove_checks(self, folders):
-        """Delete test clones, after what still runs in them: once a folder is gone, nothing says who was in it."""
+        """Delete test clones, after what still runs in them: once a folder is gone, nothing says who was in it. One
+        that cannot be deleted is recorded once and then left alone until the daemon starts again."""
+        folders = [d for d in folders if d.name not in self.stuck]
         if folders:
             self.kill_orphans({d.name for d in folders}.__contains__)
         for d in folders:
             shutil.rmtree(d, ignore_errors=True)
+            if os.path.lexists(d):
+                unlock(d)  # a test can leave a folder it made read-only
+                shutil.rmtree(d, ignore_errors=True)
+            if os.path.lexists(d):
+                self.stuck.add(d.name)
+                self.s.event("stuck_folder", folder=d.name)
 
     def kill_orphans(self, doomed):
         """Kill the detached processes in the folders under work whose name doomed() accepts."""
@@ -2976,6 +2990,19 @@ class Engine:
             cwd = self.home / "work" / "canary"
             cwd.mkdir(parents=True, exist_ok=True)
             self.launch("canary", p["name"], prompt, cwd)
+
+
+def unlock(folder):
+    """Give the owner back what deleting a tree needs on each folder in it. No link is followed."""
+    todo = [str(folder)]
+    while todo:
+        path = todo.pop()
+        with contextlib.suppress(OSError):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | stat.S_IRWXU)
+                with os.scandir(path) as entries:
+                    todo += [e.path for e in entries]
 
 
 def setup_steps(work):

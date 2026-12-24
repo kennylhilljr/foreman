@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from foreman import cli, prompts, replay
-from foreman.git import GitError
+from foreman.git import GitError, Repo, clear_temps
 
 from .harness import BUILD, REPO, Case
 
@@ -93,6 +93,21 @@ class Replay(Case):
         self.assertEqual(list(self.s.db.iterdump()), before)
         self.assertEqual((self.gh.posted, self.gh.labels, self.sent), outside)
         self.assertFalse((self.reports()[0].parent / "work").exists())
+
+    def test_a_daemon_start_leaves_the_clone_a_replay_is_making(self):
+        self.merged_job()
+        real = Repo.git
+
+        def started(repo, *args, **kw):
+            out = real(repo, *args, **kw)
+            if "clone" in args:
+                clear_temps(self.home)  # what a daemon does as it starts
+            return out
+
+        with mock.patch.object(Repo, "git", started):
+            self.replay("--yes")
+        self.assertEqual([r["error"] for r in self.report()["runs"]], [None, None])
+        self.assertEqual(list(self.reports()[0].parent.glob("tmp-*")), [])
 
     def test_workers_see_the_commit_and_no_later_history(self):
         self.merged_job()
