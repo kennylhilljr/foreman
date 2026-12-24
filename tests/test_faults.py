@@ -1124,6 +1124,7 @@ class ThirdReview(Fault):
         workers.kill(a["pid"], grace=1)
         if rebooted:
             os.utime(self.e.run_dir(a["id"]) / "pid", (1000, 1000))
+            (self.e.run_dir(a["id"]) / "boot").write_text("an earlier boot")
         self.s.update("attempt", a["id"], pid=p.pid)
         self.e.tick()
         self.assertNotEqual(self.attempt(a)["state"], "running")
