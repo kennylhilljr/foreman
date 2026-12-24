@@ -1,4 +1,4 @@
-"""In CI the whole suite runs in several processes at once: one after another, it does not fit the macOS job's time."""
+"""On GitHub the whole suite runs in several processes at once: one after another, it does not fit the macOS job's time."""
 
 import os
 import subprocess
@@ -14,7 +14,8 @@ CHUNK = 6  # tests in one process
 def load_tests(loader, standard, pattern):
     """Called for the whole suite only, not when a module or a test is named."""
     found = loader.discover(str(HERE), pattern or "test*.py", str(HERE.parent))
-    return Parallel(found) if os.environ.get("CI") else found
+    # Not CI, which Foreman sets for its own workers: they share a Mac.
+    return Parallel(found) if os.environ.get("GITHUB_ACTIONS") else found
 
 
 def flat(suite):
