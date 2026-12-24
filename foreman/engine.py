@@ -68,7 +68,11 @@ def walk(path, constraint):
         if not line:
             continue
         if more:
-            walk(path.parent / more[2], constraint or more[1] in ("-c", "--constraint"))
+            if "://" not in more[2] and (path.parent / more[2]).is_file():
+                walk(path.parent / more[2], constraint or more[1] in ("-c", "--constraint"))
+            else:
+                why = "a remote file" if "://" in more[2] else "a missing file"
+                print(f"left out of the online install: {path.name} line {number}: {more[1]} ({why})", file=sys.stderr)
         elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://\S+$", line):
             indexes.append(line)
         elif line == "--require-hashes":
@@ -138,7 +142,9 @@ class Engine:
         self.spike = None
         self.owner = False
         self.noted = {}  # what the last marker checks found
-        self.unsure = False  # the marker could not be read, and an earlier answer still counts
+        self.unsure = (
+            False  # the marker could not be read, and an earlier answer still counts
+        )
         self.leaving = ""  # why this Mac has to stop its workers, until it has
         self.machine = marker.machine(cfg)
         budgets.seed(store, cfg)

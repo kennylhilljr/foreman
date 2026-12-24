@@ -36,7 +36,8 @@ def run(e):
     if not e.gh_ok():
         raise ValueError("GitHub asked for a pause. Try again in a few minutes")
     # Jobs get new numbers, and these folders are named by the old ones.
-    shutil.rmtree(e.home / "cache" / "jobs", ignore_errors=True)
+    for name in ("jobs", "verify"):
+        shutil.rmtree(e.home / "cache" / name, ignore_errors=True)
     e.poll_at.pop("sync", None)
     e.sync()
     # Nothing in the database says how far these had come, and planning one again would file its issues twice.

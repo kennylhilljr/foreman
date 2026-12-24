@@ -3,6 +3,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -364,6 +365,18 @@ class Repo:
             ):
                 return True
         return False
+
+
+def clear_temps(home):
+    """Remove what a daemon that was killed left in its private folders. Only for a daemon that holds the lock and has
+    made no folder yet: nobody else makes them. No link is followed."""
+    for path in (Path(home) / "git").glob("tmp-*"):
+        if path.name.endswith(".git"):
+            continue  # the mirror of a repository whose owner's name starts with tmp-
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def replaced(work, sub):

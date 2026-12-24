@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import config, marker, outbox, rollout
 from .engine import Engine
+from .git import clear_temps
 from .github import GitHub
 from .store import Store
 
@@ -91,6 +92,7 @@ def boot_gap(store):
 def main(home=None):
     cfg = config.load(home)
     held = lock(cfg["home"])
+    clear_temps(cfg["home"])
     store = Store(Path(cfg["home"]) / "state" / "foreman.db")
     e = Engine(store, GitHub(cfg), cfg)
     store.event("boot", version=__import__("foreman").__version__)

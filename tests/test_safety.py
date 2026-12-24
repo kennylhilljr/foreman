@@ -600,11 +600,13 @@ class Rebuild(Case):
     def test_folders_of_old_job_numbers_are_cleared(self):
         self.open_pr()
         self.lose_everything()
-        old = self.e.job_cache(1)
-        old.mkdir(parents=True, exist_ok=True)
-        (old / "left").write_text("x")
+        old = [self.e.job_cache(1), self.e.verify_cache(1)]
+        for folder in old:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "left").write_text("x")
         self.command("rebuild")
-        self.assertFalse((old / "left").exists())
+        for folder in old:
+            self.assertFalse((folder / "left").exists(), folder)
 
     def test_a_pull_request_without_an_open_issue_is_named(self):
         n = self.open_pr()

@@ -7,8 +7,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from foreman import workers
+from foreman import daemon, workers
 from foreman.engine import PIP_FILTER, PIP_OFFLINE, PIP_ONLINE, setup_steps
 from foreman.git import GitError, Repo
 from foreman.verify_run import profile
@@ -263,6 +264,44 @@ class Profile(unittest.TestCase):
         self.assertIn("com.apple.pasteboard.1", self.text(False))
 
 
+class Leftovers(unittest.TestCase):
+    """Private folders that a killed daemon did not get to remove."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        git_dir = self.home / "git"
+        self.left, self.mirror = git_dir / "tmp-abc", git_dir / "tmp-org__repo.git"
+        self.outside = self.home.parent / "outside"
+        for folder in (self.left / "old", self.mirror, self.outside):
+            folder.mkdir(parents=True)
+        (self.outside / "keep").write_text("x")
+        (self.left / "old" / "link").symlink_to(self.outside)
+        (git_dir / "tmp-link").symlink_to(self.outside)
+
+    def start(self):
+        """The daemon's start, stopped where it would open the database."""
+        with (
+            mock.patch.object(daemon.config, "load", return_value={"home": self.home}),
+            mock.patch.object(daemon, "Store", side_effect=RuntimeError("far enough")),
+        ):
+            daemon.main()
+
+    def test_a_start_removes_them_and_follows_no_link(self):
+        with self.assertRaisesRegex(RuntimeError, "far enough"):
+            self.start()
+        self.assertEqual(list((self.home / "git").iterdir()), [self.mirror])
+        self.assertTrue((self.outside / "keep").exists())
+
+    def test_a_second_daemon_removes_nothing(self):
+        held = daemon.lock(self.home)
+        self.addCleanup(held.close)
+        with self.assertRaisesRegex(SystemExit, "already running"):
+            self.start()
+        self.assertTrue(self.left.exists())
+
+
 class Requirements(unittest.TestCase):
     INDEX = "--extra-index-url https://index.example/simple"
 
@@ -285,7 +324,8 @@ class Requirements(unittest.TestCase):
             ".\n-e .\n./pkg\npkg/\n-e git+https://host/x\nx @ file:///tmp/x\nx.tar.gz\nx.whl\n"
             "evil.tar.gz[x]\nx.zip [extra]\nx.tar.gz[x]>=1\n"
             "--no-binary :all:\npytest -e .\n-r more.txt\n-c pins.txt\n"
-            f"pytest>=8  # tests\nuvicorn[standard]\nsix; python_version < '4'\n{self.INDEX}\n",
+            f"pytest>=8  # tests\nuvicorn[standard]\nsix; python_version < '4'\n{self.INDEX}\n"
+            "-c https://user:pw@host/c.txt\n-r missing.txt\n",
         )
         r = subprocess.run(
             [sys.executable, "-I", "-c", PIP_FILTER, "requirements.txt", "."],
@@ -310,6 +350,9 @@ class Requirements(unittest.TestCase):
         self.assertIn("requirements.txt line 12: --no-binary", r.stderr)
         self.assertIn("more.txt line 1: -e", r.stderr)
         self.assertNotIn("host/x", r.stderr)
+        self.assertIn("requirements.txt line 20: -c (a remote file)", r.stderr)
+        self.assertIn("requirements.txt line 21: -r (a missing file)", r.stderr)
+        self.assertNotIn("pw@", r.stderr)
         self.assertEqual(setup_steps(self.dir), ([PIP_ONLINE], [PIP_OFFLINE]))
         self.assertIn("--no-index", PIP_OFFLINE)
 
