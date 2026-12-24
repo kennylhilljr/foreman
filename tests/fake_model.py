@@ -68,6 +68,10 @@ def main():
     say(type="system", subtype="init", session_id="s") if provider == "claude" else say(
         type="thread.started", thread_id="t"
     )
+    if step.get("child"):
+        # A child in a session of its own, which a kill of the worker's group does not reach.
+        p = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        Path(os.environ["FAKE_PLAN"], "child").write_text(str(p.pid))
     if step.get("hang"):
         time.sleep(step["hang"])
     if step.get("limit"):
