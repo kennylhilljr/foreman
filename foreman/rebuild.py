@@ -39,7 +39,14 @@ def run(e):
     shutil.rmtree(e.home / "cache" / "jobs", ignore_errors=True)
     e.poll_at.pop("sync", None)
     e.sync()
-    found, failed, names, more = 0, [], set(), []
+    # Nothing in the database says how far these had come, and planning one again would file its issues twice.
+    planned = s.all(
+        "SELECT goal.id, source, full_name FROM goal JOIN repo ON repo.id=repo_id "
+        "WHERE goal.state='specifying' AND source LIKE 'issue:%'"
+    )
+    for g in planned:
+        s.update("goal", g["id"], state="parked", result="found again by a rebuild")
+    found, failed, names, more, parked = 0, [], set(), [], []
     for r in e.snap["repos"]:
         if r["pr_count"] > len(r["prs"]):
             more.append(f"{r['full_name']} ({len(r['prs'])} of {r['pr_count']})")
@@ -66,7 +73,8 @@ def run(e):
                 continue
             try:
                 with s.tx():
-                    adopt(e, s.job(jid), p)
+                    if not adopt(e, s.job(jid), p):
+                        parked.append(f"{where} (job {jid})")
                 found += 1
             except (GitError, GitHubError, OSError) as x:
                 failed.append(f"{where} ({str(x)[:100]})")
@@ -75,6 +83,17 @@ def run(e):
     text = f"Rebuilt {jobs} jobs, {found} of them with an open pull request."
     if failed:
         text += f" Not recovered: {'; '.join(failed)}."
+    if parked:
+        text += (
+            f" Parked, because the pull request names no checks to run: {', '.join(parked)}. Add checks for the "
+            "repository under repos in config.json, then: foreman retry <job>."
+        )
+    if planned:
+        goals = ", ".join(f"{g['full_name']} #{g['source'][6:]}" for g in planned)
+        text += (
+            f" These goal issues were parked, so that nothing is filed twice: {goals}. To plan one again: "
+            "foreman goal <repository> <text>."
+        )
     if more:
         text += (
             f" Only some open pull requests were read in {', '.join(more)}. Close or merge the old ones by hand: "
@@ -89,7 +108,8 @@ def run(e):
 
 
 def adopt(e, job, p):
-    """Join a job to the pull request it had. It is tested and reviewed again from the start."""
+    """Join a job to the pull request it had. It is tested and reviewed again from the start.
+    False when there is nothing to test it with."""
     s, jid, repo = e.s, job["id"], e.repo(job)
     # Every read comes first: the outer transaction cannot undo half of one job.
     main = repo.fetch()
@@ -114,8 +134,9 @@ def adopt(e, job, p):
         risk="high",
     )
     s.set_ctx(jid, head=p["sha"], facts=facts, ci_since=s.now())
-    if not commands:
+    if not commands and not e.repo_cfg(job["full_name"]).get("checks"):
         s.move(jid, "parked", "rebuilt, but its pull request names no checks to run")
-        return
+        return False
     s.move(jid, "building", "rebuilt from GitHub")
     s.move(jid, "verifying", "rebuilt from its pull request")
+    return True

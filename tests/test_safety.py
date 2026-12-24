@@ -2,8 +2,10 @@
 
 import base64
 import json
+import os
 import shutil
 import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -57,6 +59,33 @@ class Memory(Started):
             self.clock.t += 20
             self.e.tick()
         self.assertEqual(len(self.live()), 1)
+
+    def test_a_child_in_a_session_of_its_own_is_stopped_too(self):
+        self.gh.issue(REPO, "Eat memory in a child")
+        self.enable()
+        self.plan("triage", {"child": True, "hang": 60})
+        self.start_one()
+        file = self.plan_dir / "child"
+        self.wait_for(lambda: file.exists() and file.read_text())
+        child = int(file.read_text())
+        self.cfg["worker_max_mb"] = 1
+        self.clock.t += 20
+        self.e.tick()
+        self.assertEqual(self.s.val("SELECT error_class FROM attempt"), "memory")
+
+        def gone():
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return True
+
+        self.wait_for(gone)
+
+    def wait_for(self, test):
+        end = time.time() + 20
+        while not test():
+            self.assertLess(time.time(), end)
+            time.sleep(0.05)
 
     def test_the_tree_holds_grandchildren_in_other_groups(self):
         table = (
@@ -298,6 +327,28 @@ class Marker(Started):
             self.assertFalse(self.e.owner)
         self.assertEqual(len(self.events("standby")), 1)
 
+    def test_only_the_owner_replaces_a_broken_marker(self):
+        self.gh.holder = ""
+        self.e.tick()
+        self.assertFalse(self.e.owner)
+        self.assertEqual(self.gh.holder, "")
+        self.assertIn("foreman own", self.s.meta("standby"))
+        self.assertTrue(self.command("own")["ok"])
+        self.assertEqual(self.gh.holder, "this-mac")
+
+    def test_time_spent_watching_counts_against_no_limit(self):
+        self.gh.holder = "other-mac"
+        self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.e.tick()
+        self.clock.t += 2 * DAY
+        self.s.meta("last_tick", self.s.now())  # the loop ran all along
+        self.assertTrue(self.command("own")["ok"])
+        self.clock.t += marker.HANDOVER
+        self.e.tick()
+        self.assertTrue(self.e.owner)
+        self.assertEqual(self.s.all("SELECT k FROM meta WHERE k LIKE 'late:%'"), [])
+
     def test_an_outage_is_waited_out_only_by_the_last_holder(self):
         def outage():
             self.gh.fail["marker"] = [GitHubError("down")]
@@ -352,6 +403,10 @@ class MarkerFile(unittest.TestCase):
         text = base64.b64encode(b'{"machine": "m1"}').decode()
         self.gh.read.return_value = {"content": text, "sha": "v1"}
         self.assertEqual(self.gh.marker(REPO), ("m1", "v1"))
+        for broken in (b"{", b"{}", b"[]"):
+            text = base64.b64encode(broken).decode()
+            self.gh.read.return_value = {"content": text, "sha": "v2"}
+            self.assertEqual(self.gh.marker(REPO), ("", "v2"))
         self.gh.read.side_effect = GitHubError("Not Found", 404)
         self.assertEqual(self.gh.marker(REPO), (None, None))
         self.gh.read.side_effect = GitHubError("down", 0)
@@ -445,16 +500,31 @@ class Rebuild(Case):
         pr = self.job(n)["pr_number"]
         self.lose_everything()
         self.gh.issues.clear()
-        self.assertIn(f"Not recovered: {REPO} PR #{pr}", self.command("rebuild")["text"])
+        self.assertIn(
+            f"Not recovered: {REPO} PR #{pr}", self.command("rebuild")["text"]
+        )
 
     def test_time_while_a_repository_is_off_counts_against_no_limit(self):
         n = self.open_pr()
         self.lose_everything()
         self.command("rebuild")
         self.clock.t += 20_000
-        self.assertTrue(self.command("enable", repo=REPO)["ok"])
+        self.s.meta("last_tick", self.s.now())  # the loop ran all along
         self.e.sync()
-        self.assertEqual(self.job(n)["state_since"], self.s.now())
+        self.clock.t += 10
+        self.assertTrue(self.command("enable", repo=REPO)["ok"])
+        self.e.tick()
+        self.assertEqual(self.job(n)["state"], "verifying")
+        self.assertEqual(self.s.all("SELECT k FROM meta WHERE k LIKE 'late:%'"), [])
+
+    def test_a_goal_is_not_planned_again(self):
+        self.lose_everything()
+        n = self.gh.issue(REPO, "A big goal", labels=("build:goal",))
+        self.assertIn(f"{REPO} #{n}", self.command("rebuild")["text"])
+        self.enable()
+        self.step()
+        self.assertEqual(self.s.val("SELECT state FROM goal"), "parked")
+        self.assertEqual(self.calls(), [])
 
     def test_unread_pull_requests_are_named(self):
         self.open_pr()
@@ -474,8 +544,17 @@ class Rebuild(Case):
         for p in self.gh.prs.values():
             p["body"] = "no list here"
         self.lose_everything()
-        self.command("rebuild")
+        self.assertIn("Parked, because", self.command("rebuild")["text"])
         self.assertEqual(self.job(n)["state"], "parked")
+
+    def test_checks_from_the_config_are_enough(self):
+        n = self.open_pr()
+        for p in self.gh.prs.values():
+            p["body"] = "no list here"
+        self.lose_everything()
+        self.cfg["repos"] = {REPO: {"checks": ["test -d src"]}}
+        self.command("rebuild")
+        self.assertEqual(self.job(n)["state"], "verifying")
 
     def test_a_database_with_history_is_refused(self):
         self.open_pr()

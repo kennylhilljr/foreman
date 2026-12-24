@@ -67,6 +67,8 @@ def check(e):
             holder = me
             note(e, "marker", me)  # it was free, so there is nobody to wait for
             s.event("marker_claimed")
+        elif not holder:
+            raise ValueError("it holds no valid entry. To write a new one: foreman own")
     except (
         GitHubError,
         OSError,
@@ -91,6 +93,8 @@ def check(e):
         # This Mac did not hold it at the last check, so another one may still be at work. The wait starts here
         # and not in take(), because GitHub's answer there can be lost after the marker has moved.
         note(e, "marker_from", s.now() + HANDOVER)
+    if noted(e, "marker") != me or noted(e, "standby"):
+        s.restart_clocks()  # this Mac only watched until now
     note(e, "marker", me)
     note(e, "marker_at", s.now())
     note(e, "standby", "")

@@ -263,12 +263,6 @@ class Engine:
         # When Foreman first read this repository as its own, for the handoff from the old pipelines.
         key, owned = f"owned_at:{r['full_name']}", None
         if repo["enabled"]:
-            if not s.meta(key):
-                # Nothing could run while the repository was off, so that time counts against no limit.
-                s.db.execute(
-                    f"UPDATE job SET state_since=? WHERE repo_id=? AND state IN ({','.join('?' * len(WORK))})",
-                    (s.now(), repo["id"], *WORK),
-                )
             owned = int(s.meta(key) or s.now())
             s.meta(key, owned)
         else:
