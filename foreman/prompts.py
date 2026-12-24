@@ -17,10 +17,10 @@ def fence(label, text, limit=None):
     return f'<{tag} source="{label}">\n{text or ""}\n</{tag}>'
 
 
-def render(name, **parts):
+def render(name, folder=DIR, /, **parts):
     """Fill every field in one pass, so text put into one field is never read as another field."""
     return re.sub(
         r"\{(\w+)\}",
         lambda m: str(parts[m[1]]) if m[1] in parts else m[0],
-        (DIR / f"{name}.md").read_text(),
+        (Path(folder) / f"{name}.md").read_text(),
     )

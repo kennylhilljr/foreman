@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import signal
 import sys
 import webbrowser
 from pathlib import Path
@@ -72,6 +73,16 @@ def main(argv=None):
     sub.add_parser("park").add_argument("job", type=int)
     sub.add_parser("stop-goal").add_argument("goal", type=int)
     sub.add_parser("canary").add_argument("provider")
+    q = sub.add_parser("replay", help="run past issues again to compare a change")
+    q.add_argument("--cases", help="a cases.json saved by an earlier replay")
+    q.add_argument(
+        "--candidate",
+        action="append",
+        default=[],
+        help="compare with provider=claude|codex,model=NAME,prompts=FOLDER (repeatable)",
+    )
+    q.add_argument("--limit", type=int, default=10, help="how many cases to pick")
+    q.add_argument("--yes", action="store_true", help="start the model runs")
     q = sub.add_parser("open", help="sign in to the web page")
     q.add_argument(
         "--print", action="store_true", dest="show", help="print the link only"
@@ -88,6 +99,8 @@ def main(argv=None):
         return 0
     if a.cmd == "open":
         return open_page(cfg, a)
+    if a.cmd == "replay":
+        return replay_command(cfg, a)
     if a.cmd in ("status", "questions", "rules"):
         return show(cfg, a)
     args = {}
@@ -133,6 +146,25 @@ def main(argv=None):
     out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args), wait)
     print(out["text"])
     return 0 if out["ok"] else 1
+
+
+def replay_command(cfg, a):
+    from . import replay
+
+    # A chat agent has no permission check here, and this spends tokens.
+    if a.slack_user:
+        raise SystemExit("replay runs from the terminal only")
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    # Workers run in groups of their own. Ending this command has to reach them.
+    old = {s: signal.signal(s, interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return replay.main(cfg, a.cases, a.candidate, a.limit, a.yes)
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
 
 
 def open_page(cfg, a):
