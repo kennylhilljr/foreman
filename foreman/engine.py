@@ -41,6 +41,7 @@ PIP_ONLINE = (
     '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
 )
 BROKE = "the default branch broke after a merge"
+REOPENED = "the issue was reopened"
 FIRST_REVIEW = "This is the first review. It covers the whole change."
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
@@ -76,7 +77,9 @@ class Engine:
         self.spike = None
         self.owner = False
         self.noted = {}  # what the last marker checks found
-        self.unsure = False  # the marker could not be read, and an earlier answer still counts
+        self.unsure = (
+            False  # the marker could not be read, and an earlier answer still counts
+        )
         self.leaving = ""  # why this Mac has to stop its workers, until it has
         self.machine = marker.machine(cfg)
         budgets.seed(store, cfg)
@@ -363,7 +366,7 @@ class Engine:
                 (s.now(), key),
             )
         note = "This issue was closed and then reopened, so the earlier work was not enough."
-        s.move(jid, "ready", "the issue was reopened")
+        s.move(jid, "ready", REOPENED)
         s.update(
             "job",
             jid,
@@ -945,15 +948,8 @@ class Engine:
         if job["state"] in ("done", "parked"):
             return
         # Checked before the failure count is cleared, so a second useless answer is not retried forever.
-        if role == "triage" and not usable_triage(result):
-            self.failed(a, "bad_output", "triage gave no usable plan")
-            return
-        if (
-            role == "reviewer"
-            and result["verdict"] == "changes"
-            and not blocking(result)
-        ):
-            self.failed(a, "bad_output", "the review asked for changes and named none")
+        if why := useless(role, result):
+            self.failed(a, "bad_output", why)
             return
         self.s.set_ctx(job["id"], tries=None, bad=None)
         getattr(self, "on_" + role)(self.s.job(job["id"]), a, result)
@@ -2802,6 +2798,15 @@ def usable_triage(r):
 
 def blocking(review):
     return [f for f in review["findings"] if f["priority"] != "P3"]
+
+
+def useless(role, result):
+    """Why an answer that fits its schema still cannot be acted on, or None."""
+    if role == "triage" and not usable_triage(result):
+        return "triage gave no usable plan"
+    if role == "reviewer" and result["verdict"] == "changes" and not blocking(result):
+        return "the review asked for changes and named none"
+    return None
 
 
 def short(job):

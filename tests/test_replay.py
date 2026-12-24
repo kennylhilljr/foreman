@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from foreman import cli, prompts, replay
+from foreman.git import GitError
 
 from .harness import BUILD, REPO, Case
 
@@ -29,6 +30,7 @@ class Replay(Case):
     def merged_job(self):
         """One job whose first review asked for a change, then passed and merged."""
         n = self.gh.issue(REPO, "Change one to two", "Make it say two.")
+        self.issue = dict(self.gh.issues[(REPO, n)])  # a merge closes it
         self.enable()
         self.plan("builder", {"files": {"src/a.txt": "bad\n"}}, BUILD)
         self.plan("reviewer", {"result": {"verdict": "changes", "findings": [FINDING]}})
@@ -213,6 +215,69 @@ class Replay(Case):
         errors = [r["error"] for r in self.report()["runs"]]
         self.assertEqual(errors, ["bad_output", "bad_output"])
 
+    def test_changes_with_nothing_blocking_is_a_bad_answer(self):
+        self.merged_job()
+        minor = FINDING | {"priority": "P3"}
+        self.plan("reviewer", {"result": {"verdict": "changes", "findings": [minor]}})
+        self.replay("--yes")
+        _, review = self.report()["runs"]
+        self.assertEqual(review["error"], "bad_output")
+        text = (self.reports()[0].parent / "report.md").read_text()
+        self.assertIn("bad_output. the review asked for changes and named none", text)
+
+    def test_an_error_of_its_own_is_named_in_the_report(self):
+        self.merged_job()
+        broken = GitError("git checkout: broken\nand more")
+        with mock.patch("foreman.replay.checkout", side_effect=broken):
+            self.replay("--yes")
+        errors = [r["error"] for r in self.report()["runs"]]
+        self.assertEqual(errors, ["internal", "internal"])
+        text = (self.reports()[0].parent / "report.md").read_text()
+        self.assertIn("triage: internal. GitError: git checkout: broken\n", text)
+
+    def test_triage_runs_at_the_effort_the_engine_gives_it(self):
+        self.merged_job()
+        self.cfg["repos"] = {REPO: {"risk": "high"}}
+        self.replay("--candidate", "provider=codex", "--yes")
+        (call,) = [c for c in self.calls("triage") if c["provider"] == "codex"]
+        self.assertIn('model_reasoning_effort="medium"', call["argv"])
+
+    def test_an_old_finding_with_a_path_into_the_job_folder(self):
+        n = self.merged_job()
+        old = FINDING | {"file": f"{self.home}/work/job-{self.job(n)['id']}/src/a.txt"}
+        self.s.db.execute("UPDATE review SET findings_json=?", (json.dumps([old]),))
+        (case,) = replay.select(self.cfg)
+        self.assertEqual(case["findings"][0]["file"], "src/a.txt")
+
+    def test_a_first_review_replaced_after_a_dispute_is_left_out(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", {"files": {"src/a.txt": "two\n"}}, {})
+        self.plan("reviewer", {"result": {"verdict": "changes", "findings": [FINDING]}})
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(len(self.calls("reviewer")), 2)
+        self.assertEqual(self.s.val("SELECT count(*) FROM review"), 1)
+        self.assertEqual(replay.select(self.cfg), [])
+
+    def test_a_reopened_issue_gives_the_review_of_its_last_round(self):
+        n = self.merged_job()
+        first = replay.select(self.cfg)[0]
+
+        def resync():
+            self.e.poll_at.pop("sync", None)
+            self.step()
+
+        resync()  # Foreman sees that the issue was closed
+        self.gh.issues[(REPO, n)] = self.issue | {"body": "Now make it say three."}
+        resync()
+        self.plan("builder", {"files": {"src/a.txt": "three\n"}})
+        self.until(lambda: len(self.gh.merges) == 2, 90)
+        self.step()
+        (case,) = replay.select(self.cfg)
+        self.assertEqual(case["body"], "Now make it say three.")
+        self.assertNotEqual(case["head"], first["head"])
+        self.assertEqual(case["findings"], [])
+
     def test_newest_first_and_at_most_three_from_a_repository(self):
         self.enable()
         db = self.s.db
@@ -267,15 +332,18 @@ class Replay(Case):
         cases[0]["head"] = "--upload-pack=x"
         not_a_hash = self.tmp / "hash.json"
         not_a_hash.write_text(json.dumps(cases))
-        not_a_repo = self.tmp / "repo.json"
-        not_a_repo.write_text(json.dumps([{"repo": "../x"}]))
+        cases[0]["head"] = "0" * 40
+        not_a_name = self.tmp / "name.json"
+        for name in ("../x", "../../x"):
+            not_a_name.write_text(json.dumps([cases[0] | {"repo": name}]))
+            with self.assertRaisesRegex(SystemExit, r"ValueError\('repo'\)", msg=name):
+                self.replay("--cases", str(not_a_name), "--yes")
         for argv in (
             ["--candidate", "provider=openai"],
             ["--candidate", "model=m2"],
             ["--candidate", "effort=high"],
             ["--candidate", f"prompts={self.tmp}"],
             ["--cases", str(not_a_hash)],
-            ["--cases", str(not_a_repo)],
         ):
             with self.assertRaises(SystemExit, msg=argv):
                 self.replay(*argv, "--yes")

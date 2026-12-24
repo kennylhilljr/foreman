@@ -14,13 +14,14 @@ from pathlib import Path
 from . import prompts, workers
 from .engine import (
     FIRST_REVIEW,
+    REOPENED,
     blocking,
     quoted,
     review_fields,
     reviewer_text,
     sweep,
     triage_text,
-    usable_triage,
+    useless,
     worker_risk,
 )
 from .git import Repo
@@ -37,6 +38,8 @@ NOT_COVERED = [
     "The builder, tester, planner and decider roles. Planning here means triage of one issue.",
     "Reviews through the paid OpenAI API, even when it is turned on for real reviews.",
     "Follow-up reviews. Only the first review of each change is run again.",
+    "Changes whose first review was replaced by a follow-up of the same commit, as after a dispute. "
+    "They are not picked as cases.",
     "The issue text, notes and list of other open issues are as they were when the cases were saved, "
     "not as they were when the job ran.",
     "Whether a new finding that was not in the old review is right. Only old findings found again are counted.",
@@ -60,7 +63,6 @@ def select(cfg, limit=LIMIT):
     jobs = r.all(
         "SELECT job.*, repo.full_name, repo.default_branch FROM job JOIN repo ON repo.id=repo_id "
         "WHERE state='done' AND json_extract(ctx_json,'$.merge_sha') IS NOT NULL "
-        "AND EXISTS(SELECT 1 FROM review WHERE job_id=job.id AND verdict!='error') "
         "ORDER BY state_since DESC, job.id DESC"
     )
     for job in jobs:
@@ -69,11 +71,14 @@ def select(cfg, limit=LIMIT):
             break
         if taken.get(name, 0) >= PER_REPO:
             continue
+        first = first_review(r, job["id"])
+        if not first:
+            continue
         taken[name] = taken.get(name, 0) + 1
-        first = r.one(
-            "SELECT * FROM review WHERE job_id=? AND verdict!='error' ORDER BY attempt_id LIMIT 1",
-            job["id"],
-        )
+        # The engine keeps a model's paths as given, which can point into the job's old folder.
+        findings = json.loads(first["findings_json"])
+        for home in (Path(cfg["home"]), Path(cfg["home"]).resolve()):
+            findings = relative(findings, home / "work" / f"job-{job['id']}")
         ctx = json.loads(job["ctx_json"])
         others = r.all(
             "SELECT issue_number, title FROM job WHERE repo_id=? AND id!=? AND state!='done' LIMIT 40",
@@ -90,16 +95,47 @@ def select(cfg, limit=LIMIT):
                 "body": job["body"],
                 "notes": ctx.get("notes") or "",
                 "others": others,
-                "triage_risk": cfg["repos"].get(name, {}).get("risk", "normal"),
                 "review_risk": worker_risk({"risk": job["risk"], "ctx": ctx}),
                 "built_by": ctx.get("built_by"),
                 "base_sha": job["base_sha"],
                 "head": first["head_sha"],
                 "review_base": first["base_sha"],
-                "findings": json.loads(first["findings_json"]),
+                "findings": findings,
             }
         )
     return cases
+
+
+def first_review(r, job_id):
+    """The first review of the job's current round of work, or None when it is not on file."""
+    # A reopened issue reuses its job row, and the reviews of the earlier round stay.
+    since = r.val(
+        "SELECT coalesce(max(attempt_id),0) FROM event WHERE job_id=? AND kind='attempt_start' AND id<("
+        "SELECT max(id) FROM event WHERE job_id=? AND kind='state' AND json_extract(data_json,'$.reason')=?)",
+        job_id,
+        job_id,
+        REOPENED,
+    )
+    row = r.one(
+        "SELECT * FROM review WHERE job_id=? AND attempt_id>? AND verdict!='error' ORDER BY attempt_id LIMIT 1",
+        job_id,
+        since,
+    )
+    if not row:
+        return None
+    # A follow-up of the same commit overwrites its row. An earlier answer the engine took shows that happened.
+    earlier = r.all(
+        "SELECT result_json FROM attempt WHERE job_id=? AND role='reviewer' AND state='succeeded' "
+        "AND id>? AND id<?",
+        job_id,
+        since,
+        row["attempt_id"],
+    )
+    for a in earlier:
+        result = json.loads(a["result_json"] or "null")
+        if result and not useless("reviewer", result):
+            return None
+    return row
 
 
 def load_cases(path):
@@ -107,7 +143,7 @@ def load_cases(path):
     try:
         cases = json.loads(Path(path).read_text())
         for c in cases:
-            if not re.fullmatch(r"[\w.-]+/[\w.-]+", c["repo"]):
+            if not re.fullmatch(r"[\w-]+/[\w.-]+", c["repo"]):
                 raise ValueError("repo")
             if not re.fullmatch(r"\w[\w./-]*", c["default_branch"]):
                 raise ValueError("default_branch")
@@ -119,9 +155,8 @@ def load_cases(path):
                 c[k]
             for o in c["others"]:
                 o["issue_number"], o["title"]
-            for k in ("triage_risk", "review_risk"):
-                if c[k] not in ("low", "normal", "high"):
-                    raise ValueError(k)
+            if c["review_risk"] not in ("low", "normal", "high"):
+                raise ValueError("review_risk")
             if not all(map(is_finding, c["findings"])):
                 raise ValueError("findings")
     except (OSError, ValueError, TypeError, KeyError) as e:
@@ -208,7 +243,8 @@ def plan(cfg, cases, chosen):
         for variant in chosen:
             for role in ROLES:
                 provider = provider_for(cfg, variant, role, case)
-                risk = case["triage_risk" if role == "triage" else "review_risk"]
+                # The engine triages a new or reopened job before anything can raise its risk from normal.
+                risk = "normal" if role == "triage" else case["review_risk"]
                 runs.append(
                     {
                         "n": len(runs) + 1,
@@ -343,7 +379,7 @@ def execute(cfg, run, out, stop):
                 summary=result["summary"],
             )
     except Exception as e:  # one broken case must not lose what the others cost
-        row.update(error="start", detail=f"{type(e).__name__}: {e}"[:600])
+        row.update(error="internal", detail=f"{type(e).__name__}: {e}"[:600])
     finally:
         if p:
             if p.poll() is None:
@@ -371,9 +407,10 @@ def outcome(role, st, run_dir):
     shape = json.loads(workers.schema(role).read_text())
     if not workers.check_shape(st.result, shape):
         return "bad_output", None
-    if role == "triage" and not usable_triage(st.result):
-        return "bad_output", None
     if role == "reviewer" and not all(map(is_finding, st.result["findings"])):
+        return "bad_output", None
+    if why := useless(role, st.result):
+        st.failed = why  # the report's detail
         return "bad_output", None
     return None, st.result
 
@@ -431,6 +468,13 @@ def said(r):
     return f"{r['verdict']}, found {r['found_again']} of {r['historical']}"
 
 
+def why(r):
+    """The first line of what a failed run said, if it said anything."""
+    lines = (x.strip() for x in r.get("detail", "").splitlines())
+    line = next((x for x in lines if x), "")
+    return f"{r['error']}. {line[:200]}" if line else r["error"]
+
+
 def markdown(data):
     lines = [f"# Replay {data['stamp']}", ""]
     for v in data["variants"]:
@@ -467,7 +511,7 @@ def markdown(data):
         )
     skipped = [f"- {s['case']}: {s['why']}" for s in data["skipped"]]
     failed = [
-        f"- {r['case']}, {r['variant']}, {r['role']}: {r['error']}"
+        f"- {r['case']}, {r['variant']}, {r['role']}: {why(r)}"
         for r in data["runs"]
         if r["error"]
     ]
