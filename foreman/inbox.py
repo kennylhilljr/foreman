@@ -290,6 +290,10 @@ def do_retry(e, m, job, switch=False):
             )
             s.move(j["id"], "verifying", f"retried by {m['by']}")
             return f"Job {j['id']} will look at CI again on the same commit, without a builder."
+        if not switch and checks_were_the_problem(j):
+            s.set_ctx(j["id"], feedback=None, failure=None, ci_since=s.now())
+            s.move(j["id"], "verifying", f"retried by {m['by']}")
+            return f"Job {j['id']} will run its checks again on the same commit, without a builder."
         keep = unpushed_work(e, j)
         s.move(
             j["id"], "fixing" if j["pr_number"] else "ready", f"retried by {m['by']}"
@@ -316,6 +320,19 @@ def only_ci_left(e, j):
         ctx.get("failure") == "ci_missing"
         or (ctx.get("feedback") or "").startswith("CI failed:")
         or e.gh.ci(j["full_name"], head)[0] in ("none", "pending", "cancelled")
+    )
+
+
+def checks_were_the_problem(j):
+    """Whether a command failed and the builder then found nothing in the change to fix. Running it again is the only
+    way to learn whether the fault outside the change is gone."""
+    ctx = j["ctx"]
+    return bool(
+        j["pr_number"]
+        and ctx.get("head")
+        and ctx.get("verified") != ctx["head"]
+        and ctx.get("failure") in ("blocked", "no_change")
+        and (ctx.get("feedback") or "").startswith("A command failed")
     )
 
 

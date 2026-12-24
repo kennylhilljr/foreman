@@ -28,6 +28,7 @@ TOOLCHAINS = [
     ".local/share/claude",
     "go/bin",
     "go/pkg",
+    "Library/Caches/ms-playwright",  # the browsers that Playwright tests start
 ]
 REGISTRIES = [
     "registry.npmjs.org",

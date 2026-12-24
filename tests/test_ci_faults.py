@@ -98,6 +98,20 @@ class CutShort(Case):
         self.assertTrue(self.gh.reruns)
         self.assertEqual(len(self.calls("builder")), 1)
 
+    def test_retry_runs_the_checks_again_when_they_were_at_fault(self):
+        n = self.verifying("success")
+        self.s.set_ctx(
+            self.job(n)["id"],
+            verified=None,
+            failure="blocked",
+            feedback="A command failed with exit code 1 when the controller ran it.",
+        )
+        self.e.park(self.job(n), "the machine has no pytest")
+        said = self.command("retry", job=self.job(n)["id"])
+        self.assertIn("run its checks again", said["text"])
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(len(self.calls("builder")), 1)
+
 
 class Rerun(Case):
     def test_only_a_finished_run_is_asked_for_again(self):
