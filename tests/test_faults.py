@@ -1513,15 +1513,35 @@ class Stuck(Fault):
         self.assert_running(pids, set())
         self.assertEqual(list(work.glob("check-*")), [])
 
-    def detached(self, folder):
+    @unittest.skipUnless(sys.platform == "darwin", "orphans go to launchd on a Mac")
+    def test_what_a_detached_server_started_is_killed_too(self):
+        folder, said = self.home / "work" / "check-9999-ab", self.tmp / "child"
+        serve = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen(['sleep', '60'], start_new_session=True); "
+            "pathlib.Path(sys.argv[1]).write_text(f'{p.pid}.'); time.sleep(60)"
+        )
+        server = self.detached(folder, sys.executable, "-c", serve, str(said))
+        # Not with until(): its steps clean up too.
+        for _ in range(100):
+            if said.exists() and said.read_text().endswith("."):
+                break
+            self.pause_for()
+        child = int(said.read_text()[:-1])
+        self.addCleanup(end, child)
+        self.e.tidy()
+        self.assert_running({"server": server, "child": child}, set())
+        self.assertFalse(folder.exists())
+
+    def detached(self, folder, *command):
         """A process of its own session whose parent is gone, sitting in folder."""
         folder.mkdir(parents=True, exist_ok=True)
         start = (
-            "import subprocess, sys; print(subprocess.Popen(['sleep', '60'], cwd=sys.argv[1], "
+            "import subprocess, sys; print(subprocess.Popen(sys.argv[2:], cwd=sys.argv[1], "
             "start_new_session=True, stdin=-3, stdout=-3, stderr=-3).pid)"
         )
         out = subprocess.run(
-            [sys.executable, "-c", start, str(folder)],
+            [sys.executable, "-c", start, str(folder), *(command or ("sleep", "60"))],
             capture_output=True,
             text=True,
             check=True,

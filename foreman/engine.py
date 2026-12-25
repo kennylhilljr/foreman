@@ -228,7 +228,7 @@ for rows in (plain, hashed, pins, indexes, local, build, seen):
     rows.clear()
 require, closed = False, None
 walk(Path(sys.argv[1]), False)
-plain = from_index(plain)
+plain, build = from_index(plain), from_index(build)
 local = from_index(local)
 if require:
     plain, hashed = [], hashed + plain

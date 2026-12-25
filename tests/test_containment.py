@@ -725,6 +725,10 @@ class Requirements(unittest.TestCase):
         both = ["-e ./core", "-e ./app"]
         for lines in (both, both[::-1], [*both, "acme-core"]):
             self.assertEqual(self.filtered("\n".join(lines))[0], ["six", "rich"], lines)
+        with (self.dir / "app" / "pyproject.toml").open("a") as f:
+            f.write('[build-system]\nrequires = ["poetry-core", "acme-core"]\n')
+        self.filtered("\n".join(both))
+        self.assertEqual(self.rows("build.txt"), ["poetry-core"])
         self.write("requirements-core.txt", "-e ./core\n")
         self.assertEqual(self.filtered("-e ./app\n")[0], ["six", "rich"])
 
