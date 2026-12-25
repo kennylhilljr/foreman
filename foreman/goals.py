@@ -1,6 +1,7 @@
 """Goals: from a short prompt or a full spec to issues, and a final check of the finished product."""
 
 import json
+import sqlite3
 import subprocess
 
 from . import budgets, policy, prompts
@@ -10,15 +11,24 @@ from .github import GitHubError
 JOBS_PARKED = " of its jobs are parked"
 
 
+def find_repo(s, name):
+    """The one repository with this full or short name. Compared whole: _ and % are letters like any other."""
+    want = name.lower()
+    rows = s.all("SELECT * FROM repo ORDER BY id")
+    found = [r for r in rows if r["full_name"].lower() == want] or [
+        r for r in rows if r["full_name"].lower().split("/", 1)[-1] == want
+    ]
+    if not found:
+        raise ValueError(f"I do not know a repository called {name[:100]}")
+    if len(found) > 1:
+        both = ", ".join(r["full_name"] for r in found)
+        raise ValueError(f"more than one repository is called {name}: {both}")
+    return found[0]
+
+
 def create(e, repo_name, text, source, by):
     s = e.s
-    repo = s.one(
-        "SELECT * FROM repo WHERE full_name=? OR full_name LIKE ?",
-        repo_name,
-        f"%/{repo_name}",
-    )
-    if not repo:
-        raise ValueError(f"I do not know a repository called {repo_name}")
+    repo = find_repo(s, repo_name)
     gid = s.insert(
         "goal",
         repo_id=repo["id"],
@@ -96,29 +106,43 @@ def start(e, busy):
         "SELECT id FROM goal WHERE state IN ('specifying','testing','active') ORDER BY id"
     ):
         g = goal_row(s, row["id"])
+        key = f"broken:goal:{g['id']}"
         try:
             start_one(e, g, busy)
+            s.db.execute("DELETE FROM meta WHERE k=?", (key,))
         except GitHubError as x:
             if x.retry_at:
                 raise  # GitHub asked everyone to pause
             e.gh_error("goals", x)
         except (GitError, OSError, subprocess.SubprocessError) as x:
             s.event("step_error", goal=g["id"], step="goals", error=str(x)[:400])
+        except sqlite3.OperationalError:
+            raise  # the database is the problem, not this goal
+        except Exception as x:  # one broken goal must not stop the others
+            why = f"{type(x).__name__}: {x}"[:400]
+            s.event("step_error", goal=g["id"], step="goals", error=why)
+            first = int(s.meta(key) or s.now())
+            s.meta(key, first)
+            if s.now() - first > 3600:  # as start_work does for a job
+                park(e, g, why)
 
 
 def start_one(e, g, busy):
     s = e.s
     if e.working(goal_id=g["id"]):
         return
+    # A paused or disabled repository takes no planner, no new issues and no final check.
+    held = not g["enabled"] or g["paused"]
     if g["ctx"].get("to_file"):
-        file_issues(e, g)
+        if not held and e.gh_ok() and g["ctx"].get("wake", 0) <= s.now():
+            file_or_give_up(e, g)
         return
     if g["state"] == "active":
         finish_check(e, g)
         return
     if (
         busy
-        or not g["enabled"]
+        or held
         or e.live() >= e.cfg["max_workers"]
         or g["ctx"].get("wake", 0) > s.now()
     ):
@@ -248,9 +272,26 @@ def file_issues(e, g):
             continue
         mark = f"Foreman goal {g['id']}, round {g['rounds']}, part {i['key']}"
         filed[i["key"]] = file_one(e, g["full_name"], g["repo_id"], i, mark, g["id"])
-        set_ctx(s, g["id"], filed=filed)
-    link(s, g["ctx"]["to_file"], filed)
-    set_ctx(s, g["id"], to_file=None, filed=None)
+        set_ctx(s, g["id"], filed=filed, refused=None, wake=None)  # counted per issue
+    with s.tx():
+        link(s, g["ctx"]["to_file"], filed)
+        set_ctx(s, g["id"], to_file=None, filed=None, refused=None, wake=None)
+
+
+def file_or_give_up(e, g):
+    """File the plan. GitHub refusing an issue is tried five times with longer waits; an outage without limit."""
+    s = e.s
+    try:
+        file_issues(e, g)
+    except GitHubError as x:
+        if x.retry_at or not 400 <= x.status < 500:
+            raise
+        ctx = goal_row(s, g["id"])["ctx"]
+        n = ctx.get("refused", 0) + 1
+        set_ctx(s, g["id"], refused=n, wake=s.now() + 60 * 2**n)
+        if n >= 5:
+            park(e, g, f"GitHub refused an issue {n} times: {str(x)[:300]}")
+        raise
 
 
 def file_one(e, repo_name, repo_id, i, mark, goal_id):
@@ -265,7 +306,14 @@ def file_one(e, repo_name, repo_id, i, mark, goal_id):
         shown = body_for({**i, "body": policy.neutral(i["body"])}, mark)
         n = e.gh.create_issue(repo_name, title, shown, ["foreman"])
     with s.tx():
-        return add_job(s, repo_id, n, i, body, goal_id)
+        old = s.val("SELECT id FROM job WHERE repo_id=? AND issue_number=?", repo_id, n)
+        if old:
+            # A sync adopted the issue first. What its triage says must not replace the plan.
+            kill_attempts(e, "job_id", old, "the planned issue replaces this work")
+        jid = add_job(s, repo_id, n, i, body, goal_id)
+        # Held until link() has recorded what it depends on.
+        s.set_ctx(jid, held=1, pending=None)
+        return jid
 
 
 def add_job(s, repo_id, number, i, body, goal_id=None):
@@ -282,6 +330,9 @@ def add_job(s, repo_id, number, i, body, goal_id=None):
         priority=20 if goal_id else 40,
     )
     if old:
+        # A plan may raise the risk already recorded, never lower it.
+        risks = (s.val("SELECT risk FROM job WHERE id=?", old), i["risk"])
+        fields["risk"] = max(risks, key=("low", "normal", "high").index)
         s.update("job", old, **fields)
         return old
     jid = s.insert(
@@ -297,11 +348,106 @@ def add_job(s, repo_id, number, i, body, goal_id=None):
 
 
 def link(s, issues, filed):
+    """Record the dependencies and let the filed jobs start. Call it in a transaction."""
+    # A part labeled not for Foreman before it started has no job any more.
+    there = {k: j for k, j in filed.items() if s.val("SELECT 1 FROM job WHERE id=?", j)}
+    for jid in there.values():
+        s.set_ctx(jid, held=None)
     for i in issues:
         for d in i["depends_on"]:
-            s.db.execute(
-                "INSERT OR IGNORE INTO job_dep VALUES(?,?)", (filed[i["key"]], filed[d])
-            )
+            if i["key"] in there and d in there:
+                s.db.execute(
+                    "INSERT OR IGNORE INTO job_dep VALUES(?,?)",
+                    (there[i["key"]], there[d]),
+                )
+
+
+def drop_split(e, job_id, why):
+    """A split that will not finish: the parts already filed are linked as far as they can be, then parked."""
+    s = e.s
+    ctx = s.job(job_id)["ctx"]
+    parts = [s.job(j) for j in (ctx.get("split") or {}).values()]
+    if not any(p and p["ctx"].get("held") for p in parts):
+        return  # nothing was split, or every part was already let go
+    park_parts(
+        e, ctx.get("parts") or [], ctx["split"], f"the split did not finish: {why}"
+    )
+
+
+def park_parts(e, issues, filed, why):
+    """Filing ends here: the parts already filed are linked as far as they can be, then parked."""
+    s = e.s
+    with s.tx():
+        link(s, issues, filed)
+        for jid in filed.values():
+            job = s.job(jid)
+            if job and job["state"] not in ("parked", "done"):
+                kill_job(e, jid, why)
+                s.set_ctx(jid, dropped=1)  # a later split takes it up again
+
+
+def stop_filing(e, gid, why):
+    """A goal that stops while its plan is being filed will file no more of it."""
+    ctx = goal_row(e.s, gid)["ctx"]
+    if ctx.get("to_file"):
+        with e.s.tx():
+            park_parts(e, ctx["to_file"], ctx.get("filed") or {}, why)
+            set_ctx(e.s, gid, to_file=None, filed=None)
+
+
+def filing(s, job):
+    """Whether the plan or split that filed this part is still at work, so its hold must stay."""
+    if not job["ctx"].get("held"):
+        return False
+    if job["goal_id"] and goal_row(s, job["goal_id"])["ctx"].get("to_file"):
+        return True
+    return any(
+        job["id"] in (json.loads(r["ctx_json"]).get("split") or {}).values()
+        for r in s.all(
+            "SELECT ctx_json FROM job WHERE repo_id=? AND state NOT IN ('done','parked')",
+            job["repo_id"],
+        )
+    )
+
+
+def dropped(s, job_id):
+    """Whether drop_split parked this part, and nobody has taken it up since."""
+    job = s.job(job_id)
+    return bool(job and job["ctx"].get("dropped"))
+
+
+def still_named(s, job_id, parts):
+    """What an earlier split filed, without the keys that stand for other work in the new plan."""
+    titles = {i["key"]: i["title"] for i in parts}
+    return {
+        k: j
+        for k, j in (s.job(job_id)["ctx"].get("split") or {}).items()
+        if k not in titles or titles[k] == (s.job(j) or {}).get("title")
+    }
+
+
+def given_up(s, job_id):
+    """Whether this part was parked by drop_split and its issue then closed without a merge."""
+    job = s.job(job_id)
+    return (
+        dropped(s, job_id)
+        and job["state"] == "done"
+        and not job["ctx"].get("merge_sha")
+    )
+
+
+def take_up(s, job_id):
+    """A part that an earlier, unfinished split parked is wanted again."""
+    with s.tx():
+        if not dropped(s, job_id):
+            return
+        if s.job(job_id)["state"] == "done":  # merged by hand since
+            s.set_ctx(job_id, dropped=None)
+            return
+        # Its dependencies are the new plan's, which link() records.
+        s.db.execute("DELETE FROM job_dep WHERE job_id=?", (job_id,))
+        s.set_ctx(job_id, dropped=None)
+        s.move(job_id, "ready", "the issue was split again")
 
 
 def split(e, job, parts):
@@ -312,20 +458,35 @@ def split(e, job, parts):
         e.doctor(job, "bad_split", bad)
         return
     filed = dict(job["ctx"].get("split") or {})
+    # A reopened issue is split again: its new parts must not match the closed ones of the earlier round.
+    again = job["ctx"].get("round")
     for i in parts:
-        if i["key"] not in filed:
-            mark = f"Split from #{job['issue_number']}, part {i['key']}."
-            filed[i["key"]] = file_one(
-                e, job["full_name"], job["repo_id"], i, mark, job["goal_id"]
+        if i["key"] not in filed or dropped(s, filed[i["key"]]):
+            mark = f"Split from #{job['issue_number']}, part {i['key']}." + (
+                f" Round {again}." if again else ""
             )
+            # The same title finds the issue already filed. New work under an old key is filed anew.
+            where = (e, job["full_name"], job["repo_id"], i)
+            jid = file_one(*where, mark, job["goal_id"])
+            while given_up(s, jid):
+                # Taking up a closed issue would end at the next sync. Its number leads to the one filed in its place.
+                instead = f"{mark} In place of #{s.job(jid)['issue_number']}."
+                jid = file_one(*where, instead, job["goal_id"])
+            filed[i["key"]] = jid
+            take_up(s, filed[i["key"]])
             s.set_ctx(job["id"], split=filed)
-    link(s, parts, filed)
-    names = ", ".join(
-        f"#{s.val('SELECT issue_number FROM job WHERE id=?', j)}"
-        for j in filed.values()
-    )
+    # A parked part the new plan no longer names stays parked, and nothing waits for it.
+    keys = {i["key"] for i in parts}
+    filed = {k: j for k, j in filed.items() if k in keys or not dropped(s, j)}
+    with s.tx():
+        link(s, parts, filed)
+    # A part dropped before it started has no job, so no number to name.
+    numbers = [
+        s.val("SELECT issue_number FROM job WHERE id=?", j) for j in filed.values()
+    ]
+    names = ", ".join(f"#{n}" for n in numbers if n) or "parts since removed"
     s.send(
-        f"split-{job['id']}",
+        e.key(job, "split"),
         "comment",
         repo=job["full_name"],
         number=job["issue_number"],
@@ -362,6 +523,7 @@ def finish_check(e, g):
 
 
 def park(e, g, why):
+    stop_filing(e, g["id"], why)
     e.s.update("goal", g["id"], state="parked", result=why)
     e.s.event("goal_parked", goal=g["id"], why=why)
     e.s.send(
@@ -381,33 +543,46 @@ def failure(e, a, cls, why):
         park(e, g, f"{a['role']} failed {n} times: {str(why)[:300]}")
 
 
-def stop(e, gid):
+def stop(e, gid, why="stopped by the owner"):
     s = e.s
     kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
+    stop_filing(e, gid, why)  # before the jobs are parked, so their order is recorded
     for j in s.all(
         "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
     ):
         kill_job(e, j["id"], "the goal was stopped")
-    s.update("goal", gid, state="parked", result="stopped by the owner")
+    s.update("goal", gid, state="parked", result=why)
 
 
 def kill_attempts(e, column, key, why):
-    """Stop the live workers of one job or goal. The column is job_id or goal_id."""
+    """Stop the live workers of one job or goal, and drop results not yet applied. The column is job_id or goal_id."""
     from . import budgets, workers
+    from .engine import saved_pid, sweep
 
     for a in e.s.all(
         f"SELECT * FROM attempt WHERE {column}=? AND state IN ('starting','running')",
         key,
     ):
-        if workers.alive(a["pid"], e.run_dir(a["id"])):
-            workers.kill(a["pid"])
+        rd = e.run_dir(a["id"])
+        pid = a["pid"] or saved_pid(rd)
+        if workers.alive(pid, rd):
+            workers.kill(pid)
             budgets.estimate_killed(e.s, e.cfg, a)
+        sweep(pid, rd)  # a worker that just exited may have left a server running
         e.s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
+    for a in e.s.all(
+        f"SELECT id, job_id FROM attempt WHERE {column}=? AND EXISTS "
+        "(SELECT 1 FROM meta WHERE k='apply:'||attempt.id)",
+        key,
+    ):
+        e.s.db.execute("DELETE FROM meta WHERE k=?", (f"apply:{a['id']}",))
+        e.s.event("stale_result", a["job_id"], a["id"], why=why)
 
 
 def kill_job(e, job_id, why):
     s = e.s
     kill_attempts(e, "job_id", job_id, why)
     job = s.job(job_id)
-    if job["state"] not in ("parked", "done"):
+    # None: a part labeled not for Foreman before it started has no job any more.
+    if job and job["state"] not in ("parked", "done"):
         e.park(job, why)

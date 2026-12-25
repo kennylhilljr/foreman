@@ -1115,6 +1115,8 @@ class ThirdReview(Fault):
         self.assertEqual(self.job(n)["state"], "done")
         self.assertIn(why, self.calls("reviewer")[1]["prompt"])
         self.assertEqual(self.calls("doctor"), [])
+        posted = [c for c in self.gh.posted if c["body"].startswith("Review of")]
+        self.assertEqual(len(posted), 2)
 
     def test_a_new_job_never_takes_a_dropped_jobs_id(self):
         n = self.issue()

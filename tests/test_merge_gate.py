@@ -705,7 +705,10 @@ class Said(Base):
             "acceptance": ["test -n '@scope/pkg'"],
         }
         repo = self.s.val("SELECT id FROM repo")
-        goals.file_one(self.e, REPO, repo, issue, "Foreman goal 1, part x", None)
+        jid = goals.file_one(
+            self.e, REPO, repo, issue, "Foreman goal 1, part x", None
+        )
+        goals.link(self.s, [issue], {"x": jid})
         (sent,) = self.gh.issues.values()
         said = sent["title"] + "\n" + sent["body"].split("\n\nFiles:")[0]
         self.assertNotRegex(said, r"(?<![\w.])@\w|Fixes #")

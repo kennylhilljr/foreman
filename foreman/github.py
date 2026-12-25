@@ -17,7 +17,7 @@ MARKER_BRANCH, MARKER_FILE = "foreman/owner-marker", "owner.json"
 APP_ID = 5509685
 KEY_SERVICE = "openclaw-ops-assist/private-key"
 QUERY = """query($login:String!){rateLimit{remaining resetAt} user(login:$login){repositories(first:70,isFork:false,
-isArchived:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{nameWithOwner name isPrivate
+isArchived:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{databaseId nameWithOwner name isPrivate
 defaultBranchRef{name target{oid ... on Commit{statusCheckRollup{state}}}}
 issues(first:40,states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}){totalCount nodes{number title body createdAt
 author{login __typename} labels(first:15){nodes{name}}}}
@@ -119,6 +119,7 @@ class GitHub:
                 issues = self.open_issues(n["nameWithOwner"])
             out.append(
                 {
+                    "id": n.get("databaseId"),
                     "full_name": n["nameWithOwner"],
                     "private": n["isPrivate"],
                     "default_branch": ref["name"],
@@ -438,6 +439,10 @@ class GitHub:
             raise
         self.tokens[k] = (got["token"], time.time() + 3000)
         return got["token"]
+
+    def forget(self, names):
+        """These names may stand for other repositories now, and a token works only for the one it was made for."""
+        self.tokens = {k: v for k, v in self.tokens.items() if k[0] not in names}
 
     def create_pr(self, repo, branch, base, title, body):
         found = self.find_pr(repo, branch)

@@ -649,6 +649,23 @@ class Rebuild(Case):
         self.until(self.state_is(n, "done"))
         self.assertEqual(len(self.gh.merges), 1)
 
+    def test_a_rebuild_that_cannot_read_a_repository_says_so_and_keeps_nothing(self):
+        n = self.open_pr()
+        self.lose_everything()
+        real = self.e.sync_repo
+
+        def half(r):
+            real(r)
+            raise TypeError("odd value")
+
+        with mock.patch.object(self.e, "sync_repo", half):
+            out = self.command("rebuild")
+        self.assertFalse(out["ok"])
+        self.assertIn(f"{REPO} (odd value)", out["text"])
+        self.assertEqual(self.s.val("SELECT count(*) FROM job"), 0)
+        self.assertTrue(self.command("rebuild")["ok"])
+        self.assertIsNotNone(self.job(n)["pr_number"])
+
     def test_a_pull_request_by_someone_else_is_left_alone(self):
         n = self.open_pr()
         for p in self.gh.prs.values():

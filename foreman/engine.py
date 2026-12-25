@@ -1,6 +1,7 @@
 """The control loop. Code decides every transition; models only do the work inside an attempt."""
 
 import contextlib
+import functools
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import time
 from pathlib import Path
 
 from . import budgets, goals, marker, policy, prompts, rebuild, workers
-from .git import Conflict, GitError, Repo, Unreachable, remove_tree, slug
+from .git import MAIL, Conflict, GitError, Repo, Unreachable, remove_tree, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
@@ -290,6 +291,17 @@ OLD_BOT = {
 }
 
 
+def atomic(method):
+    """Everything a method writes happens together, so a crash cannot leave half of it."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kw):
+        with self.s.tx():
+            return method(self, *args, **kw)
+
+    return run
+
+
 class Engine:
     def __init__(self, store, gh, cfg, clock=time.time):
         self.s, self.gh, self.cfg, self.clock = store, gh, cfg, clock
@@ -348,6 +360,14 @@ class Engine:
                 KeyError,
                 BadMove,
             ) as e:
+                s.event(
+                    "step_error",
+                    step=step.__name__,
+                    error=f"{type(e).__name__}: {e}"[:500],
+                )
+            except sqlite3.OperationalError:
+                raise  # the database is the problem, so the round ends
+            except Exception as e:  # the later steps still run
                 s.event(
                     "step_error",
                     step=step.__name__,
@@ -412,13 +432,15 @@ class Engine:
 
     def repo(self, job):
         name = job["full_name"]
-        repo = self.repos.get(name)
-        if not repo or repo.default != job["default_branch"]:
+        repo, moved = self.repos.get(name), self.s.meta(f"refetch:{name}")
+        if not repo or moved or repo.default != job["default_branch"]:
             repo = Repo(self.cfg, self.gh, name, job["default_branch"])
             # After a rename the mirror lacks the new branch, or is missing under the new name. A fetch that fails
             # leaves nothing behind here, so the next call tries again.
-            if not repo.has(repo.default):
+            # One left by the last repository of this name has a branch, but the wrong one.
+            if moved or not repo.has(repo.default):
                 repo.fetch()
+                self.s.db.execute("DELETE FROM meta WHERE k=?", (f"refetch:{name}",))
             self.repos[name] = repo
         return repo
 
@@ -426,7 +448,18 @@ class Engine:
         return self.repo_cfg(name).get("risk") == "high"
 
     def repo_cfg(self, name):
-        return self.cfg["repos"].get(name, {})
+        return self.cfg["repos"].get(self.cfg_entry(name), {})
+
+    def cfg_entry(self, name):
+        """The name of the entry under repos in config.json that applies to a repository, or None."""
+        repos, s = self.cfg["repos"], self.s
+        # A renamed repository keeps its old entry until config.json gets one for the new name. An entry that another
+        # repository of that name left behind does not count until the owner changes it.
+        old = s.meta(f"cfg:{name}")
+        left = name in repos and s.meta(f"cfg-left:{name}") == as_text(repos[name])
+        if old in repos and (left or not repos.get(name)):
+            return old
+        return None if left else name
 
     # ---------- commands from the CLI, web page and chat ----------
 
@@ -438,8 +471,9 @@ class Engine:
     # ---------- GitHub to jobs ----------
 
     def sync(self):
+        """Returns the repositories that could not be read, as {name: error}."""
         if not self.gh_ok() or not self.due("sync", self.cfg["sync_seconds"]):
-            return
+            return {}
         snap = self.snap = self.gh.snapshot()
         s = self.s
         path = self.home / "state" / "snapshot.json"
@@ -482,14 +516,62 @@ class Engine:
             )
         )
         tmp.replace(path)
+        with s.tx():
+            # All of them first: a new repository may already have the old name of a renamed one.
+            self.renamed({r["id"]: r["full_name"] for r in snap["repos"] if r.get("id")})
+        failed = {}
         for r in snap["repos"]:
-            with s.tx():
-                self.sync_repo(r)
+            name = r["full_name"]
+            closed, error = self.sync_step(name, self.sync_repo, r)
+            # Each on its own: ending one stops its worker, which a later failure could not undo.
+            for jid in closed or ():
+                _, x = self.sync_step(name, self.issue_closed, s.job(jid))
+                error = error or x
+            self.unread(name, error)
+            if error:
+                failed[name] = error
         s.meta("last_sync", s.now())
-        s.meta("github_error", "")
+        if not any(isinstance(x, GitHubError) for x in failed.values()):
+            s.meta("github_error", "")
         self.compare(snap)
+        return failed
+
+    def sync_step(self, name, step, arg):
+        """(result, error) of one step in its own transaction, so that a failure stops nothing else."""
+        try:
+            with self.s.tx():
+                return step(arg), None
+        except sqlite3.OperationalError:
+            raise
+        except GitHubError as x:
+            if x.retry_at:
+                raise
+            self.gh_error("sync", x)
+            return None, x
+        except Exception as x:
+            why = f"{type(x).__name__}: {x}"[:500]
+            self.s.event("step_error", step="sync", repo=name, error=why)
+            return None, x
+
+    def unread(self, name, error):
+        """Tell the owner once when one repository has failed for an hour. The others keep last_sync fresh, so the
+        watcher does not see it."""
+        s, key = self.s, f"unread:{name}"
+        if not error:
+            s.db.execute("DELETE FROM meta WHERE k=?", (key,))
+            return
+        first = int(s.meta(key) or s.now())
+        s.meta(key, first)
+        if s.now() - first >= 3600:
+            why = f"{type(error).__name__}: {error}"[:300]
+            s.send(
+                f"unread-{name}-{first}",
+                "notify",
+                text=f"Reading {name} has failed for an hour, so I may miss its new, closed or labeled issues. {why}",
+            )
 
     def sync_repo(self, r):
+        """Returns the unfinished jobs whose issue was closed."""
         s = self.s
         risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
         s.db.execute(
@@ -527,10 +609,20 @@ class Engine:
             if labels & HANDS_OFF:
                 if job:
                     self.drop(job, labels & HANDS_OFF)
+                goal = s.val(
+                    "SELECT id FROM goal WHERE repo_id=? AND source=? AND state NOT IN ('done','parked')",
+                    repo["id"],
+                    f"issue:{i['number']}",
+                )
+                if goal:
+                    why = f"labeled {', '.join(sorted(labels & HANDS_OFF))} on GitHub"
+                    goals.stop(self, goal, why)
                 continue
             if i["author"] not in trusted:
                 continue
             if "build:goal" in labels:
+                if job:  # synced before the label: the planner takes it over
+                    self.drop(job, {"build:goal"})
                 goals.from_issue(self, repo, i)
                 # Keeps the old pipeline from building the goal as one issue.
                 if repo["enabled"]:
@@ -563,26 +655,174 @@ class Engine:
             )
             s.event("job_new", jid, issue=i["number"])
             self.take(jid, repo, i, r, owned)
-        if r["issue_count"] <= len(r["issues"]):
-            # Seen closed: if one of these shows up again, someone reopened it.
-            for job in s.all(
-                "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state='done'",
-                repo["id"],
-            ):
-                if job["issue_number"] not in seen:
-                    s.set_ctx(job["id"], closed=True)
-            for job in s.all(
-                "SELECT * FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state IN "
-                "('ready','waiting','parked','needs_decision')",
-                repo["id"],
-            ):
-                if job["issue_number"] not in seen:
-                    s.db.execute(
-                        "UPDATE decision SET answer='closed elsewhere', decided_by='github', answered_at=? "
-                        "WHERE job_id=? AND answer IS NULL",
-                        (s.now(), job["id"]),
+        if r["issue_count"] > len(r["issues"]):
+            return []
+        # Seen closed: if one of these shows up again, someone reopened it.
+        for job in s.all(
+            "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state='done'",
+            repo["id"],
+        ):
+            if job["issue_number"] not in seen:
+                s.set_ctx(job["id"], closed=True)
+        left = s.all(
+            "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state!='done'",
+            repo["id"],
+        )
+        return [j["id"] for j in left if j["issue_number"] not in seen]
+
+    def renamed(self, now):
+        """now is {GitHub id: name}. A renamed repository keeps its row, and so the owner's enable or disable. All of
+        them move together, since one may take the name another gives up."""
+        s, repos = self.s, self.cfg["repos"]
+        moves, said, new = [], {}, []
+        # Ids missing from this sync, by the name they had: deleted, archived or renamed out of sight.
+        missing = {
+            r["v"]: r["k"]
+            for r in s.all("SELECT k, v FROM meta WHERE k LIKE 'ghid:%'")
+            if r["k"].removeprefix("ghid:") not in {str(gid) for gid in now}
+        }
+        for gid, name in now.items():
+            old = s.meta(f"ghid:{gid}")
+            if old and old != name:
+                moves.append((old, name))
+                said[old] = f"{old} is now called {name}."
+            elif not old:
+                new.append(name)
+            elif name in missing:  # the row is this one's, so the other may not come back for it
+                s.db.execute("DELETE FROM meta WHERE k=?", (missing[name],))
+            s.meta(f"ghid:{gid}", name)
+        left = {old for old, _ in moves}
+        used = {r["full_name"] for r in s.all("SELECT full_name FROM repo")}
+        for old, name in [*moves, *((None, name) for name in new if name in missing)]:
+            row = s.val("SELECT id FROM repo WHERE full_name=?", name)
+            if row and name not in left:
+                # GitHub gave the name away, so this row's own repository is gone, or missing from this sync.
+                aside = f"{name}.gone{row}"
+                moves.append((name, aside))
+                if name in missing:
+                    s.meta(missing[name], aside)
+                if old:
+                    said[old] += (
+                        f" Another repository had that name before. Its jobs are now listed under {aside}."
                     )
-                    s.move(job["id"], "done", "the issue was closed on GitHub")
+        self.gh.forget({name for move in moves for name in move})
+        kept = {}
+        for old, _ in moves:
+            notes = [
+                (kind, r["k"].removeprefix(f"{kind}:{old}"), r["v"])
+                for kind, end in (
+                    ("off", ""),
+                    ("owned_at", ""),
+                    ("red", ""),
+                    ("unread", ""),
+                    ("dep", "#"),
+                    ("dep-skipped", "#"),
+                    ("cut", "@"),
+                )
+                for r in s.all(
+                    "SELECT k, v FROM meta WHERE k=? OR (?!='' AND substr(k,1,length(?))=?)",
+                    f"{kind}:{old}",
+                    end,
+                    *[f"{kind}:{old}{end}"] * 2,
+                )
+            ]
+            kept[old] = (notes, self.cfg_entry(old))
+            self.move_name(old, f"moving:{old}")
+            for k in (
+                f"cfg:{old}",
+                f"cfg-left:{old}",
+                *(f"{kind}:{old}{rest}" for kind, rest, _ in notes),
+            ):
+                s.db.execute("DELETE FROM meta WHERE k=?", (k,))
+        for name in new:
+            if name in kept:
+                text = (
+                    f"{name} is a new repository under a name another one had. The jobs of that one are now listed "
+                    f"under {dict(moves)[name]}. The new one starts turned off. To turn it on: foreman enable {name}"
+                )
+                if name in repos:
+                    s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                    text += (
+                        f" The settings under repos.{name} in config.json were for the other one, so they do not "
+                        "apply until you change them."
+                    )
+                s.meta(f"refetch:{name}", 1)
+                s.send(f"replaced-{name}-{s.now()}", "notify", text=text)
+        for old, name in moves:
+            notes, entry = kept[old]
+            s.meta(f"refetch:{name}", 1)
+            self.move_name(f"moving:{old}", name)
+            for kind, rest, v in notes:
+                s.meta(f"{kind}:{name}{rest}", v)
+            more = ""
+            if entry in repos and entry != name:
+                more = f" The settings under repos.{entry} in config.json still apply."
+                if name not in repos:
+                    s.meta(f"cfg:{name}", entry)
+                    more += f" They stop if you remove that entry before adding repos.{name}."
+                elif name in used:
+                    s.meta(f"cfg:{name}", entry)
+                    s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                    more += (
+                        f" Those under repos.{name} were for the repository that had the name before, so they do not "
+                        "apply until you change them."
+                    )
+                else:  # added ahead of the rename
+                    more = ""
+            elif entry != name and name in repos and name in used:
+                s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                more = (
+                    f" The settings under repos.{name} in config.json were for the repository that had the name "
+                    "before, so they do not apply until you change them."
+                )
+            if old in said:
+                s.send(f"renamed-{old}-{s.now()}", "notify", text=said[old] + more)
+
+    def move_name(self, old, new):
+        """The row of a repository, and the writes to GitHub that still wait."""
+        s = self.s
+        s.db.execute("UPDATE repo SET full_name=? WHERE full_name=?", (new, old))
+        s.db.execute(
+            "UPDATE outbox SET payload_json=json_set(payload_json,'$.repo',?) "
+            "WHERE confirmed_at IS NULL AND json_extract(payload_json,'$.repo')=?",
+            (new, old),
+        )
+
+    def issue_closed(self, job):
+        """The issue of an unfinished job was closed, so its work stops."""
+        s, jid, pr = self.s, job["id"], None
+        if job["pr_number"]:
+            try:
+                pr = self.gh.pr(job["full_name"], job["pr_number"])
+            except GitHubError as x:
+                # Gone, as when the repository was deleted and made again. It would fail at every sync.
+                if x.status != 404:
+                    raise
+        # First, whether the job's own merge closed the issue or a person did.
+        goals.kill_attempts(self, "job_id", jid, "the issue was closed on GitHub")
+        goals.drop_split(self, jid, "its issue was closed")
+        s.db.execute(
+            "UPDATE decision SET answer='closed elsewhere', decided_by='github', answered_at=? "
+            "WHERE job_id=? AND answer IS NULL",
+            (s.now(), jid),
+        )
+        s.set_ctx(jid, pending=None)
+        if pr and pr.get("merged"):
+            self.merged(job, pr.get("merge_commit_sha"))
+            return
+        s.set_ctx(jid, closed=True)
+        s.move(jid, "done", "the issue was closed on GitHub")
+        if pr and pr["state"] == "open":
+            s.send(
+                f"closed-{jid}-{job['pr_number']}",
+                "notify",
+                text=f"I stopped {short(job)} because its issue was closed. PR #{job['pr_number']} is still open.",
+            )
+
+    def key(self, job, name):
+        """An outbox key. A reopened job sends its messages again, so each round has its own."""
+        again = job["ctx"].get("round")
+        return f"{name}-{job['id']}" + (f"-{again}" if again else "")
 
     def reopened(self, job, issue):
         """An open issue whose job is finished. Start over if it was closed in between, else tell the owner."""
@@ -597,13 +837,28 @@ class Engine:
                     "Close it, or close and reopen it to have it built again.",
                 )
             return
-        # Sent messages are remembered by these keys, and the job is about to send them again. Renamed, not
-        # deleted: one still waiting to be sent has to go out.
-        for key in (f"claim-{jid}", f"pickup-{jid}", f"branch-{jid}"):
-            s.db.execute(
-                "UPDATE outbox SET idem_key=idem_key||'-'||? WHERE idem_key=?",
-                (s.now(), key),
+        # The revert check needs what the reset below forgets.
+        key = f"revert:{jid}"
+        try:
+            self.check_revert(job)
+        except (GitError, GitHubError, OSError, subprocess.SubprocessError) as x:
+            if getattr(x, "retry_at", None):
+                raise
+            # Tried again at each sync for an hour. It must not hold up the rest of the repository.
+            first = int(s.meta(key) or s.now())
+            s.meta(key, first)
+            s.event("step_error", jid, step="check_revert", error=str(x)[:400])
+            if s.now() - first < 3600:
+                return
+            s.send(
+                f"{key}-{first}",
+                "notify",
+                text=f"{short(job)} was reopened. A rule let its PR #{job['pr_number']} merge, and I could not check "
+                f"whether that was reverted: {str(x)[:200]} If it was, turn the rule off.",
             )
+        s.db.execute("DELETE FROM meta WHERE k=?", (key,))
+        goals.kill_attempts(self, "job_id", jid, "the issue was reopened")
+        self.withdraw(jid)
         note = "This issue was closed and then reopened, so the earlier work was not enough."
         s.move(jid, "ready", REOPENED)
         s.update(
@@ -619,7 +874,9 @@ class Engine:
             base_sha=None,
             acceptance_json="[]",
             files_json="[]",
-            ctx_json=json.dumps({"notes": note}),
+            ctx_json=json.dumps(
+                {"notes": note, "round": job["ctx"].get("round", 0) + 1}
+            ),
         )
         self.drop_folders(jid)
 
@@ -635,7 +892,8 @@ class Engine:
             job["id"],
             job["id"],
         )
-        if started:
+        # A part of a plan still being filed has no job_dep rows yet, but others may need it.
+        if started or s.job(job["id"])["ctx"].get("held"):
             goals.kill_job(self, job["id"], why)
         else:  # taking the label off makes a new job
             s.db.execute("DELETE FROM job WHERE id=?", (job["id"],))
@@ -674,7 +932,7 @@ class Engine:
         if waiting and job["wait_reason"] in (ASKED, BUSY):
             s.move(job["id"], "ready", "the reason to wait is gone")
         s.send(
-            f"claim-{job['id']}",
+            self.key(s.job(job["id"]), "claim"),
             "claim",
             repo=repo["full_name"],
             number=issue["number"],
@@ -911,16 +1169,22 @@ class Engine:
                 high=risk == "high",
                 cache=cache,
             )
+        # Before the process exists, so a worker found again after a crash still has its cap.
+        s.meta(f"cap:{aid}", cap or self.cfg["token_cap"].get(role, 0))
         try:
             p = workers.spawn(cmd, cwd, rd, prompt, env)
         except OSError as e:
             if provider == budgets.API:
                 budgets.release(s, aid)
-            if s.finish_attempt(aid, fence, "failed", "start", {"error": str(e)[:300]}):
-                self.failed(s.one("SELECT * FROM attempt WHERE id=?", aid), "start", e)
+            with s.tx():
+                if s.finish_attempt(
+                    aid, fence, "failed", "start", {"error": str(e)[:300]}
+                ):
+                    self.failed(
+                        s.one("SELECT * FROM attempt WHERE id=?", aid), "start", e
+                    )
             return None
         s.update("attempt", aid, pid=p.pid, log_path=str(rd))
-        s.meta(f"cap:{aid}", cap or self.cfg["token_cap"].get(role, 0))
         if job and role == "builder":
             # The session is saved once the worker reports it; one named here may never come to exist.
             if job["ctx"].get("provider") != provider:
@@ -1073,49 +1337,91 @@ class Engine:
         ):
             if not self.owns():
                 return  # lost while the last result was applied, and owns() stopped the other workers
-            st, fresh = self.read_stream(a)
-            changes = {}
-            if fresh:
-                changes = {
-                    "last_event_at": now,
-                    "input_tokens": st.input,
-                    "cached_tokens": st.cached,
-                    "output_tokens": st.output,
-                }
-            self.save_session(a, st)
-            if st.events and a["state"] == "starting":
-                changes.update(state="running", first_event_at=now)
-            if changes:
-                s.update("attempt", a["id"], **changes)
-                a.update(changes)
-            rd = self.run_dir(a["id"])
-            if not a["pid"] and (rd / "pid").exists():
-                # Foreman stopped between starting this worker and saving its pid.
-                a["pid"] = int((rd / "pid").read_text().strip() or 0) or None
-                s.update("attempt", a["id"], pid=a["pid"])
-            if not workers.alive(a["pid"], rd):
-                self.read_stream(a)
-                self.finished(a, st, rd)
-                continue
-            cap = int(s.meta(f"cap:{a['id']}") or 0)
-            quiet = now - (a["last_event_at"] or a["started_at"])
-            if (
-                a["state"] == "starting"
-                and now - a["started_at"] > self.cfg["start_timeout"]
-            ):
-                self.stop(a, "start", "no event within the start limit")
-            elif a["state"] == "running" and quiet > self.cfg["silence_timeout"]:
-                self.stop(a, "silent", f"no event for {quiet} s")
-            elif now > a["lease_until"]:
-                self.stop(a, "timeout", "ran past its time limit")
-            elif over := self.too_big(a):
-                self.stop(a, "memory", *over)
-            elif cap and st.input + st.output > cap:
-                self.stop(
-                    a,
-                    "budget",
-                    f"used {st.input + st.output:,} tokens, over its cap of {cap:,}",
+            try:
+                self.watch(a, now)
+            except sqlite3.OperationalError:
+                raise
+            except (GitHubError, GitError, OSError, subprocess.SubprocessError) as e:
+                # Passing trouble: looked at again next tick, and the other workers are still watched.
+                s.event(
+                    "step_error",
+                    a["job_id"],
+                    a["id"],
+                    step="watch",
+                    error=str(e)[:400],
                 )
+            except Exception as e:
+                self.give_up(a, e)
+
+    def watch(self, a, now):
+        s = self.s
+        st, fresh = self.read_stream(a)
+        changes = {}
+        if fresh:
+            changes = {
+                "last_event_at": now,
+                "input_tokens": st.input,
+                "cached_tokens": st.cached,
+                "output_tokens": st.output,
+            }
+        self.save_session(a, st)
+        if st.events and a["state"] == "starting":
+            changes.update(state="running", first_event_at=now)
+        if changes:
+            s.update("attempt", a["id"], **changes)
+            a.update(changes)
+        rd = self.run_dir(a["id"])
+        if not a["pid"] and (pid := saved_pid(rd)):
+            # Foreman stopped between starting this worker and saving its pid.
+            a["pid"] = pid
+            s.update("attempt", a["id"], pid=pid)
+        if not workers.alive(a["pid"], rd):
+            self.read_stream(a)
+            self.finished(a, st, rd)
+            return
+        cap = int(s.meta(f"cap:{a['id']}") or 0)
+        quiet = now - (a["last_event_at"] or a["started_at"])
+        if (
+            a["state"] == "starting"
+            and now - a["started_at"] > self.cfg["start_timeout"]
+        ):
+            self.stop(a, "start", "no event within the start limit")
+        elif a["state"] == "running" and quiet > self.cfg["silence_timeout"]:
+            self.stop(a, "silent", f"no event for {quiet} s")
+        elif now > a["lease_until"]:
+            self.stop(a, "timeout", "ran past its time limit")
+        elif over := self.too_big(a):
+            self.stop(a, "memory", *over)
+        elif cap and st.input + st.output > cap:
+            self.stop(
+                a,
+                "budget",
+                f"used {st.input + st.output:,} tokens, over its cap of {cap:,}",
+            )
+
+    def give_up(self, a, error):
+        """A bug or a value nothing can use: this attempt's job or goal stops, and the rest carry on."""
+        s = self.s
+        why = f"the {a['role']} result could not be used: {type(error).__name__}: {error}"[
+            :500
+        ]
+        s.event("step_error", a["job_id"], a["id"], step="watch", error=why)
+        live = a["pid"] and workers.alive(a["pid"], self.run_dir(a["id"]))
+        if live:
+            workers.kill(a["pid"])
+        with s.tx():
+            if live:
+                budgets.estimate_killed(s, self.cfg, a)
+            if not s.finish_attempt(a["id"], a["fence"], "failed", "unknown"):
+                return
+            if a["role"] == "canary":  # else the next one starts at once
+                budgets.open_breaker(s, a["provider"], s.now() + 1800, why)
+            elif a["goal_id"]:
+                goals.park(self, goals.goal_row(s, a["goal_id"]), why)
+            elif a["job_id"]:
+                job = s.job(a["job_id"])
+                if job["state"] not in ("done", "parked"):
+                    self.park(job, why)
 
     def too_big(self, a):
         """(why, process ids) if a worker has to stop for the memory it and its children hold, or None."""
@@ -1138,9 +1444,10 @@ class Engine:
         for pid in pids:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
-        budgets.estimate_killed(self.s, self.cfg, a)
-        if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
-            self.failed(a, cls, why)
+        with self.s.tx():
+            budgets.estimate_killed(self.s, self.cfg, a)
+            if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
+                self.failed(a, cls, why)
 
     def finished(self, a, st, rd):
         code_file = rd / "exit"
@@ -1155,9 +1462,10 @@ class Engine:
             output_tokens=st.output,
         )
         if not code_file.exists():
-            budgets.estimate_killed(s, self.cfg, {**a, "input_tokens": st.input})
-            if s.finish_attempt(a["id"], a["fence"], "lost", "lost"):
-                self.failed(a, "lost", "the process disappeared")
+            with s.tx():
+                budgets.estimate_killed(s, self.cfg, {**a, "input_tokens": st.input})
+                if s.finish_attempt(a["id"], a["fence"], "lost", "lost"):
+                    self.failed(a, "lost", "the process disappeared")
             return
         code = int(code_file.read_text().strip() or 1)
         err = (
@@ -1207,11 +1515,17 @@ class Engine:
         """Act on a finished worker's result, all or nothing. Outside writes in here are safe to repeat."""
         s = self.s
         a = s.one("SELECT * FROM attempt WHERE id=?", aid)
+        owner = "goal" if a["goal_id"] else "job"
+        if a[f"{owner}_id"] and not s.val(
+            f"SELECT enabled FROM repo JOIN {owner} ON repo.id=repo_id WHERE {owner}.id=?",
+            a[f"{owner}_id"],
+        ):
+            return  # disabled: nothing is pushed or filed until it is enabled again
         try:
             with s.tx():
                 s.db.execute("DELETE FROM meta WHERE k=?", (f"apply:{aid}",))
                 self.succeeded(a, json.loads(a["result_json"]))
-        except sqlite3.Error:
+        except sqlite3.OperationalError:
             raise
         except Exception as e:
             refused = isinstance(e, GitHubError) and (
@@ -1281,19 +1595,26 @@ class Engine:
 
     def on_triage(self, job, a, r):
         s = self.s
+        # A new plan replaces a half-filed split. A split takes up again the parts it still names.
+        goals.drop_split(self, job["id"], "triage made a new plan")
         if r["action"] == "build" and r["acceptance"]:
             s.update(
                 "job",
                 job["id"],
                 acceptance_json=json.dumps(r["acceptance"]),
                 files_json=json.dumps(r["files"]),
-                # A planner may have marked the job high already; triage can raise that, not lower it.
-                risk="high" if job["risk"] == "high" else r["risk"],
+                # A worker may raise the risk already recorded, never lower it.
+                risk=max(job["risk"], r["risk"], key=("low", "normal", "high").index),
             )
             s.set_ctx(job["id"], plan=r["plan"])
         elif r["action"] == "split" and r["split"]:
             # Filed outside this transaction, one issue at a time, so a restart cannot file one twice.
-            s.set_ctx(job["id"], pending="split", parts=r["split"])
+            s.set_ctx(
+                job["id"],
+                pending="split",
+                parts=r["split"],
+                split=goals.still_named(s, job["id"], r["split"]),
+            )
         elif r["action"] == "close":
             self.ask(
                 job,
@@ -1489,8 +1810,50 @@ class Engine:
         )
         self.publish(s.job(job["id"]), sha)
 
+    def on_earlier_push(self, repo, branch, sha):
+        """A push that was never recorded may be on the branch already. Go on top of it, so no force is needed.
+        None when it holds work from the default branch that sha lacks: replacing it would undo that work."""
+        repo.fetch()
+        if not repo.has(f"refs/heads/{branch}"):
+            return sha
+        tip = repo.rev(f"refs/heads/{branch}")
+        if repo.contains(tip, sha):
+            return sha
+        if repo.m("log", "-1", "--format=%ce", tip).strip() != MAIL:
+            return sha  # someone else's commit: the push is refused
+        tree = repo.m("rev-parse", f"{sha}^{{tree}}").strip()
+        if (
+            repo.contains(sha, tip)
+            and tree == repo.m("rev-parse", f"{tip}^{{tree}}").strip()
+        ):
+            return tip
+        for base in repo.m("merge-base", "--all", repo.default, tip).split():
+            if not repo.contains(base, sha):
+                return None
+        return repo.m(
+            "commit-tree", tree, "-p", sha, "-p", tip, "-m", "Replace an earlier try"
+        ).strip()
+
+    def redo_on(self, job, tip):
+        """Nothing is pushed. The branch's commit becomes the job's, and the builder makes its change again on it."""
+        s = self.s
+        s.set_ctx(job["id"], head=tip, verified=None, pushing=None, merge_parent=None)
+        s.update("job", job["id"], head_sha=tip)
+        s.event("redo_on_branch", job["id"], sha=tip)
+        self.fix(
+            s.job(job["id"]),
+            "Your change was not pushed: the work branch already holds newer work from the default branch. Your "
+            "folder now starts from the branch as it is. Make your change again there, keeping what is in it.",
+            count=False,
+        )
+
     def publish(self, job, sha):
         s, repo = self.s, self.repo(job)
+        new = self.on_earlier_push(repo, job["branch"], sha)
+        if new is None:
+            self.redo_on(job, repo.rev(f"refs/heads/{job['branch']}"))
+            return
+        sha = new
         self.hold()
         repo.push(sha, job["branch"])
         s.set_ctx(job["id"], head=sha, verified=None, ci_since=s.now())
@@ -1616,7 +1979,8 @@ class Engine:
             for f in r["findings"]
         ]
         s.send(
-            f"review-{job['id']}-{ctx['head']}",
+            # A disputed commit is reviewed twice, and both verdicts are posted.
+            f"review-{job['id']}-{ctx['head']}-{a['id']}",
             "comment",
             repo=job["full_name"],
             number=job["pr_number"],
@@ -1688,6 +2052,7 @@ class Engine:
         if r["action"] == "park":
             self.park(job, r["diagnosis"])
         elif r["action"] == "retry":
+            self.withdraw(job["id"])  # a question the decider was to answer
             s.set_ctx(job["id"], feedback=r["advice"])
         else:
             self.restart(
@@ -1808,12 +2173,15 @@ class Engine:
             (self.s.now(), job_id),
         )
 
+    @atomic
     def park(self, job, why):
         s = self.s
         s.set_ctx(job["id"], pending=None)
         self.withdraw(job["id"])
+        goals.drop_split(self, job["id"], "the job it was split from stopped")
         if job["ctx"].get("revert"):
             s.send(
+                # state_since differs each time it parks, so a second stop is told too.
                 f"revert-parked-{job['id']}-{job['state_since']}",
                 "notify",
                 urgent=True,
@@ -1821,6 +2189,7 @@ class Engine:
             )
         s.move(job["id"], "parked", why[:500])
 
+    @atomic
     def fix(self, job, feedback, count=True, drop=False, why=None):
         """Send the job back to its builder. After the last round, one fresh builder on the other provider.
         why is the reason shown to people, where the first line of the feedback does not say it."""
@@ -1846,6 +2215,7 @@ class Engine:
             return
         s.move(job["id"], "fixing", why[:200])
 
+    @atomic
     def restart(self, job, advice, switch=False, from_base=False):
         s = self.s
         old = job["ctx"].get("provider")
@@ -1875,6 +2245,7 @@ class Engine:
 
     # ---------- questions ----------
 
+    @atomic
     def to_owner(self, job, did, question):
         s = self.s
         s.set_ctx(job["id"], pending=None)
@@ -1883,6 +2254,7 @@ class Engine:
         s.move(job["id"], "needs_decision", question[:300])
         s.send(f"question-{did}", "question", decision=did)
 
+    @atomic
     def ask(
         self,
         job,
@@ -2058,6 +2430,10 @@ class Engine:
                 self.hold()
                 self.gh.merge(repo["full_name"], int(n), sha, pr["title"])
                 return
+            if pr.get("merged") and pr["head"]["sha"] == sha:
+                # An earlier try merged it and the reply was lost.
+                s.event("dependency_merged", repo=repo["full_name"], pr=int(n))
+                return
             if pr["state"] == "open":
                 # Forget that it was asked, so it gets a new question once CI passes.
                 s.db.execute(
@@ -2144,6 +2520,12 @@ class Engine:
                 BadMove,
             ) as e:
                 s.event("step_error", job["id"], step="advance", error=str(e)[:400])
+            except sqlite3.OperationalError:
+                raise
+            except Exception as e:  # this job stops, and the others move on
+                why = f"could not move on: {type(e).__name__}: {e}"[:500]
+                s.event("step_error", job["id"], step="advance", error=why)
+                self.park(s.job(job["id"]), why)
         self.watch_main()
         self.dependency_prs()
 
@@ -2446,7 +2828,7 @@ class Engine:
             rule=job["ctx"].get("rule_id"),
         )
         s.send(
-            f"branch-{job['id']}",
+            self.key(job, "branch"),
             "delete_branch",
             repo=job["full_name"],
             branch=job["branch"],
@@ -2542,6 +2924,7 @@ class Engine:
             return None
         said = repo.m(
             "log",
+            "--first-parent",  # the second parent may be an earlier try that was replaced
             "--no-merges",
             "--reverse",
             "--format=%b",
@@ -2664,7 +3047,10 @@ class Engine:
                 s.event("step_error", j["id"], step="watch_reverts", error=str(e)[:400])
 
     def check_revert(self, job):
-        s, repo = self.s, self.repo(job)
+        s, ctx = self.s, job["ctx"]
+        if not rules_of(job) or not ctx.get("merge_sha") or ctx.get("reverted"):
+            return
+        repo = self.repo(job)  # may fetch, so only once there is something to check
         repo.fetch()
         if not repo.reverted(job["ctx"]["merge_sha"], job["pr_number"]):
             return
@@ -2965,18 +3351,14 @@ class Engine:
             self.beat()
             self.hold()
             job = s.job(r["id"])
+            if job["state"] not in order:
+                continue  # an earlier job in this round parked it
             try:
                 why = self.try_start(job, busy)
                 s.db.execute("DELETE FROM meta WHERE k=?", (f"broken:{job['id']}",))
-            except (
-                GitHubError,
-                GitError,
-                OSError,
-                subprocess.SubprocessError,
-                ValueError,
-                KeyError,
-                BadMove,
-            ) as e:
+            except sqlite3.OperationalError:
+                raise
+            except Exception as e:
                 outage = isinstance(e, (OSError, Unreachable))
                 if isinstance(e, GitHubError):
                     if e.retry_at:
@@ -3016,6 +3398,8 @@ class Engine:
 
     def blocked(self, job, busy):
         s = self.s
+        if job["ctx"].get("held"):
+            return "the rest of the plan is still being filed"
         if self.spike and job["state"] == "ready" and not job["ctx"].get("revert"):
             return self.spike
         if job["paused"] and job["state"] == "ready" and job["priority"] > 1:
@@ -3232,7 +3616,7 @@ class Engine:
             if job["state"] == "ready":
                 s.move(job["id"], "building", "a worker is free")
                 s.send(
-                    f"pickup-{job['id']}",
+                    self.key(job, "pickup"),
                     "pickup",
                     repo=name,
                     number=job["issue_number"],
@@ -3409,6 +3793,10 @@ class Engine:
             self.launch("canary", p["name"], prompt, cwd)
 
 
+def as_text(entry):
+    return json.dumps(entry, sort_keys=True)
+
+
 def setup_steps(work):
     """(commands to run online, commands to run offline) that install what a checkout's lock files name."""
     online, offline = [], []
@@ -3423,6 +3811,12 @@ def setup_steps(work):
         online += [PIP_ONLINE]
         offline += [PIP_OFFLINE]
     return online, offline
+
+
+def saved_pid(run_dir):
+    """The pid the worker's wrapper wrote, for one whose row never got it."""
+    path = run_dir / "pid"
+    return int(path.read_text().strip() or 0) or None if path.exists() else None
 
 
 def sweep(pid, run_dir):

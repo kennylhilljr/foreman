@@ -62,6 +62,7 @@ class FakeGitHub:
             [],
             [],
         )
+        self.closed = {}  # as issues, for those a search still finds
         self.renamed = {}  # repo -> a default branch renamed since the last snapshot
         self.checks = {}  # sha -> (state, bad)
         self.default_ci = "success"
@@ -253,13 +254,14 @@ class FakeGitHub:
         return n
 
     def find_issue(self, repo, title, mark):
-        for (r, n), i in self.issues.items():
+        for (r, n), i in (self.issues | self.closed).items():
             if r == repo and i["title"] == title and i["body"].endswith("\n" + mark):
                 return n
         return None
 
     def close_issue(self, repo, number):
-        self.issues.pop((repo, number), None)
+        if issue := self.issues.pop((repo, number), None):
+            self.closed[(repo, number)] = issue
 
     def delete_branch(self, repo, branch):
         self.deleted.append(branch)
@@ -277,6 +279,9 @@ class FakeGitHub:
 
     def token(self, repo, **perms):
         return "not-a-real-token"
+
+    def forget(self, names):
+        self.forgotten = names
 
     def remote(self, repo):
         return str(self.repos[repo])
