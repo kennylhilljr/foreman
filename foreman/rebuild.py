@@ -39,7 +39,10 @@ def run(e):
         if not remove_tree(e.home / "cache" / name):
             s.event("stuck_folder", folder=f"cache/{name}")
     e.poll_at.pop("sync", None)
-    e.sync()
+    if failed := e.sync():
+        # Raised, so that nothing half read stays and the command can run again.
+        why = "; ".join(f"{name} ({str(x)[:200]})" for name, x in failed.items())
+        raise ValueError(f"nothing was rebuilt, because reading failed for {why}")
     # Nothing in the database says how far these had come, and planning one again would file its issues twice.
     planned = s.all(
         "SELECT goal.id, source, full_name FROM goal JOIN repo ON repo.id=repo_id "

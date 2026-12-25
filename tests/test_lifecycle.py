@@ -103,13 +103,18 @@ class Retry(Case):
     def test_a_pushed_branch_with_no_pull_request_can_be_pushed_again(self):
         n = self.gh.issue(REPO, "Change one to two")
         self.enable()
-        self.plan("builder", BUILD, {"files": {"src/a.txt": "three\n"}})
+        self.e.cfg["co_author"] = "Owner <1+owner@users.noreply.github.com>"
+        three = {"files": {"src/a.txt": "three\n"}, "result": {"summary": "Second try"}}
+        self.plan("builder", {**BUILD, "result": {"summary": "First try"}}, three)
         self.gh.fail["create_pr"] = [GitHubError("no", 422) for _ in range(5)]
         self.until(self.state_is(n, "parked"))
         self.command("retry", job=self.job(n)["id"])
         self.until(self.state_is(n, "done", "parked"))
         self.assertEqual(self.job(n)["state"], "done", self.job(n)["wait_reason"])
         self.assertEqual(self.gh.show(REPO, "src/a.txt"), "three")
+        text = git("--git-dir", self.gh.repos[REPO], "log", "-1", "--format=%B", "main")
+        self.assertIn("Second try", text)
+        self.assertNotIn("First try", text)
 
     def test_a_question_left_for_the_decider_is_withdrawn(self):
         n = self.gh.issue(REPO, "Ask")
@@ -492,6 +497,29 @@ class Settled(Case):
         self.assertEqual(self.job(n)["state"], "done")
         self.assertIsNotNone(self.job(new))
 
+    def test_a_pull_request_that_cannot_be_read_holds_up_only_its_own_job(self):
+        first, second = (self.gh.issue(REPO, t) for t in ("One", "Two"))
+        self.enable()
+        for number, n in enumerate((first, second), 11):
+            self.s.update("job", self.job(n)["id"], pr_number=number)
+            del self.gh.issues[(REPO, n)]
+        new = self.gh.issue(REPO, "Three")
+
+        def pr(repo, number):
+            if number == 12:
+                raise GitHubError("bad gateway", 502)
+            return {"state": "closed"}
+
+        with mock.patch.object(self.gh, "pr", pr):
+            self.sync_again()
+        self.assertEqual(self.job(first)["state"], "done")
+        self.assertEqual(self.job(second)["state"], "ready")
+        self.assertIsNotNone(self.job(new))
+        self.assertTrue(self.s.meta(f"unread:{REPO}"))
+        with mock.patch.object(self.gh, "pr", return_value={"state": "closed"}):
+            self.sync_again()
+        self.assertEqual(self.job(second)["state"], "done")
+
     def test_a_codex_run_stopped_by_a_bug_is_counted(self):
         n = self.gh.issue(REPO, "Fix it")
         self.enable()
@@ -761,7 +789,7 @@ class ManyRepositories(Case):
         def sync_repo(r):
             if r["full_name"] == REPO:
                 raise broken
-            real(r)
+            return real(r)
 
         said = "SELECT count(*) FROM outbox WHERE idem_key LIKE 'unread-%'"
         with mock.patch.object(self.e, "sync_repo", sync_repo):

@@ -460,8 +460,9 @@ class Engine:
     # ---------- GitHub to jobs ----------
 
     def sync(self):
+        """Returns the repositories that could not be read, as {name: error}."""
         if not self.gh_ok() or not self.due("sync", self.cfg["sync_seconds"]):
-            return
+            return {}
         snap = self.snap = self.gh.snapshot()
         s = self.s
         path = self.home / "state" / "snapshot.json"
@@ -507,32 +508,39 @@ class Engine:
         with s.tx():
             # All of them first: a new repository may already have the old name of a renamed one.
             self.renamed({r["id"]: r["full_name"] for r in snap["repos"] if r.get("id")})
-        failed = False
+        failed = {}
         for r in snap["repos"]:
-            error = None
-            try:
-                with s.tx():
-                    self.sync_repo(r)
-            except sqlite3.OperationalError:
-                raise
-            except GitHubError as x:
-                if x.retry_at:
-                    raise
-                failed, error = True, x
-                self.gh_error("sync", x)
-            except Exception as x:  # one repository must not stop the others
-                error = x
-                s.event(
-                    "step_error",
-                    step="sync",
-                    repo=r["full_name"],
-                    error=f"{type(x).__name__}: {x}"[:500],
-                )
-            self.unread(r["full_name"], error)
+            name = r["full_name"]
+            closed, error = self.sync_step(name, self.sync_repo, r)
+            # Each on its own: ending one stops its worker, which a later failure could not undo.
+            for jid in closed or ():
+                _, x = self.sync_step(name, self.issue_closed, s.job(jid))
+                error = error or x
+            self.unread(name, error)
+            if error:
+                failed[name] = error
         s.meta("last_sync", s.now())
-        if not failed:
+        if not any(isinstance(x, GitHubError) for x in failed.values()):
             s.meta("github_error", "")
         self.compare(snap)
+        return failed
+
+    def sync_step(self, name, step, arg):
+        """(result, error) of one step in its own transaction, so that a failure stops nothing else."""
+        try:
+            with self.s.tx():
+                return step(arg), None
+        except sqlite3.OperationalError:
+            raise
+        except GitHubError as x:
+            if x.retry_at:
+                raise
+            self.gh_error("sync", x)
+            return None, x
+        except Exception as x:
+            why = f"{type(x).__name__}: {x}"[:500]
+            self.s.event("step_error", step="sync", repo=name, error=why)
+            return None, x
 
     def unread(self, name, error):
         """Tell the owner once when one repository has failed for an hour. The others keep last_sync fresh, so the
@@ -548,10 +556,11 @@ class Engine:
             s.send(
                 f"unread-{name}-{first}",
                 "notify",
-                text=f"Reading {name} has failed for an hour, so I miss its new, closed and labeled issues. {why}",
+                text=f"Reading {name} has failed for an hour, so I may miss its new, closed or labeled issues. {why}",
             )
 
     def sync_repo(self, r):
+        """Returns the unfinished jobs whose issue was closed."""
         s = self.s
         risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
         s.db.execute(
@@ -635,20 +644,20 @@ class Engine:
             )
             s.event("job_new", jid, issue=i["number"])
             self.take(jid, repo, i, r, owned)
-        if r["issue_count"] <= len(r["issues"]):
-            # Seen closed: if one of these shows up again, someone reopened it.
-            for job in s.all(
-                "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state='done'",
-                repo["id"],
-            ):
-                if job["issue_number"] not in seen:
-                    s.set_ctx(job["id"], closed=True)
-            for job in s.all(
-                "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state!='done'",
-                repo["id"],
-            ):
-                if job["issue_number"] not in seen:
-                    self.issue_closed(s.job(job["id"]))
+        if r["issue_count"] > len(r["issues"]):
+            return []
+        # Seen closed: if one of these shows up again, someone reopened it.
+        for job in s.all(
+            "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state='done'",
+            repo["id"],
+        ):
+            if job["issue_number"] not in seen:
+                s.set_ctx(job["id"], closed=True)
+        left = s.all(
+            "SELECT id, issue_number FROM job WHERE repo_id=? AND issue_number IS NOT NULL AND state!='done'",
+            repo["id"],
+        )
+        return [j["id"] for j in left if j["issue_number"] not in seen]
 
     def renamed(self, now):
         """now is {GitHub id: name}. A renamed repository keeps its row, and so the owner's enable or disable. All of
@@ -2833,6 +2842,7 @@ class Engine:
             return None
         said = repo.m(
             "log",
+            "--first-parent",  # the second parent may be an earlier try that was replaced
             "--no-merges",
             "--reverse",
             "--format=%b",
