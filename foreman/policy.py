@@ -175,6 +175,11 @@ def neutral(text):
     return re.sub(r"(?<![\w/.])@(?=[A-Za-z0-9])", "@\u2060", text)
 
 
+def readable(text):
+    """Text read back from GitHub without the word joiners neutral() put in: nobody sees them, and code breaks."""
+    return text and text.replace("@\u2060", "@")
+
+
 def leaked_secret(text):
     return next((label for label, rx in SECRET if rx.search(text or "")), None)
 

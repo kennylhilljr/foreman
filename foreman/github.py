@@ -175,9 +175,11 @@ class GitHub:
         fine = ("success", "neutral", "skipped", "pending", None)
         cut_short = ("cancelled", "stale")
         # The workflow runs that already show a failed or cancelled job of their own, by that job's name.
-        shown = {"failed": set(), "cut": set()}
+        shown, going = {"failed": set(), "cut": set()}, set()
         for _, s, u in states:
             m = re.search(r"/actions/runs/(\d+)", u or "")
+            if m and s in ("pending", None):
+                going.add(m[1])
             if m and s not in fine:
                 shown["cut" if s in cut_short else "failed"].add(m[1])
         # A workflow that is queued or held back has no check run yet, so the runs are read too.
@@ -199,7 +201,10 @@ class GitHub:
                 if w["conclusion"] in cut_short:
                     told = told | shown["cut"]
                 if str(w.get("id")) not in told:
-                    states.append((w["name"], w["conclusion"], w.get("html_url")))
+                    # It ended between the two reads, so which of its jobs failed is known at the next one.
+                    late = str(w.get("id")) in going
+                    how = "pending" if late else w["conclusion"]
+                    states.append((w["name"], how, w.get("html_url")))
         if not states:
             return "none", []
         bad = [(n, u) for n, s, u in states if s not in fine + cut_short]

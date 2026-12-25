@@ -328,8 +328,8 @@ class Engine:
                 "job",
                 repo_id=repo["id"],
                 issue_number=i["number"],
-                title=i["title"],
-                body=i["body"],
+                title=policy.readable(i["title"]),
+                body=policy.readable(i["body"]),
                 risk="normal",
                 state="ready",
                 state_since=s.now(),
@@ -3154,7 +3154,7 @@ def as_written(job, issue):
     return {
         k: job[k]
         if policy.neutral(job[k]).strip() == policy.neutral(issue[k] or "").strip()
-        else issue[k]
+        else policy.readable(issue[k])
         for k in ("title", "body")
     }
 

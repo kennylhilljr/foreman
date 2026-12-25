@@ -354,6 +354,12 @@ class Checks(unittest.TestCase):
             other = {**run, "name": "Lint", "id": 6}
             _, bad = self.read([job], workflows=[run, other])
             self.assertEqual([n for n, _ in bad], ["test", "Lint"])
+        # A job still going at the first read has its own result at the next one.
+        late = {"name": "test", "status": "in_progress", "conclusion": None}
+        late["details_url"] = f"{base}/5/job/7"
+        for conclusion in ("failure", "cancelled"):
+            run = {**self.done(conclusion), "name": "PR checks", "id": 5}
+            self.assertEqual(self.read([late], workflows=[run]), ("pending", []))
         # A job cut short does not hide that its workflow failed.
         cut = {**self.done("cancelled"), "details_url": f"{base}/5/job/7"}
         failed = {**self.done("failure"), "id": 5}
@@ -712,6 +718,18 @@ class Said(Base):
         for written in (issue["title"], issue["body"], issue["acceptance"][0]):
             self.assertIn(written, prompt)
         self.assertNotIn("\u2060", prompt)
+
+    def test_an_issue_read_after_the_database_was_lost_has_no_invisible_characters(self):
+        self.enable()
+        title, body = "Add @scope/pkg", "Use `@dataclass`."
+        n = self.gh.issue(REPO, policy.neutral(title), policy.neutral(body))
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+        self.assertEqual((self.job(n)["title"], self.job(n)["body"]), (title, body))
+        self.gh.issues[(REPO, n)]["body"] = policy.neutral(body + " Ask @bob.")
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+        self.assertEqual(self.job(n)["body"], body + " Ask @bob.")
 
     def test_the_recorded_reason_says_which_check_failed(self):
         n = self.issue()
