@@ -75,6 +75,16 @@ class Checkouts(Case):
         with self.assertRaisesRegex(GitError, "submodule 'lib'"):
             repo.collect(work, [head], "plain files")
 
+    def test_a_merge_may_bring_in_a_submodule_from_the_default_branch(self):
+        repo, head = self.repo()
+        inner = self.with_submodule()
+        main, work = repo.fetch(), self.tmp / "work"
+        prepared = repo.conflicted(head, main)[0]
+        repo.checkout(work, prepared, "foreman/1-x")
+        (work / "src/a.txt").write_text("two\n")
+        sha = repo.collect(work, [head, main], "merge", base=prepared)
+        self.assertIn(f"160000 commit {inner}\tlib", repo.m("ls-tree", sha))
+
     def test_work_committed_inside_a_submodule_folder_is_not_dropped(self):
         self.with_submodule()
         repo, head = self.repo()
@@ -650,6 +660,28 @@ class Requirements(unittest.TestCase):
         self.assertEqual(rows, ["six==1.16.0", "pytest>=8", "rich"])
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
+
+    def test_private_package_names_are_not_asked_of_the_public_index(self):
+        self.write("pyproject.toml", '[build-system]\nrequires = ["corp-build"]\n')
+        rest = "corp>=1\ncorp-b==1 --hash=sha256:ab\n-e .\n"
+        for option in (
+            "-i https://${TOKEN}@host/simple",
+            "-ihttps://host/simple",
+            '--index-url "https://host/simple"',
+            "--index-url=http://host/simple",
+            "--index http://host/simple",
+            "--no-index\n--find-links ./wheels",
+        ):
+            self.write("base.txt", option)
+            for line in (option, "-r base.txt"):
+                rows, said = self.filtered(f"{line}\n{rest}")
+                self.assertEqual(rows, [], line)
+                self.assertEqual(self.rows("hashed.txt") + self.rows("build.txt"), [])
+                self.assertRegex(said, "(?m)^foreman setup: -.* in requirements.txt")
+                self.assertNotIn("host", said)
+        # pip itself asks the public index next to these.
+        rows, _ = self.filtered("--find-links ./wheels\nsix\n")
+        self.assertEqual(rows, ["six"])
 
     def test_a_local_project_that_another_needs_is_not_asked_of_the_index(self):
         for name, rest in (

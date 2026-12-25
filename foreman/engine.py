@@ -52,10 +52,13 @@ ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".spli
 HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
 LOCAL = re.compile(r"([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
 # pip also takes the long option cut short.
+# These say where packages must not come from. Without them pip would ask pypi.org for the names of private ones.
+SOURCE = re.compile(r"-i|--(?:i|py|no-i)[a-z-]*")
 EDITABLE = re.compile(r"(?:-e|--ed(?:itable|itabl|itab|ita|it|i)?(?=[= ]))[= ]*")
 plain, hashed, pins, indexes, local, build = [], [], [], [], [], []
 seen = set()
 require = False
+closed = None  # the option that keeps this file off the online install
 projects = {}  # local projects by name, each with the function that adds the extras asked for
 BROKEN = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 
@@ -145,7 +148,7 @@ def project(folder, extras, where):
 
 
 def walk(path, constraint):
-    global require
+    global require, closed
     if (path, constraint) in seen or not path.is_file():
         return
     seen.add((path, constraint))
@@ -172,6 +175,8 @@ def walk(path, constraint):
         else:
             # Never the whole line: an address can hold a password.
             what = re.split(r"[= ]", line)[0] if line.startswith("-") else "a requirement naming a file or address"
+            if source := SOURCE.match(line):
+                closed = what = source[0]
             print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)
             edit = EDITABLE.match(line)
             # Without the options after it, and the quotes pip would take off as a shell does.
@@ -206,7 +211,7 @@ for path in sorted(Path().glob("requirements*.txt")):
         walk(path, False)
 for rows in (plain, hashed, pins, indexes, local, build, seen):
     rows.clear()
-require = False
+require, closed = False, None
 walk(Path(sys.argv[1]), False)
 plain = from_index(plain)
 local = from_index(local)
@@ -215,6 +220,10 @@ if require:
 # After the above: a project's own dependencies carry no hashes.
 plain += [dep for dep in dict.fromkeys(local) if dep not in plain]
 build = list(dict.fromkeys(build))
+if closed:
+    plain, hashed, build = [], [], []
+    why = f"{closed} in {sys.argv[1]} cannot be used as it is written"
+    print(f"foreman setup: {why}, so nothing from that file is installed online", file=sys.stderr)
 for name, rows in (("build", build), ("wheels", plain), ("hashed", hashed), ("constraints", pins)):
     head = indexes if rows and name != "constraints" else []
     Path(sys.argv[2], name + ".txt").write_text("".join(row + "\n" for row in head + rows))
