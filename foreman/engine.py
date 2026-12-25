@@ -270,6 +270,8 @@ class Engine:
             main_ci=r["main_ci"],
             synced_at=s.now(),
         )
+        if r["main_ci"] == "success":
+            s.db.execute("DELETE FROM meta WHERE k=?", (f"red:{r['full_name']}",))
         # When Foreman first read this repository as its own, for the handoff from the old pipelines.
         key, owned = f"owned_at:{r['full_name']}", None
         if repo["enabled"]:
@@ -818,6 +820,7 @@ class Engine:
         for pid in pids:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
+        budgets.estimate_killed(self.s, self.cfg, a)
         if self.s.finish_attempt(a["id"], a["fence"], "killed", cls, {"why": why}):
             self.failed(a, cls, why)
 
@@ -834,6 +837,7 @@ class Engine:
             output_tokens=st.output,
         )
         if not code_file.exists():
+            budgets.estimate_killed(s, self.cfg, {**a, "input_tokens": st.input})
             if s.finish_attempt(a["id"], a["fence"], "lost", "lost"):
                 self.failed(a, "lost", "the process disappeared")
             return
@@ -869,7 +873,8 @@ class Engine:
             else:
                 self.failed(a, cls, st.failed or err[-600:], st.limit_until)
         self.streams.pop(a["id"], None)
-        if state == "succeeded" and self.gh_ok():
+        # A canary's result touches only its provider, so a GitHub pause does not hold it.
+        if state == "succeeded" and (self.gh_ok() or a["role"] == "canary"):
             self.apply(a["id"])
 
     def apply_pending(self):
@@ -1351,8 +1356,14 @@ class Engine:
                     "the model provider had an error",
                     wake_at=now + BACKOFF[n - 1],
                 )
-            else:
+            elif f"tripped:{p}" not in tries:
+                s.set_ctx(job["id"], tries={**tries, f"tripped:{p}": 1})
                 budgets.open_breaker(s, p, now + 1800, "repeated provider errors")
+            # This job tripped the breaker before, a canary has passed since, and it still fails: it is the job.
+            elif a["role"] == "doctor":
+                self.park(job, f"{cls}: {str(why)[:300]}")
+            else:
+                self.doctor(job, cls, str(why)[:3000])
         elif (
             cls in ("start", "lost", "silent", "timeout", "memory", "bad_output")
             and tries[cls] < 2
@@ -1408,7 +1419,7 @@ class Engine:
         self.withdraw(job["id"])
         if job["ctx"].get("revert"):
             s.send(
-                f"revert-parked-{job['id']}",
+                f"revert-parked-{job['id']}-{job['state_since']}",
                 "notify",
                 urgent=True,
                 text=f"The revert in {job['full_name']} stopped, so merges there stay paused: {why[:300]}",
@@ -1745,6 +1756,7 @@ class Engine:
             main_state, main_bad = self.gh.ci(name, repo.rev(repo.default))
             names = {n for n, _ in bad}
             if main_state == "failure" and names <= {n for n, _ in main_bad}:
+                self.red_main(name, {n for n, _ in main_bad})
                 s.move(
                     job["id"],
                     "waiting",
@@ -1776,6 +1788,22 @@ class Engine:
                 "tests and CI passed"
                 if state == "success"
                 else "tests passed; the repository has no CI",
+            )
+
+    def red_main(self, name, checks):
+        """Tell the owner once when jobs have waited hours behind the same red default branch."""
+        s, now, key = self.s, self.s.now(), f"red:{name}"
+        first, last, before = json.loads(s.meta(key) or "[0, 0, []]")
+        # Jobs look hourly, so a longer quiet means a new spell. So do other failing checks.
+        if now - last > 7200 or not checks & set(before):
+            first = now
+        s.meta(key, json.dumps([first, now, sorted(checks)]))
+        if now - first >= 14400:
+            s.send(
+                f"red-main-{name}-{first}",
+                "notify",
+                text=f"{name}: the default branch has failed {', '.join(sorted(checks))[:200]} for "
+                f"{(now - first) // 3600} hours, and jobs there are waiting for it.",
             )
 
     def no_ci(self, job):
@@ -2138,6 +2166,9 @@ class Engine:
                         pr=p["number"],
                         error=str(e)[:200],
                     )
+                    if e.retry_at:
+                        self.gh_error("deps", e)
+                        return
 
     def dependency_pr(self, repo, p, key):
         """Merge one update, ask about it, or leave it open. The key is set only once that has happened."""
@@ -2212,6 +2243,8 @@ class Engine:
             why = s.meta(f"why:{j['id']}") or "no reason recorded"
             s.event("late", j["id"], state=j["state"], limit=limit, why=why)
             job = s.job(j["id"])
+            # Waiting for a CI system to run cut-short checks is not the job's fault, however long it takes.
+            cut = s.meta(f"cut:{job['full_name']}@{job['ctx'].get('head')}")
             if j["state"] == "ready":
                 s.send(
                     f"late-{j['id']}-{j['state_since']}",
@@ -2222,14 +2255,33 @@ class Engine:
                 j["state"] in ("verifying", "merging")
                 and not job["ctx"].get("pending")
                 and not self.working(job["id"])
-                # Waiting for GitHub to run cut-short CI is not the job's fault, however long it takes.
-                and not s.meta(f"cut:{job['full_name']}@{job['ctx'].get('head')}")
+                and not cut
             ):
                 self.doctor(
                     job,
                     "late",
                     f"{j['state']} took more than {limit // 60} minutes. {why}",
                 )
+            # The owner knows of a pause, and cut_short tells of the other.
+            elif j["state"] != "ready" and not cut and not s.meta("paused"):
+                # No doctor for this one, so the owner hears of it, once a day.
+                reason = job["wait_reason"] or why
+                if self.working(job["id"]):  # then wait_reason is only how it got here
+                    reason = "a worker is still running"
+                    if ended := s.val(
+                        "SELECT error_class FROM attempt WHERE job_id=? AND ended_at>=? AND error_class IS NOT NULL "
+                        "ORDER BY id DESC LIMIT 1",
+                        job["id"],
+                        j["state_since"],
+                    ):
+                        reason += f", and the one before it failed ({ended})"
+                s.send(
+                    f"late-{j['id']}-{j['state']}-{now // budgets.DAY}",
+                    "notify",
+                    text=f"{short(job)} has been {j['state']} for {(now - j['state_since']) // 3600} hours: "
+                    f"{reason}",
+                )
+        self.revert_left_paused()
         for d in s.all(
             "SELECT * FROM decision WHERE answer IS NULL AND decided_by IS NULL"
         ):
@@ -2240,6 +2292,23 @@ class Engine:
             n = 0 if age < 14400 else 1 + (age - 14400) // 86400
             if n:
                 s.send(f"question-{d['id']}-again-{n}", "question", decision=d["id"])
+
+    def revert_left_paused(self):
+        """A revert job can end without merging anything, and only its merge lifts the pause by itself."""
+        for j in self.s.all(
+            "SELECT job.id, full_name FROM job JOIN repo ON repo.id=repo_id WHERE state='done' AND paused=? "
+            "AND json_extract(ctx_json,'$.revert') IS NOT NULL AND json_extract(ctx_json,'$.merge_sha') IS NULL "
+            # Only a revert of this break: an older one says nothing about it.
+            "AND state_since>=(SELECT coalesce(max(asked_at),0) FROM decision "
+            "WHERE category='main_broken' AND decision.repo_id=repo.id)",
+            BROKE,
+        ):
+            self.s.send(
+                f"revert-closed-{j['id']}",
+                "notify",
+                text=f"The revert job for {j['full_name']} ended without merging anything, so merges there stay "
+                f"paused. Once its default branch is good, run: foreman resume {j['full_name'].split('/')[1]}",
+            )
 
     # ---------- starting work ----------
 
@@ -2738,8 +2807,8 @@ class Engine:
         s = self.s
         for p in s.all("SELECT name FROM provider WHERE breaker='half_open'"):
             if budgets.live(s, p["name"]) or s.val(
-                "SELECT 1 FROM attempt WHERE role='canary' AND provider=? AND state IN "
-                "('starting','running')",
+                "SELECT 1 FROM attempt a WHERE role='canary' AND provider=? AND (state IN ('starting','running') "
+                "OR EXISTS (SELECT 1 FROM meta WHERE k='apply:'||a.id))",
                 p["name"],
             ):
                 continue

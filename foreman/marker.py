@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 
-from . import outbox, workers
+from . import budgets, outbox, workers
 from .github import GitHubError
 
 # Seconds between reads, how long an earlier answer counts while GitHub cannot be reached, and how long a Mac that
@@ -94,10 +94,13 @@ def check(e):
         if not broken and noted(e, "marker") == me and s.now() - at < TRUST:
             e.unsure = True  # enough to keep workers alive, not to push, merge or start one
             return True
+        if broken:
+            note(e, "marker_other", "")  # nobody is known to be at work
         stand_by(e, f"the owner marker could not be checked: {x}")
         return False
     if holder != me:
         note(e, "marker", "")
+        note(e, "marker_other", 1)
         stand_by(e, "another Mac holds the owner marker")
         return False
     if noted(e, "marker") != me:
@@ -109,6 +112,7 @@ def check(e):
     note(e, "marker", me)
     note(e, "marker_at", s.now())
     note(e, "standby", "")
+    note(e, "marker_other", "")
     e.leaving = ""
     return True
 
@@ -130,6 +134,7 @@ def leave(e):
         rd = e.run_dir(a["id"])
         if rd.exists() and workers.alive(a["pid"], rd):
             workers.kill(a["pid"])
+            budgets.estimate_killed(s, e.cfg, a)
         # Ended here, so it does not count later as a failure of its provider.
         s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
     if not noted(e, "standby"):
@@ -154,7 +159,7 @@ def take(e):
     e.poll_at.pop("marker", None)
     return (
         "This Mac now holds the owner marker. It starts work in about three minutes, which gives the other Mac "
-        "time to notice and stop. This Mac does not know what the other one did. If the other Mac's latest backup "
-        "is not restored here, do that now, or work that already has a pull request is built again. The steps are "
-        "in the README under Back up and restore."
+        "time to notice and stop. If you stopped the other Mac and then copied its database here, nothing more is "
+        "needed. Only if that Mac is gone, restore its latest backup now, or work that already has a pull request "
+        "is built again. The steps are in the README under Move to a Mac Studio."
     )

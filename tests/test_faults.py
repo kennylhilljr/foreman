@@ -344,6 +344,8 @@ class Providers(Fault):
         self.assertEqual(opened[0]["until"], reset)
 
     def test_both_out_waits_with_a_time_then_a_canary_reopens(self):
+        # From midnight UTC, because a wait also ends when a new day of token caps begins.
+        self.clock.t += 86400 - self.clock.t % 86400
         n = self.issue()
         first = int(self.clock.t) + 3000
         self.plan("builder", {"limit": first}, {"limit": first + 3000}, BUILD)
@@ -979,7 +981,7 @@ class ThirdReview(Fault):
         self.enable()
         bad = self.command("goal", repo="demo", text=None)
         self.assertFalse(bad["ok"])
-        self.assertNotIn("picked this up", bad["text"])
+        self.assertNotIn("not answered yet", bad["text"])
         self.assertTrue(self.command("pause")["ok"])
         self.assertEqual(list((self.home / "inbox").glob("*.json")), [])
 
@@ -995,7 +997,7 @@ class ThirdReview(Fault):
             self.patched(git_fails),
         ):
             self.assertFalse(reply["ok"])
-            self.assertNotIn("picked this up", reply["text"])
+            self.assertNotIn("not answered yet", reply["text"])
         with self.assertRaises(sqlite3.OperationalError):
             self.patched(locked)
         self.assertEqual(len(list((self.home / "inbox").glob("*.json"))), 1)
@@ -1139,6 +1141,7 @@ class ThirdReview(Fault):
         workers.kill(a["pid"], grace=1)
         if rebooted:
             os.utime(self.e.run_dir(a["id"]) / "pid", (1000, 1000))
+            (self.e.run_dir(a["id"]) / "boot").write_text("an earlier boot")
         self.s.update("attempt", a["id"], pid=p.pid)
         self.e.tick()
         self.assertNotEqual(self.attempt(a)["state"], "running")

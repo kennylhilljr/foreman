@@ -382,7 +382,7 @@ def stop(e, gid):
 
 def kill_attempts(e, column, key, why):
     """Stop the live workers of one job or goal. The column is job_id or goal_id."""
-    from . import workers
+    from . import budgets, workers
 
     for a in e.s.all(
         f"SELECT * FROM attempt WHERE {column}=? AND state IN ('starting','running')",
@@ -390,6 +390,7 @@ def kill_attempts(e, column, key, why):
     ):
         if workers.alive(a["pid"], e.run_dir(a["id"])):
             workers.kill(a["pid"])
+            budgets.estimate_killed(e.s, e.cfg, a)
         e.s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
 
 
