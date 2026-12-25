@@ -166,7 +166,6 @@ class SameChange(Base):
         repo.fetch()
         self.assertTrue(repo.has_ci())
 
-
     def test_a_commit_whose_ci_results_are_gone_is_not_merged(self):
         self.gh.commit(REPO, {".github/workflows/ci.yml": "on: pull_request\n"})
         n = self.issue()
@@ -205,7 +204,6 @@ class AlwaysAsk(Base):
         self.pass_deps()
         self.assertEqual(self.gh.merges, [])
         self.assertEqual(self.question()["category"], "dependency")
-
 
     def test_a_rule_for_one_category_does_not_lift_an_ask_rule_for_another(self):
         jobs = [self.issue(), self.issue()]
@@ -360,10 +358,24 @@ class Checks(unittest.TestCase):
         for conclusion in ("failure", "cancelled"):
             run = {**self.done(conclusion), "name": "PR checks", "id": 5}
             self.assertEqual(self.read([late], workflows=[run]), ("pending", []))
-        # A job cut short does not hide that its workflow failed.
-        cut = {**self.done("cancelled"), "details_url": f"{base}/5/job/7"}
-        failed = {**self.done("failure"), "id": 5}
-        self.assertEqual(self.ci([cut], workflows=[failed]), "failure")
+
+    def test_a_run_that_found_no_runner_did_not_fail(self):
+        # GitHub cancels a job that no runner took, and calls its whole run a failure.
+        base = "https://github.com/me/demo/actions/runs"
+        cut = {**self.done("cancelled"), "name": "macos"}
+        cut["details_url"] = f"{base}/5/job/7"
+        fine = {**self.done("success"), "details_url": f"{base}/5/job/8"}
+        run = {**self.done("failure"), "name": "CI", "id": 5}
+        got, bad = self.read([fine, cut], workflows=[run])
+        self.assertEqual((got, [n for n, _ in bad]), ("cancelled", ["macos"]))
+        # A job of that run that did fail still counts, and so does another run that failed.
+        broke = {**self.done("failure"), "details_url": f"{base}/5/job/9"}
+        self.assertEqual(self.ci([cut, broke], workflows=[run]), "failure")
+        other = {**run, "id": 6}
+        self.assertEqual(self.ci([cut], workflows=[run, other]), "failure")
+        for conclusion in ("startup_failure", "timed_out"):
+            ended = {**run, "conclusion": conclusion}
+            self.assertEqual(self.ci([cut], workflows=[ended]), "failure", conclusion)
 
     def test_a_run_with_no_job_is_run_again_whole(self):
         gh = github.GitHub.__new__(github.GitHub)
@@ -705,9 +717,7 @@ class Said(Base):
             "acceptance": ["test -n '@scope/pkg'"],
         }
         repo = self.s.val("SELECT id FROM repo")
-        jid = goals.file_one(
-            self.e, REPO, repo, issue, "Foreman goal 1, part x", None
-        )
+        jid = goals.file_one(self.e, REPO, repo, issue, "Foreman goal 1, part x", None)
         goals.link(self.s, [issue], {"x": jid})
         (sent,) = self.gh.issues.values()
         said = sent["title"] + "\n" + sent["body"].split("\n\nFiles:")[0]
@@ -722,7 +732,9 @@ class Said(Base):
             self.assertIn(written, prompt)
         self.assertNotIn("\u2060", prompt)
 
-    def test_an_issue_read_after_the_database_was_lost_has_no_invisible_characters(self):
+    def test_an_issue_read_after_the_database_was_lost_has_no_invisible_characters(
+        self,
+    ):
         self.enable()
         title, body = "Add @scope/pkg", "Use `@dataclass`."
         n = self.gh.issue(REPO, policy.neutral(title), policy.neutral(body))
