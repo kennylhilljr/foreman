@@ -51,7 +51,7 @@ def profile(work, own, cache, network, ports=PRIVATE_PORTS):
     return (
         f"(version 1)(allow default){net}(deny file-write*)"
         f'(allow file-write* {mine} (subpath "/private/var/folders") (subpath "/private/tmp")'
-        ' (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/ttys"))'
+        ' (literal "/dev/null") (literal "/dev/ptmx") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/ttys"))'
         f'(deny file-read* (subpath "{home}"))(allow file-read* (literal "{home}") {reads} {mine})'
         f'(allow file-read-metadata (subpath "{home}"))'
         f'(deny file-write* (subpath "{work}/.git"))'
@@ -121,6 +121,8 @@ def main():
         PLAYWRIGHT_BROWSERS_PATH=str(real / "Library/Caches/ms-playwright"),
         PYENV_ROOT=str(real / ".pyenv"),
         RUSTUP_HOME=str(real / ".rustup"),
+        # A Rust build takes every core otherwise, on a Mac somebody is using.
+        CARGO_BUILD_JOBS=str(max(1, (os.cpu_count() or 4) // 2)),
         TMPDIR=str(own),
         **cache_env(cache),
         # The environment outranks a checkout's .npmrc, which could otherwise name a script of its own as git.

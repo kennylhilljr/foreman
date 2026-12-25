@@ -552,6 +552,17 @@ class Safety(Fault):
             self.assertIn("--only-binary :all:", step)
         self.assertIn("--offline", UV_OFFLINE[0])
 
+    def test_rust_packages_are_fetched_for_each_lock_file(self):
+        work = self.tmp / "rust"
+        for where in ("src-tauri", "node_modules/x"):
+            (work / where).mkdir(parents=True)
+            (work / where / "Cargo.lock").write_text("")
+        (step,), offline = setup_steps(work)
+        self.assertEqual(offline, [])
+        self.assertIn('--manifest-path "$at"/src-tauri/Cargo.toml', step)
+        # Outside the checkout, where no setting of the repository can name a program to run.
+        self.assertIn('cd "$TMPDIR" && cargo fetch --locked', step)
+
 
 class Questions(Fault):
     def migration(self, name="1"):

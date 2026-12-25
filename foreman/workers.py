@@ -94,6 +94,7 @@ def cache_env(cache):
         "npm_config_devdir": str(Path(cache) / "node-gyp"),
         "PIP_CACHE_DIR": str(Path(cache) / "pip"),
         "UV_CACHE_DIR": str(Path(cache) / "uv"),
+        "CARGO_HOME": str(Path(cache) / "cargo"),
     }
 
 
@@ -248,6 +249,10 @@ def clean_env(cfg, extra=None):
     )
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(PATH=cfg["path"], GIT_TERMINAL_PROMPT="0", CI="1", NO_COLOR="1")
+    # rustup keeps cargo here, and a service's PATH does not include it.
+    cargo = Path.home() / ".cargo" / "bin"
+    if cargo.is_dir():
+        env["PATH"] += f":{cargo}"
     # The owner's git config is out of reach inside the sandboxes.
     env.update(
         GIT_CONFIG_GLOBAL="/dev/null",
