@@ -446,9 +446,19 @@ class Engine:
         return self.repo_cfg(name).get("risk") == "high"
 
     def repo_cfg(self, name):
-        repos = self.cfg["repos"]
-        # A renamed repository keeps its old entry until config.json has one under the new name.
-        return repos.get(name) or repos.get(self.s.meta(f"cfg:{name}"), {})
+        return self.cfg["repos"].get(self.cfg_entry(name), {})
+
+    def cfg_entry(self, name):
+        """The name of the entry under repos in config.json that applies to a repository."""
+        repos, s = self.cfg["repos"], self.s
+        # A renamed repository keeps its old entry until config.json gets one for the new name. An entry that another
+        # repository of that name left behind does not count until the owner changes it.
+        old = s.meta(f"cfg:{name}")
+        if old in repos and (
+            not repos.get(name) or s.meta(f"cfg-left:{name}") == as_text(repos[name])
+        ):
+            return old
+        return name
 
     # ---------- commands from the CLI, web page and chat ----------
 
@@ -671,6 +681,7 @@ class Engine:
                 said[old] = f"{old} is now called {name}."
             s.meta(f"ghid:{gid}", name)
         left = {old for old, _ in moves}
+        used = {r["full_name"] for r in s.all("SELECT full_name FROM repo")}
         for old, name in list(moves):
             row = s.val("SELECT id FROM repo WHERE full_name=?", name)
             if row and name not in left:
@@ -703,11 +714,15 @@ class Engine:
                     *[f"{kind}:{old}{end}"] * 2,
                 )
             ]
-            kept[old] = (notes, old if old in repos else s.meta(f"cfg:{old}"))
+            kept[old] = (notes, self.cfg_entry(old))
             s.db.execute(
                 "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{old}", old)
             )
-            for k in [f"cfg:{old}", *(f"{kind}:{old}{rest}" for kind, rest, _ in notes)]:
+            for k in (
+                f"cfg:{old}",
+                f"cfg-left:{old}",
+                *(f"{kind}:{old}{rest}" for kind, rest, _ in notes),
+            ):
                 s.db.execute("DELETE FROM meta WHERE k=?", (k,))
         for old, name in moves:
             notes, entry = kept[old]
@@ -716,15 +731,23 @@ class Engine:
             )
             for kind, rest, v in notes:
                 s.meta(f"{kind}:{name}{rest}", v)
-            if old not in said:
-                continue
-            if entry in repos and name not in repos:
-                s.meta(f"cfg:{name}", entry)
-                said[old] += (
-                    f" The settings under repos.{entry} in config.json still apply. They stop if you remove that "
-                    f"entry before adding repos.{name}."
-                )
-            s.send(f"renamed-{old}-{s.now()}", "notify", text=said[old])
+            more = ""
+            if entry in repos and entry != name:
+                more = f" The settings under repos.{entry} in config.json still apply."
+                if name not in repos:
+                    s.meta(f"cfg:{name}", entry)
+                    more += f" They stop if you remove that entry before adding repos.{name}."
+                elif name in used:
+                    s.meta(f"cfg:{name}", entry)
+                    s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                    more += (
+                        f" Those under repos.{name} were for the repository that had the name before, so they do not "
+                        "apply until you change them."
+                    )
+                else:  # added ahead of the rename
+                    more = ""
+            if old in said:
+                s.send(f"renamed-{old}-{s.now()}", "notify", text=said[old] + more)
 
     def issue_closed(self, job):
         """The issue of an unfinished job was closed, so its work stops."""
@@ -776,7 +799,25 @@ class Engine:
                 )
             return
         # The revert check needs what the reset below forgets.
-        self.check_revert(job)
+        key = f"revert:{jid}"
+        try:
+            self.check_revert(job)
+        except (GitError, GitHubError, OSError, subprocess.SubprocessError) as x:
+            if getattr(x, "retry_at", None):
+                raise
+            # Tried again at each sync for an hour. It must not hold up the rest of the repository.
+            first = int(s.meta(key) or s.now())
+            s.meta(key, first)
+            s.event("step_error", jid, step="check_revert", error=str(x)[:400])
+            if s.now() - first < 3600:
+                return
+            s.send(
+                f"{key}-{first}",
+                "notify",
+                text=f"{short(job)} was reopened. A rule let its PR #{job['pr_number']} merge, and I could not check "
+                f"whether that was reverted: {str(x)[:200]} If it was, turn the rule off.",
+            )
+        s.db.execute("DELETE FROM meta WHERE k=?", (key,))
         goals.kill_attempts(self, "job_id", jid, "the issue was reopened")
         self.withdraw(jid)
         note = "This issue was closed and then reopened, so the earlier work was not enough."
@@ -1334,7 +1375,9 @@ class Engine:
                 budgets.estimate_killed(s, self.cfg, a)
             if not s.finish_attempt(a["id"], a["fence"], "failed", "unknown"):
                 return
-            if a["goal_id"]:
+            if a["role"] == "canary":  # else the next one starts at once
+                budgets.open_breaker(s, a["provider"], s.now() + 1800, why)
+            elif a["goal_id"]:
                 goals.park(self, goals.goal_row(s, a["goal_id"]), why)
             elif a["job_id"]:
                 job = s.job(a["job_id"])
@@ -3709,6 +3752,10 @@ class Engine:
             cwd = self.home / "work" / "canary"
             cwd.mkdir(parents=True, exist_ok=True)
             self.launch("canary", p["name"], prompt, cwd)
+
+
+def as_text(entry):
+    return json.dumps(entry, sort_keys=True)
 
 
 def setup_steps(work):

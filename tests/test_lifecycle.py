@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from foreman import goals, workers
+from foreman.git import GitError
 from foreman.github import GitHubError
 
 from .harness import BUILD, REPO, Case, git
@@ -181,6 +182,32 @@ class Commands(Case):
         self.assertIsNotNone(self.s.meta("off:me/renamed"))
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
+
+    def test_settings_follow_a_repository_onto_a_name_with_an_entry(self):
+        self.gh.add_repo("me/b", {"README.md": "x"})
+        repos = self.e.cfg["repos"]
+        self.addCleanup(repos.update, dict(repos))
+        repos.update({"me/b": {"risk": "high"}, REPO: {"checks": ["true"]}})
+        self.e.sync()
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+            self.e.renamed({7: "me/b", 8: REPO})
+        self.assertTrue(self.e.high_risk(REPO))
+        self.assertEqual(self.e.repo_cfg("me/b"), {"checks": ["true"]})
+        said = self.s.val("SELECT payload_json FROM outbox WHERE idem_key LIKE 'renamed-me/b-%'")
+        self.assertIn("do not apply until you change them", said)
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+            self.assertTrue(self.e.high_risk("me/b"))
+            self.assertEqual(self.e.repo_cfg(REPO), {"checks": ["true"]})
+            self.e.renamed({7: "me/b", 8: REPO})
+        self.assertTrue(self.e.high_risk(REPO))
+        repos[REPO] = {"checks": ["true"], "risk": "low"}  # the owner's word on it
+        self.assertFalse(self.e.high_risk(REPO))
+        repos["me/ahead"] = {"risk": "high"}  # added before the rename
+        with self.s.tx():
+            self.e.renamed({7: "me/ahead"})
+        self.assertTrue(self.e.high_risk("me/ahead"))
 
     def test_a_rename_keeps_what_was_settled_for_each_pull_request(self):
         self.gh.add_repo("me/demo2", {"README.md": "x"})
@@ -519,6 +546,33 @@ class Settled(Case):
         with mock.patch.object(self.gh, "pr", return_value={"state": "closed"}):
             self.sync_again()
         self.assertEqual(self.job(second)["state"], "done")
+
+    def test_a_revert_check_that_fails_holds_up_only_its_own_job(self):
+        n = self.gh.issue(REPO, "Fix it")
+        self.enable()
+        jid = self.job(n)["id"]
+        self.s.move(jid, "done", "closed")
+        self.s.set_ctx(jid, closed=True)
+        new = self.gh.issue(REPO, "Fix that")
+        with mock.patch.object(self.e, "check_revert", side_effect=GitError("no")):
+            self.sync_again()
+            self.assertEqual(self.job(n)["state"], "done")
+            self.assertIsNotNone(self.job(new))
+            self.clock.t += 3600
+            self.sync_again()
+        self.assertEqual(self.job(n)["state"], "ready")
+        said = "SELECT count(*) FROM outbox WHERE idem_key LIKE 'revert:%'"
+        self.assertEqual(self.s.val(said), 1)
+
+    def test_a_canary_with_an_odd_answer_is_not_started_again_at_once(self):
+        self.s.db.execute("UPDATE provider SET breaker='half_open' WHERE name='codex'")
+        aid, _ = self.s.start_attempt("canary", "codex", "m", "h", 60)
+        self.e.give_up(
+            self.s.one("SELECT * FROM attempt WHERE id=?", aid), TypeError("odd")
+        )
+        self.assertEqual(
+            self.s.val("SELECT breaker FROM provider WHERE name='codex'"), "open"
+        )
 
     def test_a_codex_run_stopped_by_a_bug_is_counted(self):
         n = self.gh.issue(REPO, "Fix it")
