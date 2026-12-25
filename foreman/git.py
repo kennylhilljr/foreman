@@ -2,6 +2,7 @@
 .git folder, so hooks or config a worker leaves behind can't run with a token."""
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
@@ -292,12 +293,36 @@ class Repo:
         return out[:limit] + "\n[diff cut here; read the files for the rest]\n"
 
     def patch_id(self, base, head):
+        """A digest of the change itself, byte for byte. Only where the hunks sit and the ids of whole files are left
+        out, because merging the default branch moves both without touching the change. Read from a file, since text
+        output would hide line ending and encoding changes. git patch-id is not used: it ignores whitespace."""
+        with tempfile.TemporaryDirectory(dir=self.dir.parent) as tmp:
+            out = Path(tmp) / "diff"
+            self.m(
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--binary",
+                f"--output={out}",
+                f"{base}...{head}",
+            )
+            data = out.read_bytes()
+        data = re.sub(rb"(?m)^index [0-9a-f]+\.\.[0-9a-f]+.*\n", b"", data)
+        data = re.sub(rb"(?m)^@@ [^\n]*\n", b"@@\n", data)
+        return hashlib.sha256(data).hexdigest()
+
+    def binary(self, base, head):
+        """Changed files that a diff shows only as "Binary files differ"."""
         out = self.m(
-            "patch-id",
-            "--stable",
-            data=self.m("diff", "--no-ext-diff", "--no-textconv", f"{base}...{head}"),
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--diff-filter=d",
+            "-z",
+            f"{base}...{head}",
         )
-        return out.split()[0] if out.split() else ""
+        return [p.split("\t", 2)[2] for p in out.split("\0") if p.startswith("-\t-\t")]
 
     def contains(self, ancestor, head):
         return (
@@ -329,11 +354,20 @@ class Repo:
     def conflicted(self, head, main):
         """(commit, files, notes): main merged into head with the conflict markers left in, for a builder to resolve.
         The commit is never pushed. The same two commits always give the same one."""
-        r = self.m("merge-tree", "--write-tree", "--name-only", head, main, check=False)
+        # -z gives the names as they are; without it git quotes unusual ones and they match no file.
+        r = self.m(
+            "merge-tree", "--write-tree", "--name-only", "-z", head, main, check=False
+        )
         if r.returncode not in (0, 1):
             raise GitError(r.stderr[:300])
-        listing, _, notes = r.stdout.partition("\n\n")
-        tree, *files = listing.splitlines()
+        listing, _, rest = r.stdout.partition("\0\0")
+        tree, *files = listing.rstrip("\0").split("\0")
+        # Each note is: how many paths, those paths, its kind, its text.
+        fields, said, i = rest.split("\0"), [], 0
+        while i < len(fields) and fields[i].isdigit():
+            i += int(fields[i]) + 3
+            said.append(fields[i - 1])
+        notes = "".join(said)
         date = self.m("log", "-1", "--format=%ct", main).strip()
         when = {
             "GIT_AUTHOR_DATE": f"@{date} +0000",
@@ -361,12 +395,13 @@ class Repo:
         r = self.m(
             "ls-tree",
             "-r",
+            "-z",
             "--name-only",
             self.default,
             ".github/workflows",
             check=False,
         )
-        for f in r.stdout.splitlines():
+        for f in r.stdout.split("\0"):
             if f.endswith((".yml", ".yaml")) and re.search(
                 r"pull_request\b", self.m("show", f"{self.default}:{f}")
             ):

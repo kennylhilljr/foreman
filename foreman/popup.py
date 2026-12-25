@@ -41,10 +41,12 @@ def main():
         choices += [o + NEXT for o in q["options"]]
         prompt += f"\n\nNext time: {q['rule'][:400]}"
     pick = script(
-        "set q to item 1 of argv\nset c to items 2 thru -1 of argv\n"
-        'set r to choose from list c with title "Foreman" with prompt q default items {item 1 of c}\n'
+        "set q to item 1 of argv\nset d to item 2 of argv\nset c to items 3 thru -1 of argv\n"
+        'if d is "" then\nset d to {}\nelse\nset d to {d}\nend if\n'
+        'set r to choose from list c with title "Foreman" with prompt q default items d\n'
         'if r is false then return ""\nreturn item 1 of r',
         prompt,
+        q.get("recommended") or "",  # with none, Return must not pick an option
         *choices,
     )
     if pick is None:
