@@ -44,7 +44,10 @@ PIP_FILTER = r"""
 import re, sys
 from pathlib import Path
 
-PLAIN = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[^@/\\:;]*)?(;[^@/\\]*)?", re.A)
+# Only what a version and a marker are written with. A "$" above all: pip puts a variable's value in place of ${NAME}.
+PLAIN = re.compile(
+    r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[\w.*+!,<>=~\s-]*)?(;[\w.*+!,<>=~\s'\"()-]*)?", re.A
+)
 ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
 HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
 LOCAL = re.compile(r"([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
@@ -157,7 +160,7 @@ def walk(path, constraint):
             else:
                 why = "a remote file" if "://" in more[2] else "a missing file"
                 print(f"left out of the online install: {path.name} line {number}: {more[1]} ({why})", file=sys.stderr)
-        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://\S+$", line):
+        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://[^\s$]+$", line):
             indexes.append(line)
         elif line == "--require-hashes":
             require = True
@@ -724,8 +727,13 @@ class Engine:
                 if key not in self.stuck:
                     found[d] = key
         running = {d.name for d in found if d.parent == self.home / "work"}
-        if running:
-            self.kill_orphans(running.__contains__)
+        try:
+            if running:
+                self.kill_orphans(running.__contains__)
+        except (OSError, subprocess.SubprocessError) as e:
+            # Not known who is in them, so they stay for a later tick.
+            self.s.event("step_error", step="remove", error=f"{type(e).__name__}: {e}")
+            found = {d: k for d, k in found.items() if d.name not in running}
         for d, key in found.items():
             if not remove_tree(d):
                 self.stuck.add(key)
@@ -736,7 +744,9 @@ class Engine:
                 )
 
     def kill_orphans(self, doomed):
-        """Kill the detached processes in the folders under work whose name doomed() accepts."""
+        """Kill the detached processes in the folders under work whose name doomed() accepts.
+
+        Raises when they cannot be looked up: the caller must not go on as if there were none."""
         dead = {}
         # Again after a kill: what a detached server had started is an orphan only once the server is gone.
         for _ in range(3):

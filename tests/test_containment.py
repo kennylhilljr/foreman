@@ -312,6 +312,44 @@ class Jobs(Case):
         self.assertEqual(seen, [(True, True)])
         self.assertFalse((work / "old").exists())
 
+    def test_a_folder_stays_while_nobody_can_say_what_runs_in_it(self):
+        jid = self.done_job()
+        work, cache = self.e.work_dir(jid), self.e.job_cache(jid)
+        for folder in (work, cache):
+            folder.mkdir(parents=True)
+        late = subprocess.TimeoutExpired("lsof", 60)
+        with mock.patch("foreman.engine.workers.orphans", side_effect=late):
+            self.e.tidy()
+        self.assertEqual((work.exists(), cache.exists()), (True, False))
+        self.assertEqual([e["step"] for e in self.events("step_error")], ["remove"])
+        self.e.tidy()
+        self.assertFalse(work.exists())
+
+    def test_a_folder_is_not_replaced_while_nobody_can_say_what_runs_in_it(self):
+        job, _ = self.built()
+        old = self.e.work_dir(job["id"]) / "old"
+        old.write_text("x")
+        self.s.set_ctx(job["id"], checkout="old", keep_files=None)
+        with mock.patch(
+            "foreman.engine.workers.orphans", side_effect=OSError("no answer")
+        ):
+            with self.assertRaises(OSError):
+                self.e.ensure_checkout(self.s.job(job["id"]))
+        self.assertTrue(old.exists())
+
+    def test_a_failed_lookup_is_not_taken_for_an_empty_one(self):
+        listed = subprocess.CompletedProcess([], 0, "7 1\n", "")
+        silent = subprocess.CompletedProcess([], 1, "", "")
+        failures = (
+            [subprocess.TimeoutExpired("ps", 30)],
+            [listed, subprocess.TimeoutExpired("lsof", 60)],
+            [listed, silent],
+        )
+        for answers in failures:
+            with mock.patch("foreman.workers.subprocess.run", side_effect=answers):
+                with self.assertRaises((OSError, subprocess.SubprocessError)):
+                    workers.orphans(self.home / "work")
+
     def test_a_fresh_builder_does_not_get_a_half_removed_folder(self):
         job, _ = self.built()
         work = self.e.work_dir(job["id"])
@@ -612,6 +650,26 @@ class Requirements(unittest.TestCase):
         self.assertEqual(rows, ["six>=1.0"])
         for name in ("build.txt", "hashed.txt", "constraints.txt"):
             self.assertEqual(self.rows(name), [], name)
+
+    def test_a_variable_that_pip_would_fill_in_is_not_installed_online(self):
+        # GIT_CONFIG_GLOBAL is /dev/null in a setup step, so this would name the folder "foo==/dev/null".
+        bad = ["foo==${GIT_CONFIG_GLOBAL}", "foo ; python_version > '${HOME}'"]
+        listed = json.dumps(bad)
+        self.write(
+            "pyproject.toml",
+            f"[build-system]\nrequires = {listed}\n[project]\ndependencies = {listed}\n",
+        )
+        index = "--extra-index-url https://${HOST}/simple"
+        fine = [
+            "six>=1.0, !=1.5.*,<2",
+            "rich~=13.0 ; python_version >= '3.8' and (extra == 'a' or os_name != \"nt\")",
+            "torch==2.1+cpu",
+            "old==1!2.0",
+        ]
+        rows, said = self.filtered("\n".join([index, *bad, "-e .", *fine]))
+        self.assertEqual(rows, fine)
+        self.assertEqual(self.rows("build.txt"), [])
+        self.assertIn("line 1: --extra-index-url", said)
 
     def test_the_build_tools_of_a_local_project_are_installed_apart(self):
         tools = '[build-system]\nrequires = ["poetry-core>=1", "x @ https://host/x"]\n'
