@@ -312,6 +312,20 @@ class Jobs(Case):
         self.assertEqual(seen, [(True, True)])
         self.assertFalse((work / "old").exists())
 
+    def test_the_old_shared_caches_go_once_no_test_runs(self):
+        job, _ = self.built()
+        old, new = self.home / "cache" / "me__demo", self.e.job_cache(job["id"])
+        for folder in (old, new):
+            folder.mkdir(parents=True, exist_ok=True)
+        aid, fence = self.s.start_attempt(
+            "verify", "local", "local", self.e.host, 3600, job_id=job["id"]
+        )
+        self.e.tidy()
+        self.assertTrue(old.exists())
+        self.s.finish_attempt(aid, fence, "failed", "start", {})
+        self.e.tidy()
+        self.assertEqual((old.exists(), new.exists()), (False, True))
+
     def test_a_folder_stays_while_nobody_can_say_what_runs_in_it(self):
         jid = self.done_job()
         work, cache = self.e.work_dir(jid), self.e.job_cache(jid)
@@ -636,6 +650,20 @@ class Requirements(unittest.TestCase):
         self.assertEqual(rows, ["six==1.16.0", "pytest>=8", "rich"])
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
+
+    def test_a_local_project_that_another_needs_is_not_asked_of_the_index(self):
+        for name, rest in (
+            ("core", '[project.optional-dependencies]\ndb = ["rich"]\n'),
+            ("app", 'dependencies = ["Acme_app[x]", "acme.core[db]>=1", "six"]\n'),
+        ):
+            (self.dir / name).mkdir()
+            project = f'[project]\nname = "acme-{name}"\n{rest}'
+            self.write(f"{name}/pyproject.toml", project)
+        both = ["-e ./core", "-e ./app"]
+        for lines in (both, both[::-1], [*both, "acme-core"]):
+            self.assertEqual(self.filtered("\n".join(lines))[0], ["six", "rich"], lines)
+        self.write("requirements-core.txt", "-e ./core\n")
+        self.assertEqual(self.filtered("-e ./app\n")[0], ["six", "rich"])
 
     def test_a_version_that_ends_like_an_archive_is_not_installed_online(self):
         bad = ["foo>=1.tar.gz", "foo==1.whl", "foo<2.ZIP ; python_version > '3'"]

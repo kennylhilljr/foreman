@@ -41,7 +41,7 @@ UV_OFFLINE = ["uv sync --frozen --all-extras --offline || true"]
 # --only-binary does not cover a local folder, so "." or "-e ." in a requirements file would be built, and run, with the
 # network on. Only requirements named from an index are passed on; the rest is installed by the offline step.
 PIP_FILTER = r"""
-import re, sys
+import contextlib, io, re, sys
 from pathlib import Path
 
 # Only what a version and a marker are written with. A "$" above all: pip puts a variable's value in place of ${NAME}.
@@ -56,6 +56,8 @@ EDITABLE = re.compile(r"(?:-e|--ed(?:itable|itabl|itab|ita|it|i)?(?=[= ]))[= ]*"
 plain, hashed, pins, indexes, local, build = [], [], [], [], [], []
 seen = set()
 require = False
+projects = {}  # local projects by name, each with the function that adds the extras asked for
+BROKEN = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 
 
 def named(text):
@@ -126,18 +128,19 @@ def project(folder, extras, where):
 
         if "dependencies" in dynamic:
             note("the dependencies are dynamic, so only running the project could list them: they are not installed")
-        want(extras)
-        while queue:
-            dep = queue.pop(0).strip()
-            # An extra that names the project itself must not fetch a stranger of the same name from the index.
-            me = re.match(r"([\w.-]+)\s*\[([\w., -]*)\]", dep)
-            if me and norm(me[1]) == own:
-                want(me[2].split(","))
-            elif usable(dep):
-                local.append(dep)
-            else:
-                note("a dependency that is not a plain package from an index is not installed")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+
+        def follow(names):
+            want(names)
+            while queue:
+                dep = queue.pop(0).strip()
+                if usable(dep):
+                    local.append(dep)
+                else:
+                    note("a dependency that is not a plain package from an index is not installed")
+
+        projects[own] = follow
+        follow(extras)
+    except BROKEN:
         note("pyproject.toml has no readable [project] table, so the dependencies are not installed")
 
 
@@ -182,7 +185,31 @@ def walk(path, constraint):
                 project(here[1], (here[2] or "").split(","), f"{path.name} line {number}")
 
 
+def from_index(rows):
+    # Without the local projects: the index may have a stranger's package of that name, or none and fail the install.
+    kept = []
+    for dep in rows:  # it grows while the extras of a project are followed
+        name, extras = re.match(r"([\w.-]+)\s*(?:\[([\w., -]*)\])?", dep).groups()
+        if norm(name) not in projects:
+            kept.append(dep)
+            continue
+        try:
+            projects[norm(name)]((extras or "").split(","))
+        except BROKEN:
+            print(f"foreman setup: an extra of the local project {name} cannot be read", file=sys.stderr)
+    return kept
+
+
+# The other files are read only for the names of the local projects in them.
+for path in sorted(Path().glob("requirements*.txt")):
+    with contextlib.redirect_stderr(io.StringIO()):
+        walk(path, False)
+for rows in (plain, hashed, pins, indexes, local, build, seen):
+    rows.clear()
+require = False
 walk(Path(sys.argv[1]), False)
+plain = from_index(plain)
+local = from_index(local)
 if require:
     plain, hashed = [], hashed + plain
 # After the above: a project's own dependencies carry no hashes.
@@ -784,6 +811,9 @@ class Engine:
             for d in self.home.glob("work/check-*")
             if int(d.name.split("-")[1]) not in testing
         ]
+        if not testing:
+            # The caches that all tests of a repository shared, before each job had its own.
+            folders += self.home.glob("cache/*__*")
         for pattern in ("work/job-*", "cache/jobs/*", "cache/verify/*"):
             for d in self.home.glob(pattern):
                 n = d.name.removeprefix("job-")
