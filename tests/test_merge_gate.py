@@ -596,6 +596,44 @@ class BrokenMain(Base):
         ]
         self.assertEqual(len(set(asked)), 2, asked)
 
+    def handed_over(self):
+        """A merge whose CI fails, after the owner let Foreman decide about broken branches."""
+        n = self.merged()
+        self.command("teach", category="main_broken", action="decide")
+        self.gh.checks[self.job(n)["ctx"]["merge_sha"]] = "failure"
+        self.until(lambda: self.gh.reruns, 30)
+        self.assertEqual(len(self.gh.reruns), 1)
+        self.assertFalse(self.paused())
+        return n
+
+    def test_a_flaky_failure_is_run_again_and_not_asked_about(self):
+        n = self.handed_over()
+        self.gh.checks[self.job(n)["ctx"]["merge_sha"]] = "success"
+        self.clock.t += 600
+        for _ in range(3):
+            self.step(70)
+        self.assertNotIn("watch_until", self.job(n)["ctx"])
+        self.assertFalse(self.paused())
+        self.assertEqual(self.s.val("SELECT count(*) FROM decision"), 0)
+        self.assertEqual(self.broken_merges(), 0)
+
+    def test_a_failure_that_repeats_is_reverted_without_asking(self):
+        n = self.handed_over()
+        sha = self.job(n)["ctx"]["merge_sha"]
+        self.clock.t += 600
+        for _ in range(3):
+            self.step(70)
+        said = self.s.one("SELECT * FROM decision WHERE category='main_broken'")
+        self.assertEqual((said["answer"], said["decided_by"]), ("Revert it", "decider"))
+        self.assertEqual(len(self.gh.reruns), 1)
+        self.assertTrue(
+            self.s.val(
+                "SELECT count(*) FROM job WHERE json_extract(ctx_json,'$.revert')=?",
+                sha,
+            )
+        )
+        self.assertTrue(any("reverting it" in t for t in self.sent), self.sent)
+
     def test_the_owners_own_pause_outlives_the_break(self):
         n = self.merged()
         self.command("pause", repo="demo")
