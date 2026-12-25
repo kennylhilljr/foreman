@@ -4,6 +4,7 @@ import argparse
 import json
 import signal
 import sys
+import time
 import webbrowser
 from pathlib import Path
 
@@ -89,13 +90,18 @@ def main(argv=None):
     )
     q.add_argument("--phone", action="store_true", help="a link for the Tailscale name")
     a = p.parse_args(argv)
-    cfg = config.load()
-    if a.cmd in ("daemon", "web", "watch"):
-        from . import daemon, watch, web
+    if a.cmd == "watch":
+        # Before config.load: the watcher has to report a config.json that cannot be read.
+        from . import watch
 
-        found = {"daemon": daemon.main, "web": web.main, "watch": watch.main}[a.cmd]()
-        if a.cmd == "watch":
-            print("; ".join(found) if found else "ok")
+        found = watch.main()
+        print("; ".join(found) if found else "ok")
+        return 0
+    cfg = config.load()
+    if a.cmd in ("daemon", "web"):
+        from . import daemon, web
+
+        {"daemon": daemon.main, "web": web.main}[a.cmd]()
         return 0
     if a.cmd == "open":
         return open_page(cfg, a)
@@ -142,7 +148,13 @@ def main(argv=None):
         args = {"repo": a.repo}
     who, via = (a.slack_user, "slack") if a.slack_user else ("owner", "cli")
     # A rebuild fetches every repository that has a pull request, and its answer says what was not recovered.
-    wait = 1800 if cmd == "rebuild" else 20
+    wait = 20
+    if cmd == "rebuild":
+        from .watch import beat_at
+
+        if time.time() - beat_at(cfg["home"]) < 240:
+            wait = 1800
+            print("Rebuilding. This can take several minutes.", flush=True)
     out = inbox.reply(cfg["home"], inbox.put(cfg["home"], cmd, who, via, **args), wait)
     print(out["text"])
     return 0 if out["ok"] else 1

@@ -419,13 +419,18 @@ class GitHub:
         if time.time() < until:
             return tok
         jwt = self._jwt()
-        inst = self._call("GET", f"/repos/{repo}/installation", jwt)
-        got = self._call(
-            "POST",
-            f"/app/installations/{inst['id']}/access_tokens",
-            jwt,
-            {"repositories": [repo.split("/")[1]], "permissions": perms},
-        )
+        try:
+            inst = self._call("GET", f"/repos/{repo}/installation", jwt)
+            got = self._call(
+                "POST",
+                f"/app/installations/{inst['id']}/access_tokens",
+                jwt,
+                {"repositories": [repo.split("/")[1]], "permissions": perms},
+            )
+        except GitHubError as e:
+            # 404: the App is not installed there. 422: it was not given one of these permissions.
+            e.permission = e.status in (404, 422)
+            raise
         self.tokens[k] = (got["token"], time.time() + 3000)
         return got["token"]
 
@@ -507,12 +512,9 @@ class GitHub:
         )
 
     def delete_branch(self, repo, branch):
+        tok = self.token(repo, contents="write")
         try:
-            self._call(
-                "DELETE",
-                f"/repos/{repo}/git/refs/heads/{branch}",
-                self.token(repo, contents="write"),
-            )
+            self._call("DELETE", f"/repos/{repo}/git/refs/heads/{branch}", tok)
         except GitHubError as e:
             if e.status not in (404, 422):
                 raise

@@ -149,7 +149,7 @@ class FakeGitHub:
                     "private": True,
                     "default_branch": "main",
                     "main_sha": self.sha(name),
-                    "main_ci": "success",
+                    "main_ci": self.default_ci,
                     "issue_count": len(issues),
                     "pr_count": len(prs),
                     "issues": issues,
