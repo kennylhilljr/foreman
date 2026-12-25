@@ -1277,6 +1277,8 @@ class Engine:
             )
             lost = self.lost_merge(repo, parents[0], prepared, conflicts, sha)
         except GitError as e:
+            # The page shows only the first line of what the builder is told.
+            s.event("files_refused", job["id"], a["id"], error=str(e)[:500])
             # It can name a path or quote git, both the repository's text.
             self.fix(
                 job,

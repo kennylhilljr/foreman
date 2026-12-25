@@ -312,6 +312,32 @@ class Jobs(Case):
         self.assertEqual(seen, [(True, True)])
         self.assertFalse((work / "old").exists())
 
+    def test_a_fresh_builder_does_not_get_a_half_removed_folder(self):
+        job, _ = self.built()
+        work = self.e.work_dir(job["id"])
+        self.s.update("job", job["id"], pr_number=None, state="building")
+        self.s.set_ctx(job["id"], checkout=job["ctx"]["head"], keep_files=None)
+
+        def half(folder):
+            (folder / "README.md").unlink()
+            return False
+
+        with mock.patch("foreman.engine.remove_tree", half):
+            self.e.restart(self.s.job(job["id"]), "x", from_base=True)
+        self.assertFalse((work / "README.md").exists())
+        self.e.ensure_checkout(self.s.job(job["id"]))
+        self.assertTrue((work / "README.md").exists())
+
+    def test_why_files_were_refused_is_recorded(self):
+        number = self.gh.issue(REPO, "A")
+        self.enable()
+        self.plan("builder", BUILD)
+        refused = GitError("submodule 'lib' was removed")
+        with mock.patch.object(Repo, "collect", side_effect=refused):
+            self.until(lambda: self.events("files_refused"))
+        shown = web.job_detail(self.cfg, self.job(number)["id"])["events"]
+        self.assertIn("was removed", str(shown))
+
     def test_what_runs_in_a_goals_folder_is_killed_before_it_is_replaced(self):
         self.enable()
         self.assertTrue(self.command("goal", repo="demo", text="Add x")["ok"])
