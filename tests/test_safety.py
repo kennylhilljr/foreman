@@ -232,7 +232,10 @@ class Marker(Started):
         self.enable()
         self.e.tick()
         self.plan("builder", BUILD)
-        self.assertTrue(self.command("own")["ok"])
+        reply = self.command("own")
+        self.assertTrue(reply["ok"])
+        self.assertIn("nothing more is needed", reply["text"])
+        self.assertIn("Move to a Mac Studio", reply["text"])
         self.assertEqual(self.gh.holder, "this-mac")
         self.e.tick()
         self.assertEqual(self.calls(), [], "the other Mac gets time to stop")
@@ -404,6 +407,70 @@ class Marker(Started):
             self.until(lambda: self.gh.holder == "other-mac")
         self.assertEqual(self.gh.merges, [])
         self.assertEqual(self.job(n)["state"], "merging")
+
+    def lose_role_after(self, target, name):
+        """Another Mac takes over while this call runs."""
+        real = getattr(target, name)
+
+        def slow(*a, **k):
+            out = real(*a, **k)
+            self.gh.holder = "other-mac"
+            self.clock.t += 200
+            return out
+
+        return mock.patch.object(target, name, slow)
+
+    def test_a_role_lost_before_the_first_push_stops_it(self):
+        self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        with self.lose_role_after(Repo, "collect"):
+            self.until(lambda: self.gh.holder == "other-mac")
+        self.assertEqual(self.gh.prs, {})
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.gh.sha(REPO, f"refs/heads/{self.job()['branch']}")
+
+    def test_a_role_lost_while_bringing_in_main_stops_the_push(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "reviewing", "merging"))
+        branch = f"refs/heads/{self.job(n)['branch']}"
+        before = self.gh.sha(REPO, branch)
+        self.gh.commit(REPO, {"src/b.txt": "new\n"})
+        with self.lose_role_after(Repo, "merge_main"):
+            self.until(lambda: self.gh.holder == "other-mac")
+        self.assertEqual(self.gh.sha(REPO, branch), before)
+        self.assertEqual(self.gh.merges, [])
+
+    def test_a_role_lost_during_an_update_stops_its_merge(self):
+        self.enable()
+        self.e.tick()
+        sha = self.gh.sha(REPO)
+        pr = {
+            "state": "open",
+            "title": "Bump x from 1.2 to 1.3",
+            "head": {"sha": sha, "repo": {"full_name": REPO}},
+        }
+        repo = self.s.one("SELECT * FROM repo WHERE full_name=?", REPO)
+        with (
+            mock.patch.object(self.gh, "pr", return_value=pr),
+            mock.patch.object(self.gh, "pr_files", return_value=["go.mod"]),
+            self.lose_role_after(self.gh, "ci"),
+            self.assertRaises(GitHubError),
+        ):
+            self.e.dependency_pr(repo, {"number": 7, "title": pr["title"]}, "deps:7")
+        self.assertEqual(self.gh.merges, [])
+
+    def test_a_failed_own_does_not_silence_the_watcher(self):
+        self.gh.holder = ""
+        self.e.tick()
+        with mock.patch.object(
+            self.gh, "set_marker", side_effect=GitHubError("refused", 403)
+        ):
+            self.assertFalse(self.command("own")["ok"])
+        self.e.tick()
+        self.assertIn("owner marker", watch.problems(self.home, self.clock.t)[0])
 
     def test_a_role_lost_between_messages_stops_the_rest(self):
         self.e.tick()

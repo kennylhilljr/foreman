@@ -1,10 +1,9 @@
 """foremand: one process, one lock, one loop."""
 
 import fcntl
-import re
 import signal
 import sqlite3
-import subprocess
+import subprocess  # noqa: F401  (tests reach subprocess.run through this module)
 import sys
 import time
 import traceback
@@ -15,6 +14,7 @@ from .engine import Engine
 from .git import clear_temps
 from .github import GitHub
 from .store import Store
+from .watch import asleep_since
 
 
 def lock(home):
@@ -61,24 +61,6 @@ def safe_once(e):
             e.s.event("loop_error", error=f"{type(x).__name__}: {x}"[:400], where=where)
         except sqlite3.Error:
             print(where, file=sys.stderr, flush=True)
-
-
-def asleep_since(then):
-    """Whether the Mac was off or asleep after then: it booted or woke later than that."""
-    for name in ("kern.boottime", "kern.waketime"):
-        try:
-            out = subprocess.run(
-                ["/usr/sbin/sysctl", "-n", name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            continue
-        m = re.search(r"sec = (\d+)", out)
-        if m and int(m[1]) > then:
-            return True
-    return False
 
 
 def boot_gap(store):

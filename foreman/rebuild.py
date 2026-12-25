@@ -104,6 +104,11 @@ def run(e):
             f" These goal issues were parked, so that nothing is filed twice: {goals}. To plan one again: "
             "foreman goal <repository> <text>."
         )
+    if s.val("SELECT 1 FROM job WHERE state='ready' AND pr_number IS NULL"):
+        text += (
+            " The order between issues of one plan is lost. Park a job that has to wait for another one before you "
+            "turn its repository on."
+        )
     if more:
         text += (
             f" Only some open pull requests were read in {', '.join(more)}. Close or merge the old ones by hand: "
