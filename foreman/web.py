@@ -302,7 +302,7 @@ def state(cfg):
             ),
             "errors": r.all(
                 "SELECT at, kind, data_json FROM event WHERE kind IN ('step_error','loop_error','github_error','outbox_error',"
-                "'late','security','gap') ORDER BY id DESC LIMIT 30"
+                "'late','security','gap','stuck_folder') ORDER BY id DESC LIMIT 30"
             ),
         }
         return {

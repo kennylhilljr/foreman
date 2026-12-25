@@ -25,7 +25,9 @@ TOOLCHAINS = [
     ".bun/bin",
     ".deno/bin",
     ".local/bin",
-    ".local/share/uv",
+    # Not all of .local/share/uv: uv keeps its stored credentials there too.
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
     ".local/share/claude",
     "go/bin",
     "go/pkg",
@@ -71,6 +73,17 @@ def model_for(cfg, provider, role, risk="normal", fresh=False):
     if role == "builder" and (risk == "high" or fresh) and "builder_high" in m:
         return m["builder_high"]
     return m.get(role, m["default"])
+
+
+def own_folder(path):
+    """The folder itself, made if needed. A run can swap a folder it may write for a link, so a link is removed and
+    never followed."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    path.mkdir(exist_ok=True)
+    return path.parent.resolve() / path.name
 
 
 def cache_env(cache):
@@ -401,27 +414,37 @@ def kill(pid, grace=5):
 def orphans(work):
     """{pid: folder name} of processes whose parent is gone and that still sit in a folder under work.
 
-    A test can start a server in a process group of its own, which killing the worker's group does not reach."""
+    A test can start a server in a process group of its own, which killing the worker's group does not reach.
+    Raises OSError or SubprocessError when the lookup fails, which is not the same as finding none."""
+    rows = subprocess.run(
+        ["ps", "-xo", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout.split("\n")
+    pids = [r.split()[0] for r in rows if r.split()[1:] == ["1"]]
+    if not pids:
+        return {}
+    # Its exit code is 1 whenever one of them has ended, so this process is asked about too, as proof of an answer.
+    me = str(os.getpid())
     try:
-        rows = subprocess.run(
-            ["ps", "-xo", "pid=,ppid="], capture_output=True, text=True, timeout=30
-        ).stdout.split("\n")
-        pids = [r.split()[0] for r in rows if r.split()[1:] == ["1"]]
-        if not pids:
-            return {}
         out = subprocess.run(
-            ["/usr/sbin/lsof", "-w", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fpn"],
+            ["/usr/sbin/lsof", "-w", "-a", "-d", "cwd", "-p", ",".join([me, *pids])]
+            + ["-Fpn"],
             capture_output=True,
             text=True,
             timeout=60,
         ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    except FileNotFoundError:
+        return {}  # every Mac has it; the tests also run on Linux
+    if f"p{me}" not in out.splitlines():
+        raise OSError("lsof did not answer")
     root, found, pid = os.path.realpath(work) + "/", {}, None
     for line in out.splitlines():
         if line[:1] == "p":
             pid = int(line[1:])
-        elif line[:1] == "n" and line[1:].startswith(root):
+        elif line[:1] == "n" and pid != int(me) and line[1:].startswith(root):
             found[pid] = line[1:].removeprefix(root).split("/")[0]
     return found
 

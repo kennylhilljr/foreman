@@ -1,10 +1,12 @@
 """Git with untrusted checkouts. Foreman keeps its own mirror of each repository and never runs git inside a worker's
 .git folder, so hooks or config a worker leaves behind can't run with a token."""
 
+import contextlib
 import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -40,10 +42,12 @@ class Repo:
         600,
     )  # seconds between progress reports, and before a call is given up
 
-    def __init__(self, cfg, gh, full_name, default):
+    def __init__(self, cfg, gh, full_name, default, temps=None):
+        """temps is where private folders are made, for a caller that is not the daemon: see clear_temps."""
         self.cfg, self.gh, self.name, self.default = cfg, gh, full_name, default
         self.beat = getattr(gh, "beat", lambda: None)
         self.dir = Path(cfg["home"]) / "git" / (full_name.replace("/", "__") + ".git")
+        self.temps = Path(temps) if temps else self.dir.parent
 
     def git(self, *args, token=None, env=None, check=True, data=None):
         e = {
@@ -161,33 +165,71 @@ class Repo:
             == 0
         )
 
-    def checkout(self, dest, commit, branch):
-        """A fresh, separate clone for a worker, with no remote it could push to."""
-        dest = Path(dest)
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        self.git(
-            "clone", "-q", "--no-hardlinks", "--no-checkout", str(self.dir), str(dest)
+    def private(self):
+        """A temporary folder, by default beside the mirrors. No worker or test command can write there."""
+        return tempfile.TemporaryDirectory(
+            dir=self.temps, prefix="tmp-", ignore_cleanup_errors=True
         )
-        for args in (
-            ("checkout", "-q", "-B", branch, commit),
-            ("config", "user.name", NAME),
-            ("config", "user.email", MAIL),
-            ("remote", "set-url", "origin", "https://invalid.example/"),
-        ):
-            self.git("-C", str(dest), *args)
+
+    def checkout(self, dest, commit, branch):
+        """A fresh, separate clone for a worker, with no remote it could push to.
+
+        It is made in a private folder and moved into place when complete. A process an earlier worker left behind can
+        still write to dest, so Foreman never runs git there, and a clone cut off halfway is never found at dest.
+        """
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self.private() as tmp:
+            new, old = Path(tmp) / "new", Path(tmp) / "old"
+            self.git(
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                "--no-checkout",
+                str(self.dir),
+                str(new),
+            )
+            for args in (
+                ("checkout", "-q", "-B", branch, commit),
+                ("config", "user.name", NAME),
+                ("config", "user.email", MAIL),
+                ("remote", "set-url", "origin", "https://invalid.example/"),
+            ):
+                self.git("-C", str(new), *args)
+            if dest.is_symlink() or dest.exists():
+                os.rename(dest, old)  # a link moves as itself
+            os.rename(new, dest)
 
     def collect(self, checkout, parents, message, date=None, base=None):
         """Commit the worker's files from outside its .git. Returns None when nothing changed. base is the commit the
         folder was made from, when that is not the first parent."""
-        with tempfile.TemporaryDirectory() as tmp:
+        if os.path.islink(checkout) or not os.path.isdir(checkout):
+            raise GitError("the job folder was replaced by something else")
+        start = base or parents[0]
+        # git runs status inside a submodule folder, with the settings it finds there, which the worker wrote. So no
+        # submodule is looked at, and each stays as the starting commit has it.
+        subs = [
+            row.split("\t", 1)[1]
+            for row in self.m("ls-tree", "-r", "-z", start).split("\0")
+            if row.startswith("160000 ")
+        ]
+        for sub in subs:
+            if replaced(Path(checkout), sub):
+                raise GitError(
+                    f"the change removes, replaces or puts files in the submodule {sub!r}, which Foreman cannot "
+                    "commit. Make it an empty folder again."
+                )
+        skip = [f":(exclude,literal){sub}" for sub in subs]
+        with self.private() as tmp:
             env = {
                 "GIT_INDEX_FILE": str(Path(tmp) / "index"),
                 "GIT_WORK_TREE": str(checkout),
             }
-            self.m("read-tree", base or parents[0], env=env)
-            self.m("add", "-A", "--", ".", env=env)
+            self.m("read-tree", start, env=env)
+            added = self.m("add", "-A", "--", ".", *skip, env=env, check=False)
+            # git only warns about a folder it cannot open, and leaves out what is in it.
+            if added.returncode or "could not open directory" in added.stderr:
+                raise GitError(f"git add: {added.stderr.strip()[:400]}")
             tree = self.m("write-tree", env=env).strip()
         if (
             tree == self.m("rev-parse", f"{parents[0]}^{{tree}}").strip()
@@ -196,7 +238,7 @@ class Repo:
             return None
         links = [
             l
-            for l in self.m("diff-tree", "-r", parents[0], tree).splitlines()
+            for l in self.m("diff-tree", "-r", start, tree).splitlines()
             if l.split()[1] == "160000"
         ]
         if links:
@@ -365,6 +407,62 @@ class Repo:
             ):
                 return True
         return False
+
+
+def clear_temps(home):
+    """Remove what a daemon that was killed left in its private folders. Only for a daemon that holds the lock and has
+    made no folder yet: only the daemon makes them here, and any other caller passes Repo its own temps. No link is
+    followed."""
+    for path in (Path(home) / "git").glob("tmp-*"):
+        if path.name.endswith(".git"):
+            continue  # the mirror of a repository whose owner's name starts with tmp-
+        remove_tree(path)
+
+
+def remove_tree(path):
+    """Delete a folder that a worker or test could write to, or whatever was left in its place. A link goes, not what
+    it points to. Returns whether nothing is left."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_dir():
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            unlock(path)  # a test can leave a folder it made read-only
+            shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
+def unlock(folder):
+    """Give the owner back what deleting a tree needs on each folder in it. No link is followed."""
+    todo = [str(folder)]
+    while todo:
+        path = todo.pop()
+        with contextlib.suppress(OSError):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | stat.S_IRWXU)
+                with os.scandir(path) as entries:
+                    todo += [e.path for e in entries]
+
+
+def replaced(work, sub):
+    """Whether a submodule's folder is gone or holds anything. An empty one is how every clone starts, and what is put
+    in it would not be committed. Only the file system is read: git in there would run the folder's own settings."""
+    path = work
+    try:
+        for part in sub.split("/"):
+            path = path / part
+            if path.is_symlink() or not path.is_dir():
+                return True
+        names = os.listdir(path)
+    except OSError as e:
+        # A GitError goes back to the builder. An OSError would be waited out as an outage, for ever.
+        raise GitError(
+            f"the submodule folder {sub!r} cannot be read ({e.strerror}). Put it back as an empty folder."
+        ) from None
+    return bool(names)
 
 
 def slug(text):

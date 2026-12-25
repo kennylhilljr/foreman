@@ -91,7 +91,11 @@ LOCKS = re.compile(
     r"(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum)$"
 )
 SECRET = [
-    ("a private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")),
+    # The last line counts too: the end of a log can hold a key without its first line.
+    (
+        "a private key",
+        re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----"),
+    ),
     (
         "an AWS secret key",
         re.compile(

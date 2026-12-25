@@ -5,17 +5,19 @@ import functools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from . import budgets, goals, marker, policy, prompts, rebuild, workers
-from .git import MAIL, Conflict, GitError, Repo, Unreachable, slug
+from .git import MAIL, Conflict, GitError, Repo, Unreachable, remove_tree, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
@@ -37,9 +39,229 @@ UV_ONLINE = [
     "setuptools wheel hatchling editables uv_build || true",
 ]
 UV_OFFLINE = ["uv sync --frozen --all-extras --offline || true"]
+# --only-binary does not cover a local folder, so "." or "-e ." in a requirements file would be built, and run, with the
+# network on. Only requirements named from an index are passed on; the rest is installed by the offline step.
+PIP_FILTER = r"""
+import codecs, contextlib, io, re, sys
+from pathlib import Path
+
+# Only what a version and a marker are written with. A "$" above all: pip puts a variable's value in place of ${NAME}.
+VERSION = r"(===?|[<>!~]=|[<>])[\w.*+!,<>=~\s-]*"
+PLAIN = re.compile(
+    r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*"
+    rf"({VERSION}|\(\s*{VERSION}\)\s*)?(;[\w.*+!,<>=~\s'\"()-]*)?", re.A
+)
+ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
+HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
+LOCAL = re.compile(r"([^\[\];:@\s-][^\[\];:@\s]*)\s*(?:\[([\w., -]*)\])?\s*(?:;[^/\\]*)?")
+# These say where packages must not come from. Without them pip would ask pypi.org for the names of private ones.
+SOURCE = re.compile(r"-i|--(?:i|py|no-i)[a-z-]*")
+# pip also takes the long option cut short.
+EDITABLE = re.compile(r"(?:-e|--ed(?:itable|itabl|itab|ita|it|i)?(?=[= ]))[= ]*")
+plain, hashed, pins, indexes, local, build = [], [], [], [], [], []
+seen = set()
+require = False
+closed = None  # the option that keeps this file off the online install
+projects = {}  # local projects by name, each with the function that adds the extras asked for
+BROKEN = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+
+
+def named(text):
+    # Whether this asks an index for a package and nothing else.
+    name = re.match(r"[\w.-]*", text)[0].lower()
+    # pip takes everything before the marker, extras aside, for a file name when it ends like one: foo>=1.tar.gz.
+    whole = re.sub(r"\s*\[[^\]]*\]$", "", text.split(";")[0].strip(" \t)")).lower()
+    plain = PLAIN.fullmatch(text) and not re.search(r"\s-", text)
+    return bool(plain) and not name.endswith(ARCHIVE) and not whole.endswith(ARCHIVE)
+
+
+def usable(dep):
+    # Whether an entry from a project's own file can go on a line of its own in a requirements file.
+    dep = dep.strip()
+    return len(dep) < 500 and dep.isprintable() and named(dep)
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def items(value):
+    if not isinstance(value, list):
+        raise TypeError
+    return value
+
+
+def project(folder, extras, where):
+    # The build tools and static dependencies of a project in the checkout, read as data. Nothing of it is run, and the file is the
+    # change's own, so it may hold anything.
+
+    def note(why):
+        print(f"foreman setup: {where}: {why}", file=sys.stderr)
+
+    try:
+        import tomllib  # here, so that an older python3 still filters the rest
+    except ImportError:
+        why = "python3 is older than 3.11, so pyproject.toml cannot be read"
+        return note(why + " and the dependencies are not installed")
+
+    try:
+        root = Path.cwd().resolve()
+        path = (root / folder / "pyproject.toml").resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return note("no pyproject.toml in the checkout for this project, so its dependencies are not installed")
+        with path.open("rb") as f:
+            raw = f.read(1_000_001)
+        if len(raw) > 1_000_000:
+            return note("pyproject.toml is too large to read, so the dependencies are not installed")
+        table = tomllib.loads(raw.decode())
+        for dep in items(table.get("build-system", {}).get("requires", [])):
+            if usable(dep):
+                build.append(dep.strip())
+            else:
+                note("a build tool that is not a plain package from an index is not installed")
+        table = table["project"]
+        dynamic = items(table.get("dynamic", []))
+        optional = {norm(k): items(v) for k, v in table.get("optional-dependencies", {}).items()}
+        own, queue, done = norm(table.get("name", "")), list(items(table.get("dependencies", []))), set()
+
+        def want(names):
+            for extra in filter(None, map(norm, names)):
+                if extra in optional and extra not in done:
+                    done.add(extra)
+                    queue.extend(optional[extra])
+                elif extra not in done:
+                    note("an extra that was asked for is not a static list, so it is not installed")
+
+        if "dependencies" in dynamic:
+            note("the dependencies are dynamic, so only running the project could list them: they are not installed")
+
+        def follow(names):
+            want(names)
+            while queue:
+                dep = queue.pop(0).strip()
+                if usable(dep):
+                    local.append(dep)
+                else:
+                    note("a dependency that is not a plain package from an index is not installed")
+
+        projects[own] = follow
+        follow(extras)
+    except BROKEN:
+        note("pyproject.toml has no readable [project] table, so the dependencies are not installed")
+
+
+def decoded(raw):
+    # As pip does. The marks of UTF-32 come first, because one of them starts with one of UTF-16's.
+    for marks, name in (
+        ((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE), "utf-32"),
+        ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE), "utf-16"),
+    ):
+        if raw.startswith(marks):
+            return raw.decode(name, "replace")
+    return raw.decode("utf-8-sig", "replace")
+
+
+def walk(path, constraint):
+    global require, closed
+    if (path, constraint) in seen or not path.is_file():
+        return
+    seen.add((path, constraint))
+    text = "\n".join(decoded(path.read_bytes()).splitlines()).replace("\\\n", " ")
+    for number, line in enumerate(text.splitlines(), 1):
+        line = re.split(r"(?:^|\s)#", line)[0].strip()
+        hashes = re.findall(HASH, line)
+        line = re.sub(r"\s+" + HASH, "", line).strip()
+        more = re.match(r"(-r|--requirement|-c|--constraint)[= ]*(\S+)$", line)
+        if not line:
+            continue
+        if more:
+            if "://" not in more[2] and (path.parent / more[2]).is_file():
+                walk(path.parent / more[2], constraint or more[1] in ("-c", "--constraint"))
+            else:
+                why = "a remote file" if "://" in more[2] else "a missing file"
+                print(f"left out of the online install: {path.name} line {number}: {more[1]} ({why})", file=sys.stderr)
+        elif re.match(r"(--index-url|--extra-index-url|-i)[= ]\s*https://[^\s$]+$", line):
+            indexes.append(line)
+        elif line == "--require-hashes":
+            require = True
+        elif named(line):
+            (pins if constraint else hashed if hashes else plain).append(" ".join([line, *hashes]))
+        else:
+            # Never the whole line: an address can hold a password.
+            what = "a requirement naming a file or address"
+            if line.startswith("-"):
+                what = re.split(r"[= ]", line)[0] if line.startswith("--") else line[:2]
+            if source := SOURCE.match(line):
+                closed = what = source[0]
+            print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)
+            edit = EDITABLE.match(line)
+            # Without the options after it, and the quotes pip would take off as a shell does.
+            target = re.split(r"\s+--", line[edit.end() :] if edit else line)[0]
+            target = re.sub(r"^([\"'])(.*?)\1", r"\2", target)
+            target, url = re.subn(r"^file:(?!//)", "", target)
+            here = None if constraint else LOCAL.fullmatch(target)
+            # After -e or file: a bare name is a folder. On its own it is a package from the index.
+            if here and (edit or url or here[1].startswith(".") or "/" in here[1]):
+                # pip reads such a path from the folder it runs in, not from the file's.
+                project(here[1], (here[2] or "").split(","), f"{path.name} line {number}")
+
+
+def from_index(rows):
+    # Without the local projects: the index may have a stranger's package of that name, or none and fail the install.
+    kept = []
+    for dep in rows:  # it grows while the extras of a project are followed
+        name, extras = re.match(r"([\w.-]+)\s*(?:\[([\w., -]*)\])?", dep).groups()
+        if norm(name) not in projects:
+            kept.append(dep)
+            continue
+        try:
+            projects[norm(name)]((extras or "").split(","))
+        except BROKEN:
+            print(f"foreman setup: an extra of the local project {name} cannot be read", file=sys.stderr)
+    return kept
+
+
+# The other files are read only for the names of the local projects in them.
+for path in sorted(Path().glob("requirements*.txt")):
+    with contextlib.redirect_stderr(io.StringIO()):
+        walk(path, False)
+for rows in (plain, hashed, pins, indexes, local, build, seen):
+    rows.clear()
+require, closed = False, None
+walk(Path(sys.argv[1]), False)
+plain, build = from_index(plain), from_index(build)
+local = from_index(local)
+if require:
+    plain, hashed = [], hashed + plain
+# After the above: a project's own dependencies carry no hashes.
+plain += [dep for dep in dict.fromkeys(local) if dep not in plain]
+build = list(dict.fromkeys(build))
+if closed:
+    plain, hashed, build = [], [], []
+    why = f"{closed} in {sys.argv[1]} cannot be used as it is written"
+    print(f"foreman setup: {why}, so nothing from that file is installed online", file=sys.stderr)
+for name, rows in (("build", build), ("wheels", plain), ("hashed", hashed), ("constraints", pins)):
+    head = indexes if rows and name != "constraints" else []
+    Path(sys.argv[2], name + ".txt").write_text("".join(row + "\n" for row in head + rows))
+"""
+PIP_WHEELS = (
+    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -c "$TMPDIR/constraints.txt"'
+)
 PIP_ONLINE = (
-    'python3 -m venv "$TMPDIR/venv" && for f in requirements*.txt; do '
-    '"$TMPDIR/venv/bin/pip" install -q --only-binary :all: -r "$f" || true; done'
+    'python3 -m venv "$TMPDIR/venv" && { "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
+    "setuptools wheel hatchling editables || true; for f in requirements*.txt; do "
+    f'python3 -I -c {shlex.quote(PIP_FILTER)} "$f" "$TMPDIR" || continue; '
+    # First and on their own, so that a clash with the project's own packages costs neither.
+    '[ ! -s "$TMPDIR/build.txt" ] || "$TMPDIR/venv/bin/pip" install -q --only-binary :all: '
+    '-r "$TMPDIR/build.txt" || true; '
+    # Apart, because one hash in an install makes pip demand one for everything in it.
+    f'[ ! -s "$TMPDIR/hashed.txt" ] || {PIP_WHEELS} --require-hashes -r "$TMPDIR/hashed.txt" || true; '
+    f'[ ! -s "$TMPDIR/wheels.txt" ] || {PIP_WHEELS} -r "$TMPDIR/wheels.txt" || true; done; }}'
+)
+PIP_OFFLINE = (
+    'for f in requirements*.txt; do "$TMPDIR/venv/bin/pip" install -q --no-index --no-build-isolation '
+    # A failure here does not stop the run, so it is said, for on_verify to pass on.
+    '-r "$f" || echo "foreman setup: the offline install of $f failed"; done'
 )
 BROKE = "the default branch broke after a merge"
 # Changed files of these kinds may be binary. Any other binary file goes back to the builder.
@@ -88,6 +310,7 @@ class Engine:
         store.last_run = max((int(n) for n in runs if n.isdecimal()), default=0)
         self.host = socket.gethostname().split(".")[0]
         self.streams = {}
+        self.stuck = set()  # folders that could not be deleted
         self.offsets = {}
         self.poll_at = {}
         self.repos = {}
@@ -116,6 +339,7 @@ class Engine:
             self.wake,
             self.advance,
             self.limits,
+            self.tidy,
             self.leftovers,
             self.start_work,
         )
@@ -522,8 +746,7 @@ class Engine:
                 {"notes": note, "round": job["ctx"].get("round", 0) + 1}
             ),
         )
-        shutil.rmtree(self.work_dir(jid), ignore_errors=True)
-        shutil.rmtree(self.job_cache(jid), ignore_errors=True)
+        self.drop_folders(jid)
 
     def drop(self, job, labels):
         """Someone labeled an issue as not for Foreman after its job was made."""
@@ -671,6 +894,92 @@ class Engine:
     def job_cache(self, job_id):
         return self.home / "cache" / "jobs" / str(job_id)
 
+    def verify_cache(self, job_id):
+        """Apart from the builder's cache and from other jobs', so that neither can plant what the tests run."""
+        return self.home / "cache" / "verify" / str(job_id)
+
+    def drop_checks(self, job_id):
+        self.remove(self.home.glob(f"work/check-{job_id}-*"))
+
+    def remove(self, folders):
+        """Delete job folders, test clones and caches, after what still runs in those under work: once a folder is
+        gone, nothing says who was in it. One that cannot be deleted is recorded once and then left alone until the
+        daemon starts again."""
+        found = {}
+        for d in folders:
+            with contextlib.suppress(FileNotFoundError):
+                # By inode too: a new folder under the same name is not the one that stayed.
+                key = (d, os.lstat(d).st_ino)
+                if key not in self.stuck:
+                    found[d] = key
+        running = {d.name for d in found if d.parent == self.home / "work"}
+        try:
+            if running:
+                self.kill_orphans(running.__contains__)
+        except (OSError, subprocess.SubprocessError) as e:
+            # Not known who is in them, so they stay for a later tick.
+            self.s.event("step_error", step="remove", error=f"{type(e).__name__}: {e}")
+            found = {d: k for d, k in found.items() if d.name not in running}
+        for d, key in found.items():
+            if not remove_tree(d):
+                self.stuck.add(key)
+                n = re.match(r"(?:job-|check-)?(\d+)", d.name)
+                job = n and self.s.val("SELECT id FROM job WHERE id=?", int(n[1]))
+                self.s.event(
+                    "stuck_folder", job, folder=str(d.relative_to(self.home))
+                )
+
+    def kill_orphans(self, doomed):
+        """Kill the detached processes in the folders under work whose name doomed() accepts.
+
+        Raises when they cannot be looked up: the caller must not go on as if there were none."""
+        dead = {}
+        # Again after a kill: what a detached server had started is an orphan only once the server is gone.
+        for _ in range(3):
+            found = {
+                pid: where
+                for pid, where in workers.orphans(self.home / "work").items()
+                if pid not in dead and doomed(where)
+            }
+            if not found:
+                break
+            for pid in found:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            dead |= found
+        if dead:
+            self.s.event(
+                "leftovers", killed=len(dead), folders=sorted(set(dead.values()))
+            )
+
+    def drop_folders(self, job_id):
+        checks = self.home.glob(f"work/check-{job_id}-*")
+        own = (self.work_dir, self.job_cache, self.verify_cache)
+        self.remove([*checks, *(d(job_id) for d in own)])
+
+    def tidy(self):
+        """Remove a test clone once its run is over, and everything a finished job left, however either ended."""
+        live = self.s.all(
+            "SELECT job_id, role FROM attempt WHERE state IN ('starting','running')"
+        )
+        testing = {a["job_id"] for a in live if a["role"] == "verify"}
+        done = {r["id"] for r in self.s.all("SELECT id FROM job WHERE state='done'")}
+        done -= {a["job_id"] for a in live}
+        folders = [
+            d
+            for d in self.home.glob("work/check-*")
+            if int(d.name.split("-")[1]) not in testing
+        ]
+        if not testing:
+            # The caches that all tests of a repository shared, before each job had its own.
+            folders += self.home.glob("cache/*__*")
+        for pattern in ("work/job-*", "cache/jobs/*", "cache/verify/*"):
+            for d in self.home.glob(pattern):
+                n = d.name.removeprefix("job-")
+                if n.isdecimal() and int(n) in done:
+                    folders.append(d)
+        self.remove(folders)
+
     def launch(
         self,
         role,
@@ -707,8 +1016,7 @@ class Engine:
         cache = None
         if job and role == "builder":
             # One per job: what one job's builder leaves here never reaches another's.
-            cache = self.job_cache(job["id"]).resolve()
-            cache.mkdir(parents=True, exist_ok=True)
+            cache = workers.own_folder(self.job_cache(job["id"]))
         env = workers.clean_env(self.cfg, workers.cache_env(cache) if cache else None)
         if local:
             cmd = local(rd)
@@ -1232,6 +1540,9 @@ class Engine:
             )
             lost = self.lost_merge(repo, parents[0], prepared, conflicts, sha)
         except GitError as e:
+            # The page shows only the first line of what the builder is told.
+            s.event("files_refused", job["id"], a["id"], error=str(e)[:500])
+            # It can name a path or quote git, both the repository's text.
             self.fix(
                 job,
                 "The controller could not accept the files:\n"
@@ -1470,12 +1781,33 @@ class Engine:
             self.s.set_ctx(job["id"], verified=job["ctx"]["head"])
             return
         bad = r["results"][-1]
+        tail = bad["tail"][-4000:]
+        # What a setup step could not install would otherwise look like a fault in the change.
+        earlier = [x["tail"].splitlines() for x in r["results"][:-1]]
+        setup = ""
+        if any(line.startswith("foreman setup:") for step in earlier for line in step):
+            setup = "\n".join(
+                line
+                for step in earlier
+                for line in step
+                if line.startswith(("foreman setup:", "ERROR:"))
+            )
+        # Looked for before this is cut further, since a pattern needs the start of the secret.
+        if policy.leaked_secret(f"{setup}\n{bad['tail']}"):
+            # It would go on to the builder's model provider.
+            setup, tail = "", "(left out: it held what looks like a secret)"
         self.fix(
             job,
             f"A command failed with exit code {bad['code']} when the controller ran it.\n"
             + prompts.fence("command", bad["command"], limit=1000)
             + "\nEnd of its output:\n"
-            + prompts.fence("test output", bad["tail"][-4000:]),
+            + prompts.fence("test output", tail)
+            + (
+                "\nThe setup before it did not install everything, which the change may not have caused:\n"
+                + prompts.fence("setup output", setup[-2000:])
+                if setup
+                else ""
+            ),
             why=f"`{bad['command'][:200]}` failed with exit code {bad['code']}",
         )
 
@@ -1754,7 +2086,9 @@ class Engine:
             keep_files=None,
         )
         if from_base and not job["pr_number"]:
-            shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
+            # Forgotten first: a removal cut off halfway must not leave a folder that counts as checked out.
+            s.set_ctx(job["id"], checkout=None)
+            self.remove([self.work_dir(job["id"])])
         # A question about the old attempt would be handed back in place of any new one.
         self.withdraw(job["id"])
         # A job never triaged has nothing to verify it with, so it goes back to triage. One with a pull request was
@@ -2334,8 +2668,7 @@ class Engine:
     def merged(self, job, sha):
         with self.s.tx():
             self._merged(job, sha)
-        shutil.rmtree(self.work_dir(job["id"]), ignore_errors=True)
-        shutil.rmtree(self.job_cache(job["id"]), ignore_errors=True)
+        self.drop_folders(job["id"])
 
     def _merged(self, job, sha):
         s = self.s
@@ -2798,25 +3131,22 @@ class Engine:
         """Kill what jobs left running in their folders, outside their worker's process group."""
         if not self.due("leftovers", 900):
             return
-        found = workers.orphans(self.home / "work")
+        attempts = self.s.all(
+            "SELECT job_id, goal_id, role FROM attempt WHERE state IN ('starting','running')"
+        )
         live = {
             f"job-{a['job_id']}" if a["job_id"] else f"goal-{a['goal_id']}"
-            for a in self.s.all(
-                "SELECT job_id, goal_id FROM attempt WHERE state IN ('starting','running')"
-            )
+            for a in attempts
         }
-        dead = {
-            pid: where
-            for pid, where in found.items()
-            if re.fullmatch(r"(job|goal)-\d+", where) and where not in live
-        }
-        for pid in dead:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-        if dead:
-            self.s.event(
-                "leftovers", killed=len(dead), folders=sorted(set(dead.values()))
-            )
+        # A test clone is in use only while the job's tests run, whatever else the job is doing.
+        testing = {f"check-{a['job_id']}" for a in attempts if a["role"] == "verify"}
+
+        def doomed(where):
+            if check := re.match(r"check-\d+(?=-)", where):
+                return check[0] not in testing
+            return bool(re.fullmatch(r"(job|goal)-\d+", where)) and where not in live
+
+        self.kill_orphans(doomed)
 
     def host_busy(self):
         if os.getloadavg()[1] > self.cfg["load_factor"] * (os.cpu_count() or 4):
@@ -3055,6 +3385,9 @@ class Engine:
         """The job's folder at the right commit. It is rebuilt only when the branch moved without the worker."""
         s, ctx, repo = self.s, job["ctx"], self.repo(job)
         work = self.work_dir(job["id"])
+        # A worker or test may have left a link or a file here. It is never followed.
+        if work.is_symlink() or (work.exists() and not work.is_dir()):
+            work.unlink()
         at = ctx.get("head") or job["base_sha"]
         # Until the builder has work in the folder, it starts from the default branch as it is now.
         unstarted = (
@@ -3075,6 +3408,9 @@ class Engine:
         if not work.exists() or (
             ctx.get("checkout") != at and not ctx.get("keep_files")
         ):
+            if work.exists():
+                # The checkout replaces the folder, and then nothing says who was in it.
+                self.kill_orphans({work.name}.__contains__)
             repo.checkout(work, at, job["branch"])
             s.set_ctx(job["id"], checkout=at)
         return work
@@ -3254,21 +3590,24 @@ class Engine:
     def start_verify(self, job):
         if self.live(verify=True) >= self.cfg["max_verify"]:
             return "waiting for a test slot"
-        ctx, repo, work = job["ctx"], self.repo(job), self.ensure_checkout(job)
-        if ctx.get("checkout") != ctx["head"]:
-            # The worker's own folder holds this commit's files already; only record it.
-            same = repo.collect(work, [ctx["head"]], "check") is None
-            if not same:
-                repo.checkout(work, ctx["head"], job["branch"])
-            self.s.set_ctx(job["id"], checkout=ctx["head"])
+        ctx, repo = job["ctx"], self.repo(job)
+        self.ensure_checkout(job)
         rc = self.repo_cfg(job["full_name"])
         if not job["acceptance"] + rc.get("checks", []):
             self.park(job, "there is no command to verify this change with")
             return None
+        # A new clone each time, under a name no earlier worker may write to. So the tests run on the commit and
+        # nothing else, and what they change is never seen by a model or committed.
+        self.drop_checks(job["id"])
+        (self.home / "work").mkdir(parents=True, exist_ok=True)
+        work = Path(
+            tempfile.mkdtemp(prefix=f"check-{job['id']}-", dir=self.home / "work")
+        )
+        repo.checkout(work, ctx["head"], job["branch"])
         setup, offline = rc.get("setup"), []
         if setup is None:
             setup, offline = setup_steps(work)
-        cache = self.home / "cache" / job["full_name"].replace("/", "__")
+        cache = self.verify_cache(job["id"])
 
         def cmd(rd):
             rd.mkdir(parents=True, exist_ok=True)
@@ -3277,6 +3616,7 @@ class Engine:
                 "setup": setup,
                 "commands": offline + job["acceptance"] + rc.get("checks", []),
                 "cache": str(cache),
+                "ports": [self.cfg["web_port"]],
                 "sandbox": self.cfg["sandbox"],
                 "timeout": 1800,
             }
@@ -3320,6 +3660,7 @@ def setup_steps(work):
         offline += UV_OFFLINE
     elif list(work.glob("requirements*.txt")):
         online += [PIP_ONLINE]
+        offline += [PIP_OFFLINE]
     return online, offline
 
 
