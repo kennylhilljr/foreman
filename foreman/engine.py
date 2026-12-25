@@ -273,6 +273,7 @@ BINARY_NAMES = tuple(
     ".jar .wasm .mp3 .mp4 .mov .webm .wav .ogg .sqlite .db .bin .npy .npz .parquet .xlsx .docx .pptx".split()
 )
 REOPENED = "the issue was reopened"
+MAX_REDO = 2  # times that work which broke the default branch is built again
 FIRST_REVIEW = "This is the first review. It covers the whole change."
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
 SEES_ONLY = (
@@ -2828,6 +2829,7 @@ class Engine:
         s = self.s
         if job["ctx"].get("revert"):
             self.unbreak(job["repo_id"])
+            self.rebuild(job["repo_id"], job["ctx"]["revert"])
         s.set_ctx(job["id"], merge_sha=sha, watch_until=s.now() + 7200, pending=None)
         s.move(job["id"], "done", "merged")
         s.event(
@@ -2919,6 +2921,8 @@ class Engine:
                 return
             if self.run_twice(job, bad):
                 return
+            if self.main_rule(job):
+                self.keep_log(job, bad)
             # Before the next read, which can fail: that this merge broke the branch is certain by now.
             self.blame(job)
             fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job, bad)
@@ -2957,6 +2961,66 @@ class Engine:
             watch_until=max(job["ctx"]["watch_until"], s.now() + 7200),
         )
         return True
+
+    def keep_log(self, job, bad):
+        """Save the end of the failed check's log for whoever builds the work again."""
+        try:
+            log = self.gh.failed_log(job["full_name"], bad[0][1] or "")
+        except GitHubError as e:
+            if e.retry_at:
+                raise
+            log = None
+        self.s.set_ctx(job["id"], broke_log=(log or "")[-4000:])
+
+    def rebuild(self, repo_id, sha):
+        """A merge that broke the default branch was undone. Plan its work again from what went wrong."""
+        s = self.s
+        jid = s.val(
+            "SELECT id FROM job WHERE repo_id=? AND json_extract(ctx_json,'$.merge_sha')=?",
+            repo_id,
+            sha,
+        )
+        old = s.job(jid) if jid else None
+        # Undoing a revert is not work to build again.
+        if not old or old["ctx"].get("revert") or not self.main_rule(old):
+            return
+        n, ctx = old["ctx"].get("redo", 0) + 1, old["ctx"]
+        if n > MAX_REDO:
+            s.send(
+                f"gave-up-{jid}",
+                "notify",
+                urgent=True,
+                text=f"{short(old)} broke the default branch three times. I reverted it and stopped building it.",
+            )
+            return
+        notes = (
+            f"This work was merged as PR #{old['pr_number']} and then reverted, because it broke "
+            f"{ctx.get('watch_failed') or 'CI'} on the default branch. Do not put the same change back. Find out why "
+            "it broke. If the design is at fault, plan a different design, or split the work. Include an acceptance "
+            "command that would have caught the break."
+        )
+        if ctx.get("broke_log"):
+            notes += "\nEnd of the failed check's log:\n" + prompts.fence(
+                "log", ctx["broke_log"]
+            )
+        new = s.insert(
+            "job",
+            repo_id=repo_id,
+            title="Rebuild: " + old["title"].removeprefix("Rebuild: "),
+            body=old["body"],
+            risk="normal",
+            state="ready",
+            state_since=s.now(),
+            priority=old["priority"],
+        )
+        s.set_ctx(new, redo=n, notes=notes)
+        # What was built on the undone work waits for the new one.
+        s.db.execute(
+            "INSERT OR IGNORE INTO job_dep SELECT job_id, ? FROM job_dep JOIN job ON job.id=job_id "
+            "WHERE needs_job_id=? AND state IN ('ready','waiting')",
+            (new, jid),
+        )
+        s.event("job_new", new, redo=n, instead_of=jid)
 
     def unbreak(self, repo_id):
         """Lift the pause a broken default branch set, leaving any pause the owner had set before it."""
@@ -3031,6 +3095,8 @@ class Engine:
         with s.tx():
             s.set_ctx(job["id"], broke=sha)
             s.event("main_broken", job["id"], sha=sha)
+            if self.main_rule(job) and job["ctx"].get("redo", 0) < MAX_REDO:
+                return  # reverted and built again, so the rules stay
             for rule_id in rules_of(job):
                 policy.suspend_for(
                     s,
@@ -3112,6 +3178,11 @@ class Engine:
         repo = self.repo(job)  # may fetch, so only once there is something to check
         repo.fetch()
         if not repo.reverted(job["ctx"]["merge_sha"], job["pr_number"]):
+            return
+        if ctx.get("broke") == ctx["merge_sha"] and self.main_rule(job):
+            s.set_ctx(
+                job["id"], reverted=True
+            )  # Foreman's own revert, dealt with there
             return
         what = f"{job['full_name']}: PR #{job['pr_number']} was reverted"
         with s.tx():
