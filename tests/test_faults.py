@@ -344,6 +344,8 @@ class Providers(Fault):
         self.assertEqual(opened[0]["until"], reset)
 
     def test_both_out_waits_with_a_time_then_a_canary_reopens(self):
+        # From midnight UTC, because a wait also ends when a new day of token caps begins.
+        self.clock.t += 86400 - self.clock.t % 86400
         n = self.issue()
         first = int(self.clock.t) + 3000
         self.plan("builder", {"limit": first}, {"limit": first + 3000}, BUILD)
