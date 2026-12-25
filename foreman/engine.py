@@ -2176,15 +2176,19 @@ class Engine:
             s.set_ctx(job["id"], watch_until=None)
         elif state == "failure":
             s.set_ctx(job["id"], watch_failed=", ".join(n for n, _ in bad)[:120])
-            # Read everything first: a failed read must leave the job watched.
+            # A failed read must leave the job watched.
             before_state, before = self.gh.ci(
                 job["full_name"],
                 self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
             )
+            known = {n for n, _ in before} if before_state == "failure" else set()
+            if {n for n, _ in bad} <= known:
+                s.set_ctx(job["id"], watch_until=None)
+                return
+            # Before the next read, which can fail: that this merge broke the branch is certain by now.
+            self.blame(job)
             fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job, bad)
-            self.broke_main(
-                job, bad, before if before_state == "failure" else [], fixed
-            )
+            self.broke_main(job, bad, fixed)
         elif s.now() >= job["ctx"]["watch_until"]:
             # "none" is a repository that runs nothing on its default branch.
             if state == "none":
@@ -2256,18 +2260,25 @@ class Engine:
                     return True
         return False
 
-    def broke_main(self, job, bad, before, fixed=False):
-        s = self.s
+    def blame(self, job):
+        """Record once that a merge broke the default branch, and suspend every rule that let it through."""
+        s, sha = self.s, job["ctx"]["merge_sha"]
+        if job["ctx"].get("broke") == sha:
+            return
         with s.tx():
-            s.set_ctx(job["id"], watch_until=None)
-            if {n for n, _ in bad} <= {n for n, _ in before}:
-                return
+            s.set_ctx(job["id"], broke=sha)
+            s.event("main_broken", job["id"], sha=sha)
             for rule_id in rules_of(job):
                 policy.suspend_for(
                     s,
                     rule_id,
                     f"{job['full_name']} PR #{job['pr_number']} broke the default branch",
                 )
+
+    def broke_main(self, job, bad, fixed=False):
+        s = self.s
+        with s.tx():
+            s.set_ctx(job["id"], watch_until=None)
             broke = (
                 f"{job['full_name']}: PR #{job['pr_number']} broke {', '.join(n for n, _ in bad)[:120]} on the "
                 "default branch"
@@ -2294,7 +2305,7 @@ class Engine:
                 ],
                 "Revert it",
                 "main_broken",
-                {"repo": job["full_name"], "paths": []},
+                {"repo": job["full_name"], "paths": [], "job": job["id"]},
                 repo_id=job["repo_id"],
             )
             s.send(f"question-{did}", "question", decision=did)

@@ -4,7 +4,7 @@ import re
 import unittest
 from unittest import mock
 
-from foreman import github, goals, policy, prompts
+from foreman import github, goals, policy, prompts, rollout
 from foreman.engine import short
 from foreman.git import Repo, Unreachable
 
@@ -444,8 +444,22 @@ class BrokenMain(Base):
             self.step(70)
         self.assertNotIn("watch_until", self.job(n)["ctx"])
 
+    def broken_merges(self):
+        name = "merges that broke a default branch"
+        rows = rollout.quality(self.s, 0)
+        return next(c["have"] for c in rows if c["name"] == name)
+
+    def test_every_broken_merge_counts_once_in_the_rollout_checks(self):
+        self.late_look(("failure", [("test", None)]))
+        self.assertTrue(self.question())
+        self.assertEqual(self.broken_merges(), 1)
+        repo = self.s.val("SELECT id FROM repo")
+        self.s.ask("It broke", [], "", "main_broken", {}, repo_id=repo)
+        self.assertEqual(self.broken_merges(), 2)
+
     def test_a_late_look_leaves_a_branch_fixed_since_alone(self):
         self.late_look("success")
+        self.assertEqual(self.broken_merges(), 1)
         self.assertFalse(self.paused())
         self.assertFalse(self.question())
         self.assertTrue(any("A later commit passes" in t for t in self.sent))
@@ -461,11 +475,16 @@ class BrokenMain(Base):
 
     def test_a_known_failure_is_told_when_the_rest_cannot_be_read(self):
         n = self.merged()
+        self.command("teach", category="ambiguous", repo="demo")
+        rule = self.s.val("SELECT id FROM policy_rule")
+        self.s.set_ctx(self.job(n)["id"], rule_ids=[rule])
         self.gh.checks[self.job(n)["ctx"]["merge_sha"]] = "failure"
         self.clock.t += 5 * 3600
         with mock.patch.object(Repo, "fetch", side_effect=Unreachable("no route")):
             for _ in range(7):
                 self.step(70)
+        self.assertEqual(self.s.val("SELECT state FROM policy_rule"), "suspended")
+        self.assertEqual(self.broken_merges(), 1)
         self.assertNotIn("watch_until", self.job(n)["ctx"])
         self.assertTrue(
             any("failed (test)" in t and "no route" in t for t in self.sent), self.sent

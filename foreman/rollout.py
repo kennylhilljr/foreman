@@ -136,8 +136,11 @@ def quality(s, since):
         "AND json_extract(r.data_json,'$.old')='done') HAVING count(*)>1)",
         since,
     )
+    # Older ones were recorded only as a question, which did not name the job.
     red = s.val(
-        "SELECT count(*) FROM decision WHERE category='main_broken' AND asked_at>=?",
+        "SELECT (SELECT count(*) FROM event WHERE kind='main_broken' AND at>=?) + (SELECT count(*) FROM decision "
+        "WHERE category='main_broken' AND json_extract(facts_json,'$.job') IS NULL AND asked_at>=?)",
+        since,
         since,
     )
     return [
