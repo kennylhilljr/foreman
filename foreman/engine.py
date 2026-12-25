@@ -41,7 +41,7 @@ UV_OFFLINE = ["uv sync --frozen --all-extras --offline || true"]
 # --only-binary does not cover a local folder, so "." or "-e ." in a requirements file would be built, and run, with the
 # network on. Only requirements named from an index are passed on; the rest is installed by the offline step.
 PIP_FILTER = r"""
-import contextlib, io, re, sys
+import codecs, contextlib, io, re, sys
 from pathlib import Path
 
 # Only what a version and a marker are written with. A "$" above all: pip puts a variable's value in place of ${NAME}.
@@ -147,12 +147,23 @@ def project(folder, extras, where):
         note("pyproject.toml has no readable [project] table, so the dependencies are not installed")
 
 
+def decoded(raw):
+    # As pip does. The marks of UTF-32 come first, because one of them starts with one of UTF-16's.
+    for marks, name in (
+        ((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE), "utf-32"),
+        ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE), "utf-16"),
+    ):
+        if raw.startswith(marks):
+            return raw.decode(name, "replace")
+    return raw.decode("utf-8-sig", "replace")
+
+
 def walk(path, constraint):
     global require, closed
     if (path, constraint) in seen or not path.is_file():
         return
     seen.add((path, constraint))
-    text = path.read_text(errors="replace").replace("\\\n", " ")
+    text = decoded(path.read_bytes()).replace("\\\n", " ")
     for number, line in enumerate(text.splitlines(), 1):
         line = re.split(r"(?:^|\s)#", line)[0].strip()
         hashes = re.findall(HASH, line)
@@ -174,7 +185,9 @@ def walk(path, constraint):
             (pins if constraint else hashed if hashes else plain).append(" ".join([line, *hashes]))
         else:
             # Never the whole line: an address can hold a password.
-            what = re.split(r"[= ]", line)[0] if line.startswith("-") else "a requirement naming a file or address"
+            what = "a requirement naming a file or address"
+            if line.startswith("-"):
+                what = re.split(r"[= ]", line)[0] if line.startswith("--") else line[:2]
             if source := SOURCE.match(line):
                 closed = what = source[0]
             print(f"left out of the online install: {path.name} line {number}: {what}", file=sys.stderr)

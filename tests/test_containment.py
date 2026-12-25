@@ -661,6 +661,18 @@ class Requirements(unittest.TestCase):
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
 
+    def test_a_file_with_a_byte_order_mark_is_read_as_pip_reads_it(self):
+        for encoding in ("utf-8-sig", "utf-16", "utf-32"):
+            (self.dir / "other.txt").write_bytes("six==1.16.0\n".encode(encoding))
+            rows, _ = self.filtered("-r other.txt\n")
+            self.assertEqual(rows, ["six==1.16.0"], encoding)
+
+    def test_a_password_after_a_short_option_is_not_printed(self):
+        for line in ("-egit+https://user:pw@host/x", "-fhttps://user:pw@host/wheels"):
+            _, said = self.filtered(line + "\n")
+            self.assertIn(f"line 1: {line[:2]}\n", said)
+            self.assertNotIn("pw", said)
+
     def test_private_package_names_are_not_asked_of_the_public_index(self):
         self.write("pyproject.toml", '[build-system]\nrequires = ["corp-build"]\n')
         rest = "corp>=1\ncorp-b==1 --hash=sha256:ab\n-e .\n"
