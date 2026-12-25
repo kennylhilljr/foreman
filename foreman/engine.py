@@ -58,7 +58,10 @@ require = False
 def named(text):
     # Whether this asks an index for a package and nothing else.
     name = re.match(r"[\w.-]*", text)[0].lower()
-    return bool(PLAIN.fullmatch(text)) and not re.search(r"\s-", text) and not name.endswith(ARCHIVE)
+    # pip takes everything before the marker, extras aside, for a file name when it ends like one: foo>=1.tar.gz.
+    whole = re.sub(r"\s*\[[^\]]*\]$", "", text.split(";")[0].strip()).lower()
+    plain = PLAIN.fullmatch(text) and not re.search(r"\s-", text)
+    return bool(plain) and not name.endswith(ARCHIVE) and not whole.endswith(ARCHIVE)
 
 
 def usable(dep):

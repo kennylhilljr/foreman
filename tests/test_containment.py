@@ -599,6 +599,20 @@ class Requirements(unittest.TestCase):
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
 
+    def test_a_version_that_ends_like_an_archive_is_not_installed_online(self):
+        bad = ["foo>=1.tar.gz", "foo==1.whl", "foo<2.ZIP ; python_version > '3'"]
+        bad += ["foo[x]>=1.zip", "foo>=1.tgz --hash=sha256:ab"]
+        listed = json.dumps(bad)
+        self.write(
+            "pyproject.toml",
+            f"[build-system]\nrequires = {listed}\n[project]\ndependencies = {listed}\n",
+        )
+        self.write("pins.txt", "\n".join(bad))
+        rows, _ = self.filtered("\n".join([*bad, "-c pins.txt", "-e .", "six>=1.0"]))
+        self.assertEqual(rows, ["six>=1.0"])
+        for name in ("build.txt", "hashed.txt", "constraints.txt"):
+            self.assertEqual(self.rows(name), [], name)
+
     def test_the_build_tools_of_a_local_project_are_installed_apart(self):
         tools = '[build-system]\nrequires = ["poetry-core>=1", "x @ https://host/x"]\n'
         for rest, wheels in (("", []), ('[project]\ndependencies = ["six"]\n', ["six"])):
