@@ -742,6 +742,48 @@ class Routing(Base):
         self.until(lambda: any("public or signed in" in t for t in self.sent))
 
 
+class Deploys(Base):
+    """The owner lets Foreman merge a deploy change only when it breaks nothing."""
+
+    def deploy(self, claimed=(), **decided):
+        n = self.issue()
+        for c in ("production_deploy", "breaking_api"):
+            self.command(
+                "teach",
+                category=c,
+                repo="demo",
+                confirmed=True,
+                guidance=f"About {c}.",
+            )
+        work = {"files": {"scripts/deploy.sh": "x\n", "migrations/1.sql": "x\n"}}
+        self.command(
+            "teach", category="migration", repo="demo", guidance="About migration."
+        )
+        if claimed:
+            work["result"] = {"claimed_categories": list(claimed)}
+        self.plan("builder", work)
+        self.plan("decider", {"result": {"answer": "Merge it", **decided}})
+        self.until(self.state_is(n, "needs_decision", "parked", "done"), 90)
+        return self.job(n)["state"]
+
+    def test_a_safe_deploy_change_is_merged_and_every_rule_is_read(self):
+        self.assertEqual(self.deploy(), "done")
+        prompt = self.calls("decider")[0]["prompt"]
+        self.assertIn("About production_deploy.", prompt)
+        self.assertIn("About migration.", prompt)
+
+    def test_a_breaking_deploy_change_goes_to_the_owner(self):
+        self.assertEqual(self.deploy(claimed=["breaking_api"]), "needs_decision")
+        self.assertEqual((self.calls("decider"), self.gh.merges), ([], []))
+
+    def test_an_unsure_answer_about_a_deploy_goes_to_the_owner(self):
+        self.assertEqual(self.deploy(confidence="low"), "needs_decision")
+        self.assertEqual(self.gh.merges, [])
+
+    def test_a_refused_deploy_goes_to_the_owner(self):
+        self.assertEqual(self.deploy(answer="Do not merge"), "needs_decision")
+
+
 class Said(Base):
     def test_a_planned_issue_reaches_the_builder_as_written(self):
         self.enable()

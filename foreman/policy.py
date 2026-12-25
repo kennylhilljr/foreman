@@ -239,8 +239,15 @@ def deciding(store, category, f, repo_id):
     return list(dict.fromkeys([category, *also]))
 
 
+def breaking_deploy(cats):
+    """A deploy change that breaks something is the owner's to decide, whatever the rules say."""
+    return {"production_deploy", "breaking_api"} <= set(cats)
+
+
 def all_decide(store, cats, f, repo_id):
     """Whether a decide rule covers every risky category. False when there is none to cover."""
+    if breaking_deploy(cats):
+        return False
     risky = [c for c in cats if c in ASK]
     rules = [find_rule(store, c, f, repo_id) for c in risky]
     return bool(risky) and all(r and r["action"] == "decide" for r in rules)
@@ -249,6 +256,8 @@ def all_decide(store, cats, f, repo_id):
 def route(store, cats, f, repo_id):
     """("decide"|"ask", category, rule). A change in several categories is decided only if every one may be."""
     cats = [c for c in cats if c in CATEGORIES] or ["other"]
+    if breaking_deploy(cats):
+        return "ask", "production_deploy", None
     results = []
     for c in cats:
         rule = find_rule(store, c, f, repo_id)

@@ -2032,6 +2032,12 @@ class Engine:
         ):
             self.to_owner(job, d["id"], d["question"])
             return
+        # A deploy goes ahead only on a sure yes. Anything else is the owner's call.
+        if "production_deploy" in cats and (
+            r["answer"] != d["recommended"] or r["confidence"] == "low"
+        ):
+            self.to_owner(job, d["id"], d["question"])
+            return
         # Every rule that lets this through, so that a bad merge suspends each of them.
         rules = [policy.find_rule(self.s, c, f, job["repo_id"]) for c in cats]
         self.s.set_ctx(
@@ -3722,16 +3728,18 @@ class Engine:
             if not d:
                 s.set_ctx(job["id"], pending=None)
                 return
-            rule = (
-                s.one("SELECT * FROM policy_rule WHERE id=?", d["rule_id"])
-                if d["rule_id"]
-                else None
+            # A change in several categories is decided under the guidance of each one's rule.
+            f = json.loads(d["facts_json"])
+            cats = policy.deciding(s, d["category"], f, job["repo_id"])
+            rules = [policy.find_rule(s, c, f, job["repo_id"]) for c in cats]
+            said = "\n".join(
+                dict.fromkeys(r["guidance"] for r in rules if r and r["guidance"])
             )
             # Guidance can hold an option label a model wrote, so it is fenced like the rest.
             guide = (
                 "The owner's guidance for this kind of question:\n"
-                + prompts.fence("guidance", rule["guidance"])
-                if rule and rule["guidance"]
+                + prompts.fence("guidance", said)
+                if said
                 else ""
             )
             text = prompts.render(
