@@ -62,6 +62,7 @@ class FakeGitHub:
             [],
             [],
         )
+        self.renamed = {}  # repo -> a default branch renamed since the last snapshot
         self.checks = {}  # sha -> (state, bad)
         self.default_ci = "success"
         self.fail = {}  # method name -> list of exceptions to raise first
@@ -148,7 +149,7 @@ class FakeGitHub:
                     "private": True,
                     "default_branch": "main",
                     "main_sha": self.sha(name),
-                    "main_ci": "success",
+                    "main_ci": self.default_ci,
                     "issue_count": len(issues),
                     "pr_count": len(prs),
                     "issues": issues,
@@ -163,6 +164,9 @@ class FakeGitHub:
             p["head"]["sha"] = self.sha(repo, p["head"]["ref"])
         return p
 
+    def default_branch(self, repo):
+        return self.renamed.get(repo, "main")
+
     def ci(self, repo, sha):
         self.boom("ci")
         got = self.checks.get(sha, self.default_ci)
@@ -171,6 +175,10 @@ class FakeGitHub:
             if isinstance(got, tuple)
             else (got, [("test", "")] if got in ("failure", "cancelled") else [])
         )
+
+    def passed(self, repo, sha):
+        state, names = self.ci(repo, sha)
+        return {n for n, _ in names} or {"test"} if state == "success" else set()
 
     def parent(self, repo, sha):
         return self.sha(repo, sha + "~1")
@@ -201,6 +209,7 @@ class FakeGitHub:
             "merged": False,
             "author": "bot",
             "head": {"ref": branch, "sha": self.sha(repo, branch)},
+            "base": {"ref": base},
         }
         self.boom("create_pr_after")
         return self.n

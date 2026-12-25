@@ -209,6 +209,7 @@ def result(e, a, r):
             acceptance=r["acceptance"],
             design=r["design"],
             assumptions=r["assumptions"],
+            contradictions=r.get("contradictions", []),
         )
         lines = "\n".join(f"- {i['title']}" for i in r["issues"][:15])
         extra = (
@@ -216,6 +217,10 @@ def result(e, a, r):
             if r["assumptions"]
             else ""
         )
+        if r.get("contradictions"):
+            extra += "\nThe request contradicts itself: " + "; ".join(
+                r["contradictions"][:6]
+            )
         s.send(
             f"goal-plan-{g['id']}-{a['id']}",
             "notify",
@@ -288,13 +293,15 @@ def file_or_give_up(e, g):
 
 def file_one(e, repo_name, repo_id, i, mark, goal_id):
     """File one planned issue. If the reply to an earlier try was lost, take the issue it made."""
-    # Planned text is a model's: it may mention nobody and close nothing.
-    i = {**i, "title": policy.neutral(i["title"]), "body": policy.neutral(i["body"])}
     s, body = e.s, body_for(i, mark)
+    # Planned text is a model's: on GitHub it may mention nobody and close nothing. The job keeps it as written.
+    title = policy.neutral(i["title"])
     # The mark is the last line, compared whole: one key can be the start of another.
-    n = e.gh.find_issue(repo_name, i["title"], mark)
+    n = e.gh.find_issue(repo_name, title, mark)
     if not n:
-        n = e.gh.create_issue(repo_name, i["title"], body, ["foreman"])
+        # The commands stay as written: a rebuild reads them back from the issue.
+        shown = body_for({**i, "body": policy.neutral(i["body"])}, mark)
+        n = e.gh.create_issue(repo_name, title, shown, ["foreman"])
     with s.tx():
         old = s.val("SELECT id FROM job WHERE repo_id=? AND issue_number=?", repo_id, n)
         if old:
@@ -521,7 +528,7 @@ def stop(e, gid, why="stopped by the owner"):
 
 def kill_attempts(e, column, key, why):
     """Stop the live workers of one job or goal, and drop results not yet applied. The column is job_id or goal_id."""
-    from . import workers
+    from . import budgets, workers
     from .engine import saved_pid, sweep
 
     for a in e.s.all(
@@ -532,6 +539,7 @@ def kill_attempts(e, column, key, why):
         pid = a["pid"] or saved_pid(rd)
         if workers.alive(pid, rd):
             workers.kill(pid)
+            budgets.estimate_killed(e.s, e.cfg, a)
         sweep(pid, rd)  # a worker that just exited may have left a server running
         e.s.finish_attempt(a["id"], a["fence"], "killed", "stopped", {"why": why})
     for a in e.s.all(

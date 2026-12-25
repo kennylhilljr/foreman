@@ -35,7 +35,7 @@ def reply(home, cid, wait=20):
         time.sleep(0.2)
     return {
         "ok": False,
-        "text": "Foreman has not picked this up yet. It is saved and will run when Foreman does.",
+        "text": "Foreman has not answered yet. The command is saved, and it runs or goes on when Foreman does.",
     }
 
 
@@ -164,6 +164,13 @@ def teach_from(e, d, scope, by, guidance, confirmed=False, action="decide"):
                 s, facts.get("categories", []), facts, o["repo_id"]
             ):
                 continue
+            # Questions that routing kept for the owner stay with the owner.
+            cats = policy.deciding(s, o["category"], facts, o["repo_id"])
+            if (
+                facts.get("owner_only")
+                or policy.route(s, cats, facts, o["repo_id"])[0] != "decide"
+            ):
+                continue
             if job["state"] == "needs_decision" and policy.matches(
                 rule, o["category"], facts, o["repo_id"]
             ):
@@ -248,6 +255,8 @@ def do_resume(e, m, repo=None):
     if repo:
         e.s.update("repo", repo_id(e.s, repo), paused=None)
         return f"{repo} is running again."
+    if e.s.meta("paused"):
+        e.s.restart_clocks()
     e.s.meta("paused", "")
     # Counted now: what the last tick found is gone after a restart and may be a day old after a pause.
     if budgets.spike(e.s, e.cfg):
@@ -273,6 +282,12 @@ def do_enable(e, m, repo, on=True):
     if on and not e.s.val("SELECT enabled FROM repo WHERE id=?", rid):
         e.s.restart_clocks(rid)
     e.s.update("repo", rid, enabled=1 if on else 0)
+    # A claim that was refused or given up is queued again by the next sync that finds the repository enabled.
+    e.s.db.execute(
+        "DELETE FROM outbox WHERE target='claim' AND json_extract(payload_json,'$.repo')=? "
+        "AND json_extract(payload_json,'$.refused')>0",
+        (name,),
+    )
     # An owner's "disable" holds against the rollout until they enable it again.
     if on:
         e.s.db.execute("DELETE FROM meta WHERE k=?", (f"off:{name}",))

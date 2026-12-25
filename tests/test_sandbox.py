@@ -277,6 +277,21 @@ class Text(unittest.TestCase):
         popup.main()
         self.assertFalse(seen[0][3].startswith("-"))
 
+    def test_popup_preselects_only_what_was_recommended(self):
+        q = {"id": 1, "question": "q", "options": ["Drop it", "Keep it"], "repo": False}
+        for recommended in ("", "Keep it"):
+            data = json.dumps({**q, "recommended": recommended, "home": "/tmp"})
+            with (
+                mock.patch.object(popup, "script", return_value=None) as script,
+                mock.patch.object(sys, "argv", ["p", data]),
+            ):
+                popup.main()
+            self.assertEqual(
+                script.call_args.args[1:],
+                ("Question: q", recommended, "Drop it", "Keep it"),
+            )
+            self.assertIn("default items d", script.call_args.args[0])
+
     def test_popup_keeps_the_answer_when_the_rule_needs_a_second_yes(self):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home)
