@@ -199,7 +199,8 @@ class GitHub:
             ):
                 # Its own name would look like one more failing check, and names are compared between commits.
                 told = shown["failed"]
-                if w["conclusion"] in cut_short:
+                # When no runner took a job, GitHub cancels the job and calls the run a failure.
+                if w["conclusion"] in cut_short + ("failure",):
                     told = told | shown["cut"]
                 if str(w.get("id")) not in told:
                     # It ended between the two reads, so which of its jobs failed is known at the next one.
