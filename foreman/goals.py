@@ -418,10 +418,33 @@ def dropped(s, job_id):
     return bool(job and job["ctx"].get("dropped"))
 
 
+def still_named(s, job_id, parts):
+    """What an earlier split filed, without the keys that stand for other work in the new plan."""
+    titles = {i["key"]: i["title"] for i in parts}
+    return {
+        k: j
+        for k, j in (s.job(job_id)["ctx"].get("split") or {}).items()
+        if k not in titles or titles[k] == (s.job(j) or {}).get("title")
+    }
+
+
+def given_up(s, job_id):
+    """Whether this part was parked by drop_split and its issue then closed without a merge."""
+    job = s.job(job_id)
+    return (
+        dropped(s, job_id)
+        and job["state"] == "done"
+        and not job["ctx"].get("merge_sha")
+    )
+
+
 def take_up(s, job_id):
     """A part that an earlier, unfinished split parked is wanted again."""
     with s.tx():
         if not dropped(s, job_id):
+            return
+        if s.job(job_id)["state"] == "done":  # merged by hand since
+            s.set_ctx(job_id, dropped=None)
             return
         # Its dependencies are the new plan's, which link() records.
         s.db.execute("DELETE FROM job_dep WHERE job_id=?", (job_id,))
@@ -444,14 +467,14 @@ def split(e, job, parts):
             mark = f"Split from #{job['issue_number']}, part {i['key']}." + (
                 f" Round {again}." if again else ""
             )
-            old = s.job(filed[i["key"]]) if i["key"] in filed else None
-            if old and old["state"] == "done":
-                # Its issue was closed after it was parked. Taking that one up again would end at the next sync.
-                mark += f" In place of #{old['issue_number']}."
             # The same title finds the issue already filed. New work under an old key is filed anew.
-            filed[i["key"]] = file_one(
-                e, job["full_name"], job["repo_id"], i, mark, job["goal_id"]
-            )
+            where = (e, job["full_name"], job["repo_id"], i)
+            jid = file_one(*where, mark, job["goal_id"])
+            while given_up(s, jid):
+                # Taking up a closed issue would end at the next sync. Its number leads to the one filed in its place.
+                instead = f"{mark} In place of #{s.job(jid)['issue_number']}."
+                jid = file_one(*where, instead, job["goal_id"])
+            filed[i["key"]] = jid
             take_up(s, filed[i["key"]])
             s.set_ctx(job["id"], split=filed)
     # A parked part the new plan no longer names stays parked, and nothing waits for it.

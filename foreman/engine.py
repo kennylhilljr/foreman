@@ -506,9 +506,7 @@ class Engine:
         tmp.replace(path)
         with s.tx():
             # All of them first: a new repository may already have the old name of a renamed one.
-            for r in snap["repos"]:
-                if r.get("id"):
-                    self.renamed(r["id"], r["full_name"])
+            self.renamed({r["id"]: r["full_name"] for r in snap["repos"] if r.get("id")})
         failed = False
         for r in snap["repos"]:
             error = None
@@ -652,32 +650,55 @@ class Engine:
                 if job["issue_number"] not in seen:
                     self.issue_closed(s.job(job["id"]))
 
-    def renamed(self, github_id, name):
-        """A renamed repository keeps its row, and so the owner's enable or disable."""
-        s, key = self.s, f"ghid:{github_id}"
-        old = s.meta(key)
-        s.meta(key, name)
-        if (
-            not old
-            or old == name
-            or s.val("SELECT 1 FROM repo WHERE full_name=?", name)
-        ):
-            return
-        s.db.execute("UPDATE repo SET full_name=? WHERE full_name=?", (name, old))
-        for kind in ("off", "owned_at"):
+    def renamed(self, now):
+        """now is {GitHub id: name}. A renamed repository keeps its row, and so the owner's enable or disable. All of
+        them move together, since one may take the name another gives up."""
+        s, repos = self.s, self.cfg["repos"]
+        moves = []
+        for gid, name in now.items():
+            old = s.meta(f"ghid:{gid}")
+            if old and old != name:
+                moves.append((gid, old, name))
+            else:
+                s.meta(f"ghid:{gid}", name)
+        while True:
+            left = {old for _, old, _ in moves}
+            free = [
+                m
+                for m in moves
+                if m[2] in left
+                or not s.val("SELECT 1 FROM repo WHERE full_name=?", m[2])
+            ]
+            if len(free) == len(moves):
+                break
+            moves = free  # a name still in use is tried again at the next sync
+        kept = {}
+        for gid, old, _ in moves:
+            kinds = {k: s.meta(f"{k}:{old}") for k in ("off", "owned_at")}
+            kept[gid] = (kinds, old if old in repos else s.meta(f"cfg:{old}"))
+        for gid, old, _ in moves:
             s.db.execute(
-                "UPDATE OR REPLACE meta SET k=? WHERE k=?",
-                (f"{kind}:{name}", f"{kind}:{old}"),
+                "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{gid}", old)
             )
-        repos, said = self.cfg["repos"], f"{old} is now called {name}."
-        entry = old if old in repos else s.meta(f"cfg:{old}")
-        if entry in repos and name not in repos:
-            s.meta(f"cfg:{name}", entry)
-            said += (
-                f" The settings under repos.{entry} in config.json still apply. They stop if you remove that "
-                f"entry before adding repos.{name}."
+            for k in ("off", "owned_at", "cfg"):
+                s.db.execute("DELETE FROM meta WHERE k=?", (f"{k}:{old}",))
+        for gid, old, name in moves:
+            kinds, entry = kept[gid]
+            s.db.execute(
+                "UPDATE repo SET full_name=? WHERE full_name=?", (name, f"moving:{gid}")
             )
-        s.send(f"renamed-{github_id}-{s.now()}", "notify", text=said)
+            for k, v in kinds.items():
+                if v is not None:
+                    s.meta(f"{k}:{name}", v)
+            s.meta(f"ghid:{gid}", name)
+            said = f"{old} is now called {name}."
+            if entry in repos and name not in repos:
+                s.meta(f"cfg:{name}", entry)
+                said += (
+                    f" The settings under repos.{entry} in config.json still apply. They stop if you remove that "
+                    f"entry before adding repos.{name}."
+                )
+            s.send(f"renamed-{gid}-{s.now()}", "notify", text=said)
 
     def issue_closed(self, job):
         """The issue of an unfinished job was closed, so its work stops."""
@@ -760,7 +781,8 @@ class Engine:
             job["id"],
             job["id"],
         )
-        if started:
+        # A part of a plan still being filed has no job_dep rows yet, but others may need it.
+        if started or s.job(job["id"])["ctx"].get("held"):
             goals.kill_job(self, job["id"], why)
         else:  # taking the label off makes a new job
             s.db.execute("DELETE FROM job WHERE id=?", (job["id"],))
@@ -1471,7 +1493,12 @@ class Engine:
             s.set_ctx(job["id"], plan=r["plan"])
         elif r["action"] == "split" and r["split"]:
             # Filed outside this transaction, one issue at a time, so a restart cannot file one twice.
-            s.set_ctx(job["id"], pending="split", parts=r["split"])
+            s.set_ctx(
+                job["id"],
+                pending="split",
+                parts=r["split"],
+                split=goals.still_named(s, job["id"], r["split"]),
+            )
         elif r["action"] == "close":
             self.ask(
                 job,

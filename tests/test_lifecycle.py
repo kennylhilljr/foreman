@@ -171,11 +171,33 @@ class Commands(Case):
         self.e.sync()
         self.command("enable", repo="demo", on=False)
         with self.s.tx():
-            self.e.renamed(7, REPO)
-            self.e.renamed(7, "me/renamed")
+            self.e.renamed({7: REPO})
+            self.e.renamed({7: "me/renamed"})
         self.assertIsNotNone(self.s.meta("off:me/renamed"))
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
+
+
+    def test_repositories_that_take_each_others_names_keep_their_rows(self):
+        self.gh.add_repo("me/b", {"README.md": "x"})
+        self.e.sync()
+        self.command("enable", repo="me/b", on=False)
+        ids = {
+            r["full_name"]: r["id"] for r in self.s.all("SELECT id, full_name FROM repo")
+        }
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+        # The one that takes a name comes before the one that gives it up; then the two swap.
+        for now in ({8: REPO, 7: "me/c"}, {8: "me/c", 7: REPO}):
+            with self.s.tx():
+                self.e.renamed(now)
+            rows = {
+                r["full_name"]: r["id"]
+                for r in self.s.all("SELECT id, full_name FROM repo")
+            }
+            self.assertEqual(rows, {now[7]: ids[REPO], now[8]: ids["me/b"]})
+            self.assertIsNotNone(self.s.meta(f"off:{now[8]}"))
+            self.assertIsNone(self.s.meta(f"off:{now[7]}"))
 
 
 class Labels(Case):
@@ -354,7 +376,8 @@ class Settled(Case):
     def split_again(self, jid, parts):
         self.command("park", job=jid)
         self.command("retry", job=jid)
-        self.s.set_ctx(jid, pending="split", parts=parts)
+        plan = {"action": "split", "split": parts, "risk": "normal"}
+        self.e.on_triage(self.s.job(jid), None, plan)
         goals.split(self.e, self.s.job(jid), parts)
         self.assertEqual(self.s.job(jid)["state"], "done")
 
@@ -384,6 +407,42 @@ class Settled(Case):
         self.sync_again()
         self.assertEqual(self.s.job(part)["state"], "done")
         self.check_can_start(new, b)
+
+    def test_the_part_filed_for_a_closed_one_is_found_again(self):
+        _, jid, part = self.half_split()
+        self.command("park", job=jid)
+        self.gh.close_issue(REPO, self.s.job(part)["issue_number"])
+        self.sync_again()
+        self.gh.fail["create_issue"] = [None, GitHubError("no", 422)]
+        with self.assertRaises(GitHubError):
+            self.split_again(jid, [A, B])
+        new = self.s.job(jid)["ctx"]["split"]["a"]
+        self.assertNotEqual(new, part)
+        self.split_again(jid, [A, B])
+        self.assertEqual(self.s.val("SELECT needs_job_id FROM job_dep"), new)
+        self.check_can_start(new)
+        self.assertEqual(self.s.job(part)["state"], "done")
+        b = self.s.val("SELECT body FROM job WHERE title=?", B["title"])
+        self.assertNotIn("In place of", b)
+
+    def test_new_work_under_the_key_of_a_finished_part_is_filed(self):
+        _, jid, part = self.half_split()
+        self.command("park", job=jid)
+        self.command("retry", job=part)
+        self.s.db.execute("UPDATE job SET state='done' WHERE id=?", (part,))
+        self.split_again(jid, [{**A, "title": "Something else"}, B])
+        new = self.s.val("SELECT id FROM job WHERE title='Something else'")
+        self.assertIsNotNone(new)
+        self.assertEqual(self.s.val("SELECT needs_job_id FROM job_dep"), new)
+
+    def test_what_needs_a_part_labeled_while_filing_waits_for_it(self):
+        _, jid, part = self.half_split()
+        n = self.s.job(part)["issue_number"]
+        self.gh.issues[(REPO, n)]["labels"].append("bot:stop")
+        self.sync_again()
+        self.assertEqual(self.s.job(part)["state"], "parked")
+        goals.split(self.e, self.s.job(jid), [A, B])
+        self.assertEqual(self.s.val("SELECT needs_job_id FROM job_dep"), part)
 
     def test_new_work_under_an_old_key_is_filed(self):
         _, jid, part = self.half_split()
@@ -515,7 +574,7 @@ class Settled(Case):
 
     def test_the_split_comment_names_no_missing_part(self):
         _, jid, part = self.half_split()
-        self.e.drop(self.s.job(part), {"bot:stop"})
+        self.s.db.execute("DELETE FROM job WHERE id=?", (part,))
         goals.split(self.e, self.s.job(jid), [A, B])
         said = self.s.val(
             "SELECT payload_json FROM outbox WHERE idem_key LIKE 'split%'"
