@@ -208,6 +208,8 @@ class Commands(Case):
             self.e.renamed({7: "me/b", 8: "me/c"})
         self.assertEqual(self.e.repo_cfg("me/b"), {})
         self.assertEqual(self.e.repo_cfg("me/c"), {"checks": ["true"]})
+        self.s.meta("cfg:me/b", "me/removed")  # an entry that was there and is no more
+        self.assertEqual(self.e.repo_cfg("me/b"), {})
         repos["me/b"] = {"checks": ["false"]}
         self.assertEqual(self.e.repo_cfg("me/b"), {"checks": ["false"]})
 
@@ -873,6 +875,40 @@ class ManyRepositories(Case):
         job = self.s.job(jid)
         self.assertEqual((job["full_name"], job["state"]), ("me/renamed", "ready"))
         self.assertEqual(self.s.val("SELECT count(*) FROM job"), 1)
+
+    def test_a_new_repository_does_not_take_the_row_of_a_missing_one(self):
+        snapshot = self.gh.snapshot
+        names = {7: REPO}
+
+        def with_ids():
+            out = snapshot()
+            row = out["repos"][0]
+            empty = {**row, "issues": [], "issue_count": 0}
+            out["repos"] = [
+                {**(row if i == 7 else empty), "id": i, "full_name": name}
+                for i, name in names.items()
+            ]
+            return out
+
+        def rows():
+            found = self.s.all("SELECT id, full_name, enabled FROM repo")
+            return {r["full_name"]: (r["id"], r["enabled"]) for r in found}
+
+        self.gh.snapshot = with_ids
+        self.gh.issue(REPO, "A")
+        self.enable()
+        jid, (first, _) = self.s.val("SELECT id FROM job"), rows()[REPO]
+        names = {8: REPO}  # the first was renamed and archived
+        self.sync_again()
+        self.assertEqual(rows()[f"{REPO}.gone{first}"], (first, 1))
+        second, on = rows()[REPO]
+        self.assertEqual(on, 0)
+        self.assertEqual(self.s.job(jid)["state"], "ready")
+        names = {8: REPO, 7: "me/back"}
+        self.sync_again()
+        self.assertEqual(rows(), {"me/back": (first, 1), REPO: (second, 0)})
+        job = self.s.job(jid)
+        self.assertEqual((job["full_name"], job["state"]), ("me/back", "ready"))
 
     def test_a_repository_that_cannot_be_read_stops_no_other_and_is_reported(self):
         other = "me/other"

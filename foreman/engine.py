@@ -457,7 +457,7 @@ class Engine:
         left = name in repos and s.meta(f"cfg-left:{name}") == as_text(repos[name])
         if old in repos and (left or not repos.get(name)):
             return old
-        return None if left and not old else name
+        return None if left else name
 
     # ---------- commands from the CLI, web page and chat ----------
 
@@ -672,29 +672,43 @@ class Engine:
         """now is {GitHub id: name}. A renamed repository keeps its row, and so the owner's enable or disable. All of
         them move together, since one may take the name another gives up."""
         s, repos = self.s, self.cfg["repos"]
-        moves, said = [], {}
+        moves, said, new = [], {}, []
+        # Ids missing from this sync, by the name they had: deleted, archived or renamed out of sight.
+        missing = {
+            r["v"]: r["k"]
+            for r in s.all("SELECT k, v FROM meta WHERE k LIKE 'ghid:%'")
+            if r["k"].removeprefix("ghid:") not in {str(gid) for gid in now}
+        }
         for gid, name in now.items():
             old = s.meta(f"ghid:{gid}")
             if old and old != name:
                 moves.append((old, name))
                 said[old] = f"{old} is now called {name}."
+            elif not old and name in missing:
+                new.append(name)
+            elif name in missing:  # the row is this one's, so the other may not come back for it
+                s.db.execute("DELETE FROM meta WHERE k=?", (missing[name],))
             s.meta(f"ghid:{gid}", name)
         left = {old for old, _ in moves}
         used = {r["full_name"] for r in s.all("SELECT full_name FROM repo")}
-        for old, name in list(moves):
+        for old, name in [*moves, *((None, name) for name in new)]:
             row = s.val("SELECT id FROM repo WHERE full_name=?", name)
             if row and name not in left:
                 # GitHub gave the name away, so this row's own repository is gone, or missing from this sync.
                 aside = f"{name}.gone{row}"
                 moves.append((name, aside))
-                s.db.execute(
-                    "UPDATE meta SET v=? WHERE v=? AND k LIKE 'ghid:%' AND k NOT IN "
-                    "(SELECT 'ghid:'||value FROM json_each(?))",
-                    (aside, name, json.dumps(list(now))),
-                )
-                said[old] += (
-                    f" Another repository had that name before. Its jobs are now listed under {aside}."
-                )
+                if name in missing:
+                    s.meta(missing[name], aside)
+                jobs = f"Its jobs are now listed under {aside}."
+                if old:
+                    said[old] += f" Another repository had that name before. {jobs}"
+                else:
+                    s.send(
+                        f"replaced-{aside}-{s.now()}",
+                        "notify",
+                        text=f"{name} is a new repository under a name another one had. {jobs} The new one starts "
+                        f"turned off. To turn it on: foreman enable {name}",
+                    )
         kept = {}
         for old, _ in moves:
             notes = [
