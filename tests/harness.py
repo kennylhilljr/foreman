@@ -176,6 +176,10 @@ class FakeGitHub:
             else (got, [("test", "")] if got in ("failure", "cancelled") else [])
         )
 
+    def passed(self, repo, sha):
+        state, names = self.ci(repo, sha)
+        return {n for n, _ in names} or {"test"} if state == "success" else set()
+
     def parent(self, repo, sha):
         return self.sha(repo, sha + "~1")
 

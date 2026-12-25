@@ -214,6 +214,17 @@ class GitHub:
         passed = any(s == "success" for _, s, _ in states)
         return ("success" if passed else "skipped"), []
 
+    def passed(self, repo, sha):
+        """The names of the checks and workflows that passed on a commit."""
+        runs = self.listed(f"repos/{repo}/commits/{sha}/check-runs", "check_runs")
+        said = self.listed(f"repos/{repo}/commits/{sha}/status", "statuses")
+        # ci() names a workflow that failed before it had any job.
+        flows = self.listed(
+            f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
+        )
+        names = {c["name"] for c in runs + flows if c["conclusion"] == "success"}
+        return names | {s["context"] for s in said if s["state"] == "success"}
+
     def rerun(self, repo, urls):
         """Run again the Actions jobs that were cut short, given their check or run URLs. A run that is already going
         again is left alone, so asking twice is safe. Returns how many runs were asked for."""

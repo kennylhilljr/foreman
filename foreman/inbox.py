@@ -164,11 +164,7 @@ def teach_from(e, d, scope, by, guidance, confirmed=False, action="decide"):
             ):
                 continue
             # Questions that routing kept for the owner stay with the owner.
-            cats = [o["category"]] + [
-                c
-                for c in facts.get("categories", [])
-                if c in policy.ASK and c != o["category"]
-            ]
+            cats = policy.deciding(s, o["category"], facts, o["repo_id"])
             if (
                 facts.get("owner_only")
                 or policy.route(s, cats, facts, o["repo_id"])[0] != "decide"

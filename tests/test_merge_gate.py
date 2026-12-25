@@ -207,6 +207,38 @@ class AlwaysAsk(Base):
         self.assertEqual(self.question()["category"], "dependency")
 
 
+    def test_a_rule_for_one_category_does_not_lift_an_ask_rule_for_another(self):
+        jobs = [self.issue(), self.issue()]
+        self.command("teach", category="dependency", action="ask", repo="demo")
+        files = {"src/package.json": "{}\n", "migrations/1.sql": "x\n"}
+        # Each builder is asked once about the file outside its plan.
+        self.plan("builder", *[{"files": files}] * 4)
+        rows = "SELECT * FROM decision WHERE answer IS NULL ORDER BY id"
+        self.until(lambda: len(self.s.all(rows)) == 2, 120)
+        first, second = self.s.all(rows)
+        self.assertEqual(second["category"], "migration")
+        said = self.command(
+            "answer", decision=first["id"], label="Do not merge", next_time="repo"
+        )
+        self.assertTrue(said["ok"], said)
+        states = [self.job(n)["state"] for n in jobs]
+        self.assertIn("needs_decision", states)
+        self.assertNotIn("It also covers", str(said))
+
+    def test_an_ask_rule_taught_while_the_decider_holds_the_question(self):
+        n = self.issue()
+        self.until(self.state_is(n, "building"))
+        facts = {"categories": ["dependency"], "paths": ["package.json"]}
+        options = [("A", "answer"), ("B", "answer")]
+        self.e.ask(self.job(n), "Which?", options, "A", "ambiguous", facts)
+        self.assertEqual(self.job(n)["ctx"]["pending"], "decider")
+        self.command("teach", category="dependency", action="ask", repo="demo")
+        said = {"answer": "A", "reason": "r", "confidence": "high"}
+        self.e.on_decider(self.job(n), None, said)
+        self.assertIsNone(self.question()["answer"])
+        self.assertEqual(self.job(n)["state"], "needs_decision")
+
+
 class DependencyCI(Base):
     def test_the_live_commit_must_pass(self):
         self.enable()
@@ -254,7 +286,10 @@ class Checks(unittest.TestCase):
     def ci(self, *args, **kw):
         return self.read(*args, **kw)[0]
 
-    def read(self, runs=(), statuses=(), workflows=()):
+    def read(self, *args, **kw):
+        return self.reader(*args, **kw).ci("me/demo", "abc")
+
+    def reader(self, runs=(), statuses=(), workflows=()):
         rows = {
             "check_runs": list(runs),
             "statuses": list(statuses),
@@ -267,7 +302,7 @@ class Checks(unittest.TestCase):
 
         gh = github.GitHub.__new__(github.GitHub)
         gh.read = read
-        return gh.ci("me/demo", "abc")
+        return gh
 
     def done(self, conclusion):
         return {"name": "c", "status": "completed", "conclusion": conclusion}
@@ -288,6 +323,14 @@ class Checks(unittest.TestCase):
         skipped, passed = self.done("skipped"), self.done("success")
         self.assertEqual(self.ci([skipped]), "skipped")
         self.assertEqual(self.ci([skipped, passed]), "success")
+
+    def test_only_what_ran_and_passed_is_named(self):
+        gh = self.reader(
+            [self.done("success"), {**self.done("skipped"), "name": "docs"}],
+            [{"context": "preview", "state": "success"}],
+            [{**self.done("success"), "name": "flow"}],
+        )
+        self.assertEqual(gh.passed("me/demo", "abc"), {"c", "preview", "flow"})
 
     def test_a_run_that_ran_no_job_is_not_a_pass(self):
         status = [{"context": "preview", "state": "success"}]
@@ -406,6 +449,10 @@ class BrokenMain(Base):
         self.assertFalse(self.paused())
         self.assertFalse(self.question())
         self.assertTrue(any("A later commit passes" in t for t in self.sent))
+
+    def test_a_later_commit_that_did_not_run_the_check_proves_nothing(self):
+        self.late_look(("success", [("docs", None)]))
+        self.assertTrue(self.paused())
 
     def test_a_late_look_still_pauses_a_branch_that_fails(self):
         # Another check fails there, so the one the merge broke may not have run.

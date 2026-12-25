@@ -219,6 +219,17 @@ def find_rule(store, category, f, repo_id):
     )
 
 
+def deciding(store, category, f, repo_id):
+    """The categories that settle who answers a question: its own, and those of the change that are risky or that
+    the owner always wants to be asked about."""
+    also = []
+    for c in f.get("categories", []):
+        rule = find_rule(store, c, f, repo_id)
+        if c in ASK or (rule and rule["action"] == "ask"):
+            also.append(c)
+    return list(dict.fromkeys([category, *also]))
+
+
 def all_decide(store, cats, f, repo_id):
     """Whether a decide rule covers every risky category. False when there is none to cover."""
     risky = [c for c in cats if c in ASK]

@@ -1320,9 +1320,7 @@ class Engine:
             return
         # Routed again: a rule may have been removed or suspended since the question was handed over.
         f = json.loads(d["facts_json"])
-        cats = [d["category"]] + [
-            c for c in f.get("categories", []) if c in policy.ASK and c != d["category"]
-        ]
+        cats = policy.deciding(self.s, d["category"], f, job["repo_id"])
         if policy.route(self.s, cats, f, job["repo_id"])[0] == "ask" or (
             f.get("strict") and not policy.all_decide(self.s, cats, f, job["repo_id"])
         ):
@@ -1564,9 +1562,7 @@ class Engine:
         ):
             owner_only = True
         f = {**job["ctx"].get("facts", {}), "repo": job["full_name"], **facts}
-        cats = [category] + [
-            c for c in f.get("categories", []) if c in policy.ASK and c != category
-        ]
+        cats = policy.deciding(s, category, f, job["repo_id"])
         action, cat, rule = policy.route(s, cats, f, job["repo_id"])
         if strict:
             # A high-risk merge needs a rule for every risky category; risk from the plan alone has none.
@@ -2157,7 +2153,7 @@ class Engine:
                 job["full_name"],
                 self.gh.parent(job["full_name"], job["ctx"]["merge_sha"]),
             )
-            fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job)
+            fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job, bad)
             self.broke_main(
                 job, bad, before if before_state == "failure" else [], fixed
             )
@@ -2213,9 +2209,9 @@ class Engine:
                 return ("success" if other else state), bad
         return "pending", []
 
-    def fixed_since(self, job):
-        """Whether the default branch passes again. The newest later commit with a result decides. One that fails
-        another check is no proof: the check this merge broke may not have run on it."""
+    def fixed_since(self, job, bad):
+        """Whether the default branch passes again: every check this merge broke passed on a later commit, and
+        nothing failed on it or after it. A commit that did not run those checks proves nothing."""
         repo = self.repo(job)
         repo.fetch()
         later = repo.m(
@@ -2225,8 +2221,11 @@ class Engine:
         )
         for commit in later.split()[:20]:
             state = self.gh.ci(job["full_name"], commit)[0]
-            if state in ("success", "failure"):
-                return state == "success"
+            if state == "failure":
+                return False
+            if state == "success":
+                if {n for n, _ in bad} <= self.gh.passed(job["full_name"], commit):
+                    return True
         return False
 
     def broke_main(self, job, bad, before, fixed=False):
