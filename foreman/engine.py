@@ -449,16 +449,15 @@ class Engine:
         return self.cfg["repos"].get(self.cfg_entry(name), {})
 
     def cfg_entry(self, name):
-        """The name of the entry under repos in config.json that applies to a repository."""
+        """The name of the entry under repos in config.json that applies to a repository, or None."""
         repos, s = self.cfg["repos"], self.s
         # A renamed repository keeps its old entry until config.json gets one for the new name. An entry that another
         # repository of that name left behind does not count until the owner changes it.
         old = s.meta(f"cfg:{name}")
-        if old in repos and (
-            not repos.get(name) or s.meta(f"cfg-left:{name}") == as_text(repos[name])
-        ):
+        left = name in repos and s.meta(f"cfg-left:{name}") == as_text(repos[name])
+        if old in repos and (left or not repos.get(name)):
             return old
-        return name
+        return None if left and not old else name
 
     # ---------- commands from the CLI, web page and chat ----------
 
@@ -703,6 +702,8 @@ class Engine:
                 for kind, end in (
                     ("off", ""),
                     ("owned_at", ""),
+                    ("red", ""),
+                    ("unread", ""),
                     ("dep", "#"),
                     ("dep-skipped", "#"),
                     ("cut", "@"),
@@ -715,9 +716,7 @@ class Engine:
                 )
             ]
             kept[old] = (notes, self.cfg_entry(old))
-            s.db.execute(
-                "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{old}", old)
-            )
+            self.move_name(old, f"moving:{old}")
             for k in (
                 f"cfg:{old}",
                 f"cfg-left:{old}",
@@ -726,9 +725,7 @@ class Engine:
                 s.db.execute("DELETE FROM meta WHERE k=?", (k,))
         for old, name in moves:
             notes, entry = kept[old]
-            s.db.execute(
-                "UPDATE repo SET full_name=? WHERE full_name=?", (name, f"moving:{old}")
-            )
+            self.move_name(f"moving:{old}", name)
             for kind, rest, v in notes:
                 s.meta(f"{kind}:{name}{rest}", v)
             more = ""
@@ -746,8 +743,24 @@ class Engine:
                     )
                 else:  # added ahead of the rename
                     more = ""
+            elif entry != name and name in repos and name in used:
+                s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                more = (
+                    f" The settings under repos.{name} in config.json were for the repository that had the name "
+                    "before, so they do not apply until you change them."
+                )
             if old in said:
                 s.send(f"renamed-{old}-{s.now()}", "notify", text=said[old] + more)
+
+    def move_name(self, old, new):
+        """The row of a repository, and the writes to GitHub that still wait."""
+        s = self.s
+        s.db.execute("UPDATE repo SET full_name=? WHERE full_name=?", (new, old))
+        s.db.execute(
+            "UPDATE outbox SET payload_json=json_set(payload_json,'$.repo',?) "
+            "WHERE confirmed_at IS NULL AND json_extract(payload_json,'$.repo')=?",
+            (new, old),
+        )
 
     def issue_closed(self, job):
         """The issue of an unfinished job was closed, so its work stops."""

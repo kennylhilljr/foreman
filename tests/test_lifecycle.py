@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from foreman import goals, workers
+from foreman import goals, outbox, workers
 from foreman.git import GitError
 from foreman.github import GitHubError
 
@@ -183,6 +183,34 @@ class Commands(Case):
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
 
+    def test_writes_that_wait_follow_a_renamed_repository(self):
+        self.gh.add_repo("me/b", {"README.md": "x"})
+        self.e.sync()
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+            for name in (REPO, "me/b"):
+                self.s.send(f"c-{name}", "comment", repo=name, number=1, body=name)
+            self.e.renamed({7: "me/b", 8: REPO})
+        outbox.deliver(self.e)
+        self.assertEqual(
+            {(c["repo"], c["body"]) for c in self.gh.posted},
+            {("me/b", REPO), (REPO, "me/b")},
+        )
+
+    def test_a_repository_without_settings_does_not_take_over_those_left_behind(self):
+        self.gh.add_repo("me/b", {"README.md": "x"})
+        repos = self.e.cfg["repos"]
+        repos["me/b"] = {"checks": ["true"]}
+        self.addCleanup(repos.pop, "me/b")
+        self.e.sync()
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+            self.e.renamed({7: "me/b", 8: "me/c"})
+        self.assertEqual(self.e.repo_cfg("me/b"), {})
+        self.assertEqual(self.e.repo_cfg("me/c"), {"checks": ["true"]})
+        repos["me/b"] = {"checks": ["false"]}
+        self.assertEqual(self.e.repo_cfg("me/b"), {"checks": ["false"]})
+
     def test_settings_follow_a_repository_onto_a_name_with_an_entry(self):
         self.gh.add_repo("me/b", {"README.md": "x"})
         repos = self.e.cfg["repos"]
@@ -214,11 +242,23 @@ class Commands(Case):
         self.e.sync()
         with self.s.tx():
             self.e.renamed({7: REPO, 8: "me/demo2"})
-            for k in (f"dep:{REPO}#7", f"dep-skipped:{REPO}#8", f"cut:{REPO}@abc"):
+            for k in (
+                f"dep:{REPO}#7",
+                f"dep-skipped:{REPO}#8",
+                f"cut:{REPO}@abc",
+                f"red:{REPO}",
+                f"unread:{REPO}",
+            ):
                 self.s.meta(k, "old")
             self.s.meta("dep:me/demo2#7", "other")
             self.e.renamed({7: "me/new", 8: "me/demo2"})
-        for k in ("dep:me/new#7", "dep-skipped:me/new#8", "cut:me/new@abc"):
+        for k in (
+            "dep:me/new#7",
+            "dep-skipped:me/new#8",
+            "cut:me/new@abc",
+            "red:me/new",
+            "unread:me/new",
+        ):
             self.assertEqual(self.s.meta(k), "old", k)
         self.assertIsNone(self.s.meta(f"dep:{REPO}#7"))
         self.assertEqual(self.s.meta("dep:me/demo2#7"), "other")
