@@ -263,6 +263,9 @@ PIP_OFFLINE = (
     # A failure here does not stop the run, so it is said, for on_verify to pass on.
     '-r "$f" || echo "foreman setup: the offline install of $f failed"; done'
 )
+# Downloads Rust packages without building any. Run from outside the checkout, because cargo and rustup would
+# otherwise read settings there that can name programs to run.
+CARGO_ONLINE = 'at="$PWD"; cd "$TMPDIR" && cargo fetch --locked --manifest-path "$at"/{manifest} || true'
 BROKE = "the default branch broke after a merge"
 # Changed files of these kinds may be binary. Any other binary file goes back to the builder.
 BINARY_NAMES = tuple(
@@ -518,7 +521,9 @@ class Engine:
         tmp.replace(path)
         with s.tx():
             # All of them first: a new repository may already have the old name of a renamed one.
-            self.renamed({r["id"]: r["full_name"] for r in snap["repos"] if r.get("id")})
+            self.renamed(
+                {r["id"]: r["full_name"] for r in snap["repos"] if r.get("id")}
+            )
         failed = {}
         for r in snap["repos"]:
             name = r["full_name"]
@@ -688,7 +693,9 @@ class Engine:
                 said[old] = f"{old} is now called {name}."
             elif not old:
                 new.append(name)
-            elif name in missing:  # the row is this one's, so the other may not come back for it
+            elif (
+                name in missing
+            ):  # the row is this one's, so the other may not come back for it
                 s.db.execute("DELETE FROM meta WHERE k=?", (missing[name],))
             s.meta(f"ghid:{gid}", name)
         left = {old for old, _ in moves}
@@ -1058,9 +1065,7 @@ class Engine:
                 self.stuck.add(key)
                 n = re.match(r"(?:job-|check-)?(\d+)", d.name)
                 job = n and self.s.val("SELECT id FROM job WHERE id=?", int(n[1]))
-                self.s.event(
-                    "stuck_folder", job, folder=str(d.relative_to(self.home))
-                )
+                self.s.event("stuck_folder", job, folder=str(d.relative_to(self.home)))
 
     def kill_orphans(self, doomed):
         """Kill the detached processes in the folders under work whose name doomed() accepts.
@@ -2868,7 +2873,11 @@ class Engine:
             bad = job["ctx"].get("watch_failed")
             self.stop_watching(
                 job,
-                (f"failed ({bad}), and I could not read" if bad else "could not be read, nor")
+                (
+                    f"failed ({bad}), and I could not read"
+                    if bad
+                    else "could not be read, nor"
+                )
                 + f" whether the default branch is broken now: {str(error)[:200]}. I did not pause merges",
             )
 
@@ -3810,6 +3819,12 @@ def setup_steps(work):
     elif list(work.glob("requirements*.txt")):
         online += [PIP_ONLINE]
         offline += [PIP_OFFLINE]
+    for depth in ("", "*/", "*/*/"):
+        for lock in sorted(work.glob(f"{depth}Cargo.lock")):
+            where = lock.parent.relative_to(work)
+            if "node_modules" not in where.parts:
+                manifest = shlex.quote(str(where / "Cargo.toml"))
+                online += [CARGO_ONLINE.format(manifest=manifest)]
     return online, offline
 
 

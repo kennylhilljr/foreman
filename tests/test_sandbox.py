@@ -75,6 +75,7 @@ class Commands(unittest.TestCase):
             # A program that drops git's own variables still finds a home folder it may read.
             "git init -q u && env -u GIT_CONFIG_GLOBAL git -C u status -s",
             'touch "$HOME/x"',
+            'python3 -c \'import os, pty; a, b = pty.openpty(); os.write(b, b"x"); assert os.read(a, 1) == b"x"\'',
             "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); socket.create_connection(s.getsockname())'",
         ):
             self.assertTrue(self.ok(c), c)
