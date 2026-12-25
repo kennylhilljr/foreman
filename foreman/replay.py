@@ -350,7 +350,8 @@ def execute(cfg, run, out, stop):
     work, run_dir = out / "work" / str(run["n"]), out / "runs" / str(run["n"])
     start, p = time.monotonic(), None
     try:
-        repo = Repo(cfg, None, case["repo"], case["default_branch"])
+        # Its own private folders: a daemon that starts meanwhile empties the ones beside the mirrors.
+        repo = Repo(cfg, None, case["repo"], case["default_branch"], temps=out)
         if role == "triage":
             checkout(repo, work, case["base_sha"], case["base_sha"])
         else:

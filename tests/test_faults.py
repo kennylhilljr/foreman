@@ -17,7 +17,14 @@ from foreman import budgets, inbox, outbox, watch, workers
 from foreman.git import GitError, Repo, Unreachable
 from foreman.github import GitHubError
 
-from foreman.engine import NODE_HEADERS, PIP_ONLINE, UV_OFFLINE, UV_ONLINE, setup_steps
+from foreman.engine import (
+    NODE_HEADERS,
+    PIP_OFFLINE,
+    PIP_ONLINE,
+    UV_OFFLINE,
+    UV_ONLINE,
+    setup_steps,
+)
 
 from .harness import BUILD, REPO, Case, git
 
@@ -527,14 +534,15 @@ class Safety(Fault):
             ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS],
         )
         self.assertEqual(specs[0]["commands"][0], "npm rebuild || true")
-        self.assertEqual(specs[0]["cache"], str(self.home / "cache" / "me__demo"))
+        job = self.job(n)["id"]
+        self.assertEqual(specs[0]["cache"], str(self.home / "cache/verify" / str(job)))
 
     def test_python_packages_are_installed_from_the_files_that_name_them(self):
         work = self.tmp / "py"
         work.mkdir()
         self.assertEqual(setup_steps(work), ([], []))
         (work / "requirements-dev.txt").write_text("pytest\n")
-        self.assertEqual(setup_steps(work), ([PIP_ONLINE], []))
+        self.assertEqual(setup_steps(work), ([PIP_ONLINE], [PIP_OFFLINE]))
         (work / "uv.lock").write_text("")
         self.assertEqual(setup_steps(work), (UV_ONLINE, UV_OFFLINE))
         # Building a package runs its code, so nothing is built while the network is on.
@@ -1480,32 +1488,73 @@ class Stuck(Fault):
         n = self.issue()
         self.plan("builder", {"hang": 60})
         self.running("builder")
-        mine = f"job-{self.job(n)['id']}"
-        start = (
-            "import subprocess, sys; print(subprocess.Popen(['sleep', '60'], cwd=sys.argv[1], "
-            "start_new_session=True, stdin=-3, stdout=-3, stderr=-3).pid)"
-        )
-        pids = {}
-        for where in ("job-9999", mine, "elsewhere"):
-            (work / where).mkdir(parents=True, exist_ok=True)
-            out = subprocess.run(
-                [sys.executable, "-c", start, str(work / where)],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            pids[where] = int(out)
-            self.addCleanup(end, pids[where])
+        jid = self.job(n)["id"]
+        mine = f"job-{jid}"
+        # Only the builder is live, so no test clone of the job is in use.
+        dead = ("job-9999", "check-9999-ab", f"check-{jid}-cd")
+        pids = {w: self.detached(work / w) for w in (*dead, mine, "elsewhere")}
         self.e.poll_at.pop("leftovers", None)
         self.e.leftovers()
+        self.assert_running(pids, {mine, "elsewhere"})
+
+    @unittest.skipUnless(sys.platform == "darwin", "orphans go to launchd on a Mac")
+    def test_a_test_clone_is_emptied_before_it_is_removed(self):
+        work = self.home / "work"
+        n = self.issue()
+        self.e.sync()  # a job, with no worker of its own
+        jid = self.job(n)["id"]
+        self.s.start_attempt("verify", "local", "local", self.e.host, 3600, job_id=jid)
+        live, gone = f"check-{jid}-ab", "check-9999-cd"
+        pids = {w: self.detached(work / w) for w in (live, gone)}
+        self.e.tidy()
+        self.assert_running(pids, {live})  # its tests are running
+        self.assertEqual([p.name for p in work.glob("check-*")], [live])
+        self.e.drop_checks(jid)
+        self.assert_running(pids, set())
+        self.assertEqual(list(work.glob("check-*")), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "orphans go to launchd on a Mac")
+    def test_what_a_detached_server_started_is_killed_too(self):
+        folder, said = self.home / "work" / "check-9999-ab", self.tmp / "child"
+        serve = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen(['sleep', '60'], start_new_session=True); "
+            "pathlib.Path(sys.argv[1]).write_text(f'{p.pid}.'); time.sleep(60)"
+        )
+        server = self.detached(folder, sys.executable, "-c", serve, str(said))
+        # Not with until(): its steps clean up too.
         for _ in range(100):
-            if not running(pids["job-9999"]):
+            if said.exists() and said.read_text().endswith("."):
                 break
             self.pause_for()
-        self.assertEqual(
-            {k: running(p) for k, p in pids.items()},
-            {"job-9999": False, mine: True, "elsewhere": True},
+        child = int(said.read_text()[:-1])
+        self.addCleanup(end, child)
+        self.e.tidy()
+        self.assert_running({"server": server, "child": child}, set())
+        self.assertFalse(folder.exists())
+
+    def detached(self, folder, *command):
+        """A process of its own session whose parent is gone, sitting in folder."""
+        folder.mkdir(parents=True, exist_ok=True)
+        start = (
+            "import subprocess, sys; print(subprocess.Popen(sys.argv[2:], cwd=sys.argv[1], "
+            "start_new_session=True, stdin=-3, stdout=-3, stderr=-3).pid)"
         )
+        out = subprocess.run(
+            [sys.executable, "-c", start, str(folder), *(command or ("sleep", "60"))],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.addCleanup(end, int(out))
+        return int(out)
+
+    def assert_running(self, pids, alive):
+        for _ in range(100):
+            if not any(running(p) for k, p in pids.items() if k not in alive):
+                break
+            self.pause_for()
+        self.assertEqual({k for k, p in pids.items() if running(p)}, alive)
 
     def test_one_broken_job_does_not_stop_the_others(self):
         a, b = self.gh.issue(REPO, "A"), self.gh.issue(REPO, "B")

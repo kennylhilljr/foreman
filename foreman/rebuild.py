@@ -2,10 +2,9 @@
 
 import json
 import re
-import shutil
 
 from . import policy
-from .git import GitError
+from .git import GitError, remove_tree
 from .github import BOT, GitHubError
 
 
@@ -36,7 +35,9 @@ def run(e):
     if not e.gh_ok():
         raise ValueError("GitHub asked for a pause. Try again in a few minutes")
     # Jobs get new numbers, and these folders are named by the old ones.
-    shutil.rmtree(e.home / "cache" / "jobs", ignore_errors=True)
+    for name in ("jobs", "verify"):
+        if not remove_tree(e.home / "cache" / name):
+            s.event("stuck_folder", folder=f"cache/{name}")
     e.poll_at.pop("sync", None)
     e.sync()
     # Nothing in the database says how far these had come, and planning one again would file its issues twice.

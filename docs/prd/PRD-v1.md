@@ -242,7 +242,7 @@ These need no purchase, account or decision from the owner. The first is already
 | --- | --- | --- | --- |
 | Jobs, attempts, decisions, rules and events | SQLite in Foreman's state folder | Private: may quote private issues | No limit; nothing deletes old rows |
 | Prompts, model output and test logs | One folder per attempt | Private: holds source code | No limit; nothing deletes them |
-| Repository mirrors and checkouts | Foreman's state folder | Private: source code | Mirrors stay; a job's checkout goes when it merges |
+| Repository mirrors and checkouts | Foreman's state folder | Private: source code | Mirrors stay; a job's checkout and caches go when the job is done; a test clone goes when its run ends |
 | Database backups | The same disk | Same as the database | 24 hourly and 30 daily copies |
 | GitHub App key and OpenAI key | macOS Keychain | Secret | Until the owner removes them |
 | Review input sent to OpenAI | OpenAI, with `store` set to false | Private: diffs and changed files | Set by OpenAI's own terms |
