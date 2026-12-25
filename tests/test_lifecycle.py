@@ -177,6 +177,20 @@ class Commands(Case):
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
 
+    def test_a_rename_keeps_what_was_settled_for_each_pull_request(self):
+        self.gh.add_repo("me/demo2", {"README.md": "x"})
+        self.e.sync()
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/demo2"})
+            for k in (f"dep:{REPO}#7", f"dep-skipped:{REPO}#8", f"cut:{REPO}@abc"):
+                self.s.meta(k, "old")
+            self.s.meta("dep:me/demo2#7", "other")
+            self.e.renamed({7: "me/new", 8: "me/demo2"})
+        for k in ("dep:me/new#7", "dep-skipped:me/new#8", "cut:me/new@abc"):
+            self.assertEqual(self.s.meta(k), "old", k)
+        self.assertIsNone(self.s.meta(f"dep:{REPO}#7"))
+        self.assertEqual(self.s.meta("dep:me/demo2#7"), "other")
+
     def test_a_name_taken_from_a_deleted_repository_keeps_the_disabled_state(self):
         self.gh.add_repo("me/v2", {"README.md": "x"})
         self.enable()
@@ -465,6 +479,18 @@ class Settled(Case):
         with mock.patch.object(self.e, "repo", side_effect=GitHubError("no", 404)):
             self.sync_again()
         self.assertEqual(self.job(n)["state"], "ready")
+
+    def test_a_pull_request_that_is_gone_does_not_stop_the_sync(self):
+        n = self.gh.issue(REPO, "Fix it")
+        self.enable()
+        self.s.update("job", self.job(n)["id"], pr_number=12)
+        self.command("park", job=self.job(n)["id"])
+        del self.gh.issues[(REPO, n)]
+        new = self.gh.issue(REPO, "Fix that")
+        with mock.patch.object(self.gh, "pr", side_effect=GitHubError("no", 404)):
+            self.sync_again()
+        self.assertEqual(self.job(n)["state"], "done")
+        self.assertIsNotNone(self.job(new))
 
     def test_a_codex_run_stopped_by_a_bug_is_counted(self):
         n = self.gh.issue(REPO, "Fix it")

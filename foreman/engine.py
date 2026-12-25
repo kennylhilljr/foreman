@@ -678,21 +678,35 @@ class Engine:
                 )
         kept = {}
         for old, _ in moves:
-            kinds = {k: s.meta(f"{k}:{old}") for k in ("off", "owned_at")}
-            kept[old] = (kinds, old if old in repos else s.meta(f"cfg:{old}"))
+            notes = [
+                (kind, r["k"].removeprefix(f"{kind}:{old}"), r["v"])
+                for kind, end in (
+                    ("off", ""),
+                    ("owned_at", ""),
+                    ("dep", "#"),
+                    ("dep-skipped", "#"),
+                    ("cut", "@"),
+                )
+                for r in s.all(
+                    "SELECT k, v FROM meta WHERE k=? OR (?!='' AND substr(k,1,length(?))=?)",
+                    f"{kind}:{old}",
+                    end,
+                    *[f"{kind}:{old}{end}"] * 2,
+                )
+            ]
+            kept[old] = (notes, old if old in repos else s.meta(f"cfg:{old}"))
             s.db.execute(
                 "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{old}", old)
             )
-            for k in ("off", "owned_at", "cfg"):
-                s.db.execute("DELETE FROM meta WHERE k=?", (f"{k}:{old}",))
+            for k in [f"cfg:{old}", *(f"{kind}:{old}{rest}" for kind, rest, _ in notes)]:
+                s.db.execute("DELETE FROM meta WHERE k=?", (k,))
         for old, name in moves:
-            kinds, entry = kept[old]
+            notes, entry = kept[old]
             s.db.execute(
                 "UPDATE repo SET full_name=? WHERE full_name=?", (name, f"moving:{old}")
             )
-            for k, v in kinds.items():
-                if v is not None:
-                    s.meta(f"{k}:{name}", v)
+            for kind, rest, v in notes:
+                s.meta(f"{kind}:{name}{rest}", v)
             if old not in said:
                 continue
             if entry in repos and name not in repos:
@@ -707,7 +721,12 @@ class Engine:
         """The issue of an unfinished job was closed, so its work stops."""
         s, jid, pr = self.s, job["id"], None
         if job["pr_number"]:
-            pr = self.gh.pr(job["full_name"], job["pr_number"])
+            try:
+                pr = self.gh.pr(job["full_name"], job["pr_number"])
+            except GitHubError as x:
+                # Gone, as when the repository was deleted and made again. It would fail at every sync.
+                if x.status != 404:
+                    raise
         # First, whether the job's own merge closed the issue or a person did.
         goals.kill_attempts(self, "job_id", jid, "the issue was closed on GitHub")
         goals.drop_split(self, jid, "its issue was closed")
