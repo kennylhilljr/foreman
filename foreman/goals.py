@@ -330,6 +330,9 @@ def add_job(s, repo_id, number, i, body, goal_id=None):
         priority=20 if goal_id else 40,
     )
     if old:
+        # A plan may raise the risk already recorded, never lower it.
+        risks = (s.val("SELECT risk FROM job WHERE id=?", old), i["risk"])
+        fields["risk"] = max(risks, key=("low", "normal", "high").index)
         s.update("job", old, **fields)
         return old
     jid = s.insert(

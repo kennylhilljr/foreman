@@ -654,51 +654,54 @@ class Engine:
         """now is {GitHub id: name}. A renamed repository keeps its row, and so the owner's enable or disable. All of
         them move together, since one may take the name another gives up."""
         s, repos = self.s, self.cfg["repos"]
-        moves = []
+        moves, said = [], {}
         for gid, name in now.items():
             old = s.meta(f"ghid:{gid}")
             if old and old != name:
-                moves.append((gid, old, name))
-            else:
-                s.meta(f"ghid:{gid}", name)
-        while True:
-            left = {old for _, old, _ in moves}
-            free = [
-                m
-                for m in moves
-                if m[2] in left
-                or not s.val("SELECT 1 FROM repo WHERE full_name=?", m[2])
-            ]
-            if len(free) == len(moves):
-                break
-            moves = free  # a name still in use is tried again at the next sync
+                moves.append((old, name))
+                said[old] = f"{old} is now called {name}."
+            s.meta(f"ghid:{gid}", name)
+        left = {old for old, _ in moves}
+        for old, name in list(moves):
+            row = s.val("SELECT id FROM repo WHERE full_name=?", name)
+            if row and name not in left:
+                # GitHub gave the name away, so this row's own repository is gone, or missing from this sync.
+                aside = f"{name}.gone{row}"
+                moves.append((name, aside))
+                s.db.execute(
+                    "UPDATE meta SET v=? WHERE v=? AND k LIKE 'ghid:%' AND k NOT IN "
+                    "(SELECT 'ghid:'||value FROM json_each(?))",
+                    (aside, name, json.dumps(list(now))),
+                )
+                said[old] += (
+                    f" Another repository had that name before. Its jobs are now listed under {aside}."
+                )
         kept = {}
-        for gid, old, _ in moves:
+        for old, _ in moves:
             kinds = {k: s.meta(f"{k}:{old}") for k in ("off", "owned_at")}
-            kept[gid] = (kinds, old if old in repos else s.meta(f"cfg:{old}"))
-        for gid, old, _ in moves:
+            kept[old] = (kinds, old if old in repos else s.meta(f"cfg:{old}"))
             s.db.execute(
-                "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{gid}", old)
+                "UPDATE repo SET full_name=? WHERE full_name=?", (f"moving:{old}", old)
             )
             for k in ("off", "owned_at", "cfg"):
                 s.db.execute("DELETE FROM meta WHERE k=?", (f"{k}:{old}",))
-        for gid, old, name in moves:
-            kinds, entry = kept[gid]
+        for old, name in moves:
+            kinds, entry = kept[old]
             s.db.execute(
-                "UPDATE repo SET full_name=? WHERE full_name=?", (name, f"moving:{gid}")
+                "UPDATE repo SET full_name=? WHERE full_name=?", (name, f"moving:{old}")
             )
             for k, v in kinds.items():
                 if v is not None:
                     s.meta(f"{k}:{name}", v)
-            s.meta(f"ghid:{gid}", name)
-            said = f"{old} is now called {name}."
+            if old not in said:
+                continue
             if entry in repos and name not in repos:
                 s.meta(f"cfg:{name}", entry)
-                said += (
+                said[old] += (
                     f" The settings under repos.{entry} in config.json still apply. They stop if you remove that "
                     f"entry before adding repos.{name}."
                 )
-            s.send(f"renamed-{gid}-{s.now()}", "notify", text=said)
+            s.send(f"renamed-{old}-{s.now()}", "notify", text=said[old])
 
     def issue_closed(self, job):
         """The issue of an unfinished job was closed, so its work stops."""
@@ -1295,9 +1298,12 @@ class Engine:
             :500
         ]
         s.event("step_error", a["job_id"], a["id"], step="watch", error=why)
-        if a["pid"] and workers.alive(a["pid"], self.run_dir(a["id"])):
+        live = a["pid"] and workers.alive(a["pid"], self.run_dir(a["id"]))
+        if live:
             workers.kill(a["pid"])
         with s.tx():
+            if live:
+                budgets.estimate_killed(s, self.cfg, a)
             if not s.finish_attempt(a["id"], a["fence"], "failed", "unknown"):
                 return
             if a["goal_id"]:
@@ -2930,9 +2936,10 @@ class Engine:
                 s.event("step_error", j["id"], step="watch_reverts", error=str(e)[:400])
 
     def check_revert(self, job):
-        s, ctx, repo = self.s, job["ctx"], self.repo(job)
+        s, ctx = self.s, job["ctx"]
         if not rules_of(job) or not ctx.get("merge_sha") or ctx.get("reverted"):
             return
+        repo = self.repo(job)  # may fetch, so only once there is something to check
         repo.fetch()
         if not repo.reverted(job["ctx"]["merge_sha"], job["pr_number"]):
             return

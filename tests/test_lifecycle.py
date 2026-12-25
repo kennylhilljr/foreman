@@ -177,6 +177,30 @@ class Commands(Case):
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
 
+    def test_a_name_taken_from_a_deleted_repository_keeps_the_disabled_state(self):
+        self.gh.add_repo("me/v2", {"README.md": "x"})
+        self.enable()
+        self.command("enable", repo="me/v2", on=False)
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/v2"})
+        ids = {
+            r["full_name"]: r["id"] for r in self.s.all("SELECT id, full_name FROM repo")
+        }
+
+        def rows():
+            found = self.s.all("SELECT id, full_name FROM repo")
+            return {r["id"]: r["full_name"] for r in found}
+
+        with self.s.tx():
+            self.e.renamed({8: REPO})
+        aside = f"{REPO}.gone{ids[REPO]}"
+        self.assertEqual(rows(), {ids[REPO]: aside, ids["me/v2"]: REPO})
+        self.assertIsNotNone(self.s.meta(f"off:{REPO}"))
+        self.assertIsNone(self.s.meta(f"off:{aside}"))
+        # It was only missing from one sync: it was renamed too.
+        with self.s.tx():
+            self.e.renamed({8: REPO, 7: "me/back"})
+        self.assertEqual(rows(), {ids[REPO]: "me/back", ids["me/v2"]: REPO})
 
     def test_repositories_that_take_each_others_names_keep_their_rows(self):
         self.gh.add_repo("me/b", {"README.md": "x"})
@@ -424,6 +448,41 @@ class Settled(Case):
         self.assertEqual(self.s.job(part)["state"], "done")
         b = self.s.val("SELECT body FROM job WHERE title=?", B["title"])
         self.assertNotIn("In place of", b)
+
+    def test_a_second_split_cannot_lower_the_risk_of_a_part(self):
+        _, jid, part = self.half_split()
+        self.s.update("job", part, risk="high")
+        self.split_again(jid, [A, B])
+        self.assertEqual(self.s.job(part)["risk"], "high")
+
+    def test_reopening_a_job_that_never_merged_needs_no_mirror(self):
+        n = self.gh.issue(REPO, "Fix it")
+        self.enable()
+        jid = self.job(n)["id"]
+        self.s.move(jid, "done", "closed")
+        self.s.set_ctx(jid, closed=True)
+        self.e.repos.clear()
+        with mock.patch.object(self.e, "repo", side_effect=GitHubError("no", 404)):
+            self.sync_again()
+        self.assertEqual(self.job(n)["state"], "ready")
+
+    def test_a_codex_run_stopped_by_a_bug_is_counted(self):
+        n = self.gh.issue(REPO, "Fix it")
+        self.enable()
+        aid, _ = self.s.start_attempt(
+            "builder", "codex", "m", "h", 3600, job_id=self.job(n)["id"]
+        )
+        self.s.update("attempt", aid, state="running", pid=4242)
+        self.s.meta(f"cap:{aid}", 1000)
+        self.s.update("attempt", aid, lease_until=self.s.now())
+        a = self.s.one("SELECT * FROM attempt WHERE id=?", aid)
+        with (
+            mock.patch.object(workers, "alive", return_value=True),
+            mock.patch.object(workers, "kill"),
+        ):
+            self.e.give_up(a, TypeError("odd"))
+        a = self.s.one("SELECT * FROM attempt WHERE id=?", aid)
+        self.assertEqual((a["state"], a["input_tokens"]), ("failed", 1000))
 
     def test_new_work_under_the_key_of_a_finished_part_is_filed(self):
         _, jid, part = self.half_split()
