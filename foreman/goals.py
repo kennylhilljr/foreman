@@ -441,6 +441,10 @@ def split(e, job, parts):
             mark = f"Split from #{job['issue_number']}, part {i['key']}." + (
                 f" Round {again}." if again else ""
             )
+            old = s.job(filed[i["key"]]) if i["key"] in filed else None
+            if old and old["state"] == "done":
+                # Its issue was closed after it was parked. Taking that one up again would end at the next sync.
+                mark += f" In place of #{old['issue_number']}."
             # The same title finds the issue already filed. New work under an old key is filed anew.
             filed[i["key"]] = file_one(
                 e, job["full_name"], job["repo_id"], i, mark, job["goal_id"]

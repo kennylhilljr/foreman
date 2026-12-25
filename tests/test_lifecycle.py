@@ -371,6 +371,20 @@ class Settled(Case):
         deps = self.s.all("SELECT job_id, needs_job_id FROM job_dep")
         self.assertEqual(deps, [{"job_id": b, "needs_job_id": part}])
 
+    def test_a_part_whose_issue_was_closed_is_filed_again(self):
+        _, jid, part = self.half_split()
+        self.command("park", job=jid)
+        self.gh.close_issue(REPO, self.s.job(part)["issue_number"])
+        self.sync_again()
+        self.assertEqual(self.s.job(part)["state"], "done")
+        self.split_again(jid, [A, B])
+        new = self.s.val("SELECT id FROM job WHERE title='Add a' AND id!=?", part)
+        b = self.s.val("SELECT id FROM job WHERE title='Add b'")
+        self.assertEqual(self.s.val("SELECT needs_job_id FROM job_dep"), new)
+        self.sync_again()
+        self.assertEqual(self.s.job(part)["state"], "done")
+        self.check_can_start(new, b)
+
     def test_new_work_under_an_old_key_is_filed(self):
         _, jid, part = self.half_split()
         self.split_again(jid, [{**A, "title": "Something else"}, B])
@@ -563,6 +577,70 @@ class Renamed(Case):
                 "SELECT payload_json FROM outbox WHERE idem_key LIKE 'renamed%'"
             ),
         )
+
+
+class ManyRepositories(Case):
+    def sync_again(self):
+        self.e.poll_at.pop("sync", None)
+        self.e.sync()
+
+    def test_a_new_repository_under_an_old_name_does_not_end_the_old_ones_jobs(self):
+        snapshot = self.gh.snapshot
+        names = {7: REPO}
+
+        def with_ids():
+            out = snapshot()
+            row = out["repos"][0]
+            empty = {**row, "issues": [], "issue_count": 0}
+            out["repos"] = [
+                {**(row if i == 7 else empty), "id": i, "full_name": name}
+                for i, name in names.items()
+            ]
+            return out
+
+        self.gh.snapshot = with_ids
+        self.gh.issue(REPO, "A")
+        self.sync_again()
+        jid = self.s.val("SELECT id FROM job")
+        names = {8: REPO, 7: "me/renamed"}
+        self.sync_again()
+        job = self.s.job(jid)
+        self.assertEqual((job["full_name"], job["state"]), ("me/renamed", "ready"))
+        self.assertEqual(self.s.val("SELECT count(*) FROM job"), 1)
+
+    def test_a_repository_that_cannot_be_read_stops_no_other_and_is_reported(self):
+        other = "me/other"
+        self.gh.add_repo(other, {"README.md": "x"})
+        self.sync_again()
+        real, broken = self.e.sync_repo, TypeError("odd value")
+
+        def sync_repo(r):
+            if r["full_name"] == REPO:
+                raise broken
+            real(r)
+
+        said = "SELECT count(*) FROM outbox WHERE idem_key LIKE 'unread-%'"
+        with mock.patch.object(self.e, "sync_repo", sync_repo):
+            for broken in (TypeError("odd value"), GitHubError("no", 422)):
+                n = self.gh.issue(other, "A")
+                self.sync_again()
+                self.assertTrue(
+                    self.s.val("SELECT 1 FROM job WHERE issue_number=?", n), broken
+                )
+            self.assertTrue(self.s.meta("github_error"))
+            self.assertEqual(self.s.val(said), 0)
+            for _ in range(2):
+                self.clock.t += 3600
+                self.sync_again()
+            self.assertEqual(self.s.val(said), 1)
+        errors = [
+            json.loads(r["data_json"])
+            for r in self.s.all("SELECT data_json FROM event WHERE kind='step_error'")
+        ]
+        self.assertIn(REPO, [e.get("repo") for e in errors])
+        self.sync_again()
+        self.assertFalse(self.s.meta("github_error"))
+        self.assertFalse(self.s.meta(f"unread:{REPO}"))
 
 
 class FaultPaths(Fault):

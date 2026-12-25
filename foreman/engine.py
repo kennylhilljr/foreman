@@ -280,8 +280,14 @@ class Engine:
             )
         )
         tmp.replace(path)
+        with s.tx():
+            # All of them first: a new repository may already have the old name of a renamed one.
+            for r in snap["repos"]:
+                if r.get("id"):
+                    self.renamed(r["id"], r["full_name"])
         failed = False
         for r in snap["repos"]:
+            error = None
             try:
                 with s.tx():
                     self.sync_repo(r)
@@ -290,24 +296,41 @@ class Engine:
             except GitHubError as x:
                 if x.retry_at:
                     raise
-                failed = True
+                failed, error = True, x
                 self.gh_error("sync", x)
             except Exception as x:  # one repository must not stop the others
+                error = x
                 s.event(
                     "step_error",
                     step="sync",
                     repo=r["full_name"],
                     error=f"{type(x).__name__}: {x}"[:500],
                 )
+            self.unread(r["full_name"], error)
         s.meta("last_sync", s.now())
         if not failed:
             s.meta("github_error", "")
         self.compare(snap)
 
+    def unread(self, name, error):
+        """Tell the owner once when one repository has failed for an hour. The others keep last_sync fresh, so the
+        watcher does not see it."""
+        s, key = self.s, f"unread:{name}"
+        if not error:
+            s.db.execute("DELETE FROM meta WHERE k=?", (key,))
+            return
+        first = int(s.meta(key) or s.now())
+        s.meta(key, first)
+        if s.now() - first >= 3600:
+            why = f"{type(error).__name__}: {error}"[:300]
+            s.send(
+                f"unread-{name}-{first}",
+                "notify",
+                text=f"Reading {name} has failed for an hour, so I miss its new, closed and labeled issues. {why}",
+            )
+
     def sync_repo(self, r):
         s = self.s
-        if r.get("id"):
-            self.renamed(r["id"], r["full_name"])
         risk = self.repo_cfg(r["full_name"]).get("risk", "normal")
         s.db.execute(
             "INSERT INTO repo(full_name,default_branch,risk,max_active) VALUES(?,?,?,?) ON CONFLICT(full_name) "
