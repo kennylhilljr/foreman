@@ -1,6 +1,7 @@
 """Goals: from a short prompt or a full spec to issues, and a final check of the finished product."""
 
 import json
+import subprocess
 
 from . import budgets, policy, prompts
 from .git import GitError, Repo
@@ -101,7 +102,7 @@ def start(e, busy):
             if x.retry_at:
                 raise  # GitHub asked everyone to pause
             e.gh_error("goals", x)
-        except GitError as x:
+        except (GitError, OSError, subprocess.SubprocessError) as x:
             s.event("step_error", goal=g["id"], step="goals", error=str(x)[:400])
 
 

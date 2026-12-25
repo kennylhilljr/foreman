@@ -163,7 +163,7 @@ def walk(path, constraint):
     if (path, constraint) in seen or not path.is_file():
         return
     seen.add((path, constraint))
-    text = decoded(path.read_bytes()).replace("\\\n", " ")
+    text = "\n".join(decoded(path.read_bytes()).splitlines()).replace("\\\n", " ")
     for number, line in enumerate(text.splitlines(), 1):
         line = re.split(r"(?:^|\s)#", line)[0].strip()
         hashes = re.findall(HASH, line)

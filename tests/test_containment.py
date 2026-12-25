@@ -419,6 +419,21 @@ class Jobs(Case):
         self.assertEqual(seen, [(True, True)])
         self.assertFalse((work / "old").exists())
 
+    def test_a_failed_lookup_for_one_goal_does_not_stop_the_next(self):
+        self.enable()
+        for text in ("Add x", "Add y"):
+            self.assertTrue(self.command("goal", repo="demo", text=text)["ok"])
+        first, second = (r["id"] for r in self.s.all("SELECT id FROM goal ORDER BY id"))
+        (self.home / "work" / f"goal-{first}").mkdir(parents=True)
+        late = subprocess.TimeoutExpired("lsof", 60)
+        with (
+            mock.patch("foreman.engine.workers.orphans", side_effect=late),
+            mock.patch.object(self.e, "launch") as launched,
+        ):
+            goals.start(self.e, False)
+        self.assertEqual([c.kwargs["goal"]["id"] for c in launched.mock_calls], [second])
+        self.assertEqual([e["goal"] for e in self.events("step_error")], [first])
+
     def test_a_rebuild_removes_a_cache_with_a_locked_folder(self):
         locked = self.home / "cache" / "verify" / "5" / "locked"
         locked.mkdir(parents=True)
@@ -661,11 +676,15 @@ class Requirements(unittest.TestCase):
         for line in (".", "-e .", "--editable=./"):
             self.assertEqual(self.filtered(line + "\n")[0], ["six==1.16.0"], line)
 
-    def test_a_file_with_a_byte_order_mark_is_read_as_pip_reads_it(self):
+    def test_a_file_written_on_windows_is_read_as_pip_reads_it(self):
         for encoding in ("utf-8-sig", "utf-16", "utf-32"):
             (self.dir / "other.txt").write_bytes("six==1.16.0\n".encode(encoding))
             rows, _ = self.filtered("-r other.txt\n")
             self.assertEqual(rows, ["six==1.16.0"], encoding)
+        pinned = b"rich==13.0 \\\r\n  --hash=sha256:ab\r\n"
+        (self.dir / "other.txt").write_bytes(pinned)
+        self.filtered("-r other.txt\n")
+        self.assertEqual(self.rows("hashed.txt"), ["rich==13.0 --hash=sha256:ab"])
 
     def test_a_password_after_a_short_option_is_not_printed(self):
         for line in ("-egit+https://user:pw@host/x", "-fhttps://user:pw@host/wheels"):
