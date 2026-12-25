@@ -7,7 +7,7 @@ from unittest import mock
 
 from foreman import goals, outbox, workers
 from foreman.git import GitError
-from foreman.github import GitHubError
+from foreman.github import GitHub, GitHubError
 
 from .harness import BUILD, REPO, Case, git
 from .test_faults import Fault
@@ -192,6 +192,16 @@ class Commands(Case):
         self.assertIsNotNone(self.s.meta("off:me/renamed"))
         names = self.s.all("SELECT full_name FROM repo")
         self.assertEqual([r["full_name"] for r in names], ["me/renamed"])
+
+    def test_a_name_that_changes_hands_loses_its_tokens(self):
+        with self.s.tx():
+            self.e.renamed({7: REPO, 8: "me/b"})
+            self.e.renamed({7: "me/c", 8: REPO})
+        self.assertEqual(self.gh.forgotten, {REPO, "me/b", "me/c"})
+        gh = GitHub({})
+        gh.tokens = {(REPO, ()): ("x", 0), ("me/other", ()): ("y", 0)}
+        gh.forget({REPO})
+        self.assertEqual(list(gh.tokens), [("me/other", ())])
 
     def test_writes_that_wait_follow_a_renamed_repository(self):
         self.gh.add_repo("me/b", {"README.md": "x"})
@@ -970,6 +980,37 @@ class ManyRepositories(Case):
 
 
 class FaultPaths(Fault):
+    def test_a_worker_whose_pid_was_not_recorded_is_stopped(self):
+        n = self.issue()
+        self.plan("builder", {"hang": 30})
+        a = self.running("builder")
+        self.s.update("attempt", a["id"], pid=None)
+        self.command("park", job=self.job(n)["id"])
+        self.assertFalse(workers.alive(a["pid"], self.e.run_dir(a["id"])))
+
+    def test_the_token_cap_is_saved_before_the_worker_starts(self):
+        self.issue()
+        real, caps = workers.spawn, []
+
+        def spawn(cmd, cwd, run_dir, prompt, env):
+            caps.append(self.s.meta(f"cap:{run_dir.name}"))
+            return real(cmd, cwd, run_dir, prompt, env)
+
+        with mock.patch.object(workers, "spawn", spawn):
+            self.running("triage")
+        self.assertTrue(caps and all(caps), caps)
+
+    def test_a_retry_by_the_doctor_withdraws_the_open_question(self):
+        n = self.issue()
+        jid = self.job(n)["id"]
+        self.s.ask(
+            "Which?", [{"label": "A", "action": "answer"}], "A", "other", {}, jid
+        )
+        aid, _ = self.s.start_attempt("doctor", "claude", "m", "h", 60, job_id=jid)
+        said = {"action": "retry", "diagnosis": "x", "advice": "y"}
+        self.e.on_doctor(self.s.job(jid), {"id": aid}, said)
+        self.assertIsNone(self.s.val("SELECT 1 FROM decision WHERE answer IS NULL"))
+
     def test_a_result_nothing_can_use_stops_only_its_own_job(self):
         first = self.issue("First")
         self.plan("triage", {"hang": 30})

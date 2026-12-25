@@ -705,6 +705,7 @@ class Engine:
                     said[old] += (
                         f" Another repository had that name before. Its jobs are now listed under {aside}."
                     )
+        self.gh.forget({name for move in moves for name in move})
         kept = {}
         for old, _ in moves:
             notes = [

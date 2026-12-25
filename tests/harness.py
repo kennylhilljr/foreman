@@ -280,6 +280,9 @@ class FakeGitHub:
     def token(self, repo, **perms):
         return "not-a-real-token"
 
+    def forget(self, names):
+        self.forgotten = names
+
     def remote(self, repo):
         return str(self.repos[repo])
 

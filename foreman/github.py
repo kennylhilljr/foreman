@@ -440,6 +440,10 @@ class GitHub:
         self.tokens[k] = (got["token"], time.time() + 3000)
         return got["token"]
 
+    def forget(self, names):
+        """These names may stand for other repositories now, and a token works only for the one it was made for."""
+        self.tokens = {k: v for k, v in self.tokens.items() if k[0] not in names}
+
     def create_pr(self, repo, branch, base, title, body):
         found = self.find_pr(repo, branch)
         if found and found["state"] == "open":
