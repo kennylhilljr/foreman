@@ -634,6 +634,71 @@ class BrokenMain(Base):
         )
         self.assertTrue(any("reverting it" in t for t in self.sent), self.sent)
 
+    def test_a_reverted_merge_is_planned_again_with_what_broke(self):
+        merge = self.gh.merge
+
+        def breaks_main(*args):
+            sha = merge(*args)
+            if len(self.gh.merges) == 1:
+                self.gh.checks[sha] = "failure"
+            return sha
+
+        self.gh.merge = breaks_main
+        n = self.issue()
+        self.command("teach", category="main_broken", action="decide")
+        self.command("teach", category="migration", repo="demo")
+        self.plan("builder", {"files": {"migrations/1.sql": "x\n"}})
+        self.plan("decider", *[{"result": {"answer": "Merge it"}}] * 3)
+        self.until(self.state_is(n, "done"), 90)
+        first = self.job(n)
+        # Work that was built on it and has not started.
+        later = self.s.insert(
+            "job",
+            repo_id=first["repo_id"],
+            title="Later",
+            risk="normal",
+            state="waiting",
+            wake_at=self.s.now() + 10**6,
+            state_since=self.s.now(),
+        )
+        self.s.db.execute("INSERT INTO job_dep VALUES(?,?)", (later, first["id"]))
+        self.plan("builder", {"shell": ["rm migrations/1.sql"]})
+        self.until(lambda: self.gh.reruns, 30)
+        self.clock.t += 600
+        redo = "SELECT id FROM job WHERE json_extract(ctx_json,'$.redo')=1"
+        self.until(lambda: self.s.val(redo), 150)
+        job = self.s.job(self.s.val(redo))
+        self.assertIn(first["title"], job["title"])
+        self.assertIn("Do not put the same change back", job["ctx"]["notes"])
+        self.assertTrue(
+            self.s.val(
+                "SELECT 1 FROM job_dep WHERE job_id=? AND needs_job_id=?",
+                later,
+                job["id"],
+            )
+        )
+        self.clock.t += 700
+        self.step(70)
+        states = {r["state"] for r in self.s.all("SELECT state FROM policy_rule")}
+        self.assertEqual(states, {"active"})
+        self.assertFalse(self.question())
+
+    def test_an_issue_that_breaks_the_branch_three_times_stops(self):
+        n = self.handed_over()
+        job = self.job(n)
+        self.command("teach", category="migration", repo="demo")
+        rule = self.s.val("SELECT id FROM policy_rule WHERE category='migration'")
+        self.s.set_ctx(job["id"], redo=2, rule_ids=[rule])
+        jobs = self.s.val("SELECT count(*) FROM job")
+        self.e.blame(self.s.job(job["id"]))
+        self.e.rebuild(job["repo_id"], job["ctx"]["merge_sha"])
+        self.assertEqual(self.s.val("SELECT count(*) FROM job"), jobs)
+        self.assertEqual(
+            self.s.val("SELECT state FROM policy_rule WHERE id=?", rule), "suspended"
+        )
+        self.step(70)
+        self.assertTrue(any("three times" in t for t in self.sent), self.sent)
+
     def test_the_owners_own_pause_outlives_the_break(self):
         n = self.merged()
         self.command("pause", repo="demo")
