@@ -432,13 +432,15 @@ class Engine:
 
     def repo(self, job):
         name = job["full_name"]
-        repo = self.repos.get(name)
-        if not repo or repo.default != job["default_branch"]:
+        repo, moved = self.repos.get(name), self.s.meta(f"refetch:{name}")
+        if not repo or moved or repo.default != job["default_branch"]:
             repo = Repo(self.cfg, self.gh, name, job["default_branch"])
             # After a rename the mirror lacks the new branch, or is missing under the new name. A fetch that fails
             # leaves nothing behind here, so the next call tries again.
-            if not repo.has(repo.default):
+            # One left by the last repository of this name has a branch, but the wrong one.
+            if moved or not repo.has(repo.default):
                 repo.fetch()
+                self.s.db.execute("DELETE FROM meta WHERE k=?", (f"refetch:{name}",))
             self.repos[name] = repo
         return repo
 
@@ -684,14 +686,14 @@ class Engine:
             if old and old != name:
                 moves.append((old, name))
                 said[old] = f"{old} is now called {name}."
-            elif not old and name in missing:
+            elif not old:
                 new.append(name)
             elif name in missing:  # the row is this one's, so the other may not come back for it
                 s.db.execute("DELETE FROM meta WHERE k=?", (missing[name],))
             s.meta(f"ghid:{gid}", name)
         left = {old for old, _ in moves}
         used = {r["full_name"] for r in s.all("SELECT full_name FROM repo")}
-        for old, name in [*moves, *((None, name) for name in new)]:
+        for old, name in [*moves, *((None, name) for name in new if name in missing)]:
             row = s.val("SELECT id FROM repo WHERE full_name=?", name)
             if row and name not in left:
                 # GitHub gave the name away, so this row's own repository is gone, or missing from this sync.
@@ -699,15 +701,9 @@ class Engine:
                 moves.append((name, aside))
                 if name in missing:
                     s.meta(missing[name], aside)
-                jobs = f"Its jobs are now listed under {aside}."
                 if old:
-                    said[old] += f" Another repository had that name before. {jobs}"
-                else:
-                    s.send(
-                        f"replaced-{aside}-{s.now()}",
-                        "notify",
-                        text=f"{name} is a new repository under a name another one had. {jobs} The new one starts "
-                        f"turned off. To turn it on: foreman enable {name}",
+                    said[old] += (
+                        f" Another repository had that name before. Its jobs are now listed under {aside}."
                     )
         kept = {}
         for old, _ in moves:
@@ -737,8 +733,23 @@ class Engine:
                 *(f"{kind}:{old}{rest}" for kind, rest, _ in notes),
             ):
                 s.db.execute("DELETE FROM meta WHERE k=?", (k,))
+        for name in new:
+            if name in kept:
+                text = (
+                    f"{name} is a new repository under a name another one had. The jobs of that one are now listed "
+                    f"under {dict(moves)[name]}. The new one starts turned off. To turn it on: foreman enable {name}"
+                )
+                if name in repos:
+                    s.meta(f"cfg-left:{name}", as_text(repos[name]))
+                    text += (
+                        f" The settings under repos.{name} in config.json were for the other one, so they do not "
+                        "apply until you change them."
+                    )
+                s.meta(f"refetch:{name}", 1)
+                s.send(f"replaced-{name}-{s.now()}", "notify", text=text)
         for old, name in moves:
             notes, entry = kept[old]
+            s.meta(f"refetch:{name}", 1)
             self.move_name(f"moving:{old}", name)
             for kind, rest, v in notes:
                 s.meta(f"{kind}:{name}{rest}", v)

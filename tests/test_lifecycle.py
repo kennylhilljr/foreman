@@ -150,11 +150,20 @@ class Commands(Case):
         self.assertEqual(self.gh.prs, {})
 
     def test_a_review_is_applied_after_a_rename(self):
-        snapshot = self.gh.snapshot
+        self.review_after_rename()
+
+    def test_a_review_is_applied_after_a_rename_to_a_name_in_use(self):
+        self.gh.add_repo("me/renamed", {"README.md": "another project"})
+        self.e.repo({"full_name": "me/renamed", "default_branch": "main"})
+        self.review_after_rename()
+
+    def review_after_rename(self):
+        snapshot, ids = self.gh.snapshot, {REPO: 7, "me/renamed": 8}
 
         def with_id():
             out = snapshot()
-            out["repos"][0]["id"] = 7
+            for r in out["repos"]:
+                r["id"] = ids[r["full_name"]]
             return out
 
         self.gh.snapshot = with_id
@@ -163,6 +172,7 @@ class Commands(Case):
         self.plan("builder", BUILD)
         self.until(lambda: any(a["role"] == "reviewer" for a in self.live()))
         new = "me/renamed"
+        ids = {new: 7}
         self.gh.repos[new] = self.gh.repos.pop(REPO)
         for table in (self.gh.issues, self.gh.prs):
             for key in list(table):
@@ -752,6 +762,15 @@ class Settled(Case):
             self.command("retry", job=part)
             self.assertNotIn("held", self.s.job(part)["ctx"])
 
+    def test_a_part_that_needs_an_unfiled_one_keeps_its_other_links(self):
+        gid, a = self.half_plan()
+        needs_both = {**B, "depends_on": ["a", "c"]}
+        goals.file_one(self.e, REPO, 1, needs_both, "mark b", gid)
+        b = self.s.val("SELECT id FROM job WHERE title='Add b'")
+        goals.park_parts(self.e, [A, needs_both, C], {"a": a, "b": b}, "stopped")
+        deps = self.s.all("SELECT job_id, needs_job_id FROM job_dep")
+        self.assertEqual(deps, [{"job_id": b, "needs_job_id": a}])
+
     def test_a_goal_that_keeps_failing_parks_its_filed_parts(self):
         gid, part = self.half_plan()
 
@@ -866,6 +885,9 @@ class ManyRepositories(Case):
             ]
             return out
 
+        repos = self.e.cfg["repos"]
+        repos[REPO] = {"checks": ["true"]}
+        self.addCleanup(repos.pop, REPO)
         self.gh.snapshot = with_ids
         self.gh.issue(REPO, "A")
         self.sync_again()
@@ -874,6 +896,8 @@ class ManyRepositories(Case):
         self.sync_again()
         job = self.s.job(jid)
         self.assertEqual((job["full_name"], job["state"]), ("me/renamed", "ready"))
+        self.assertEqual(self.e.repo_cfg("me/renamed"), {"checks": ["true"]})
+        self.assertEqual(self.e.repo_cfg(REPO), {})
         self.assertEqual(self.s.val("SELECT count(*) FROM job"), 1)
 
     def test_a_new_repository_does_not_take_the_row_of_a_missing_one(self):

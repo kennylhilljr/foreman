@@ -377,13 +377,8 @@ def drop_split(e, job_id, why):
 def park_parts(e, issues, filed, why):
     """Filing ends here: the parts already filed are linked as far as they can be, then parked."""
     s = e.s
-    known = [
-        i
-        for i in issues
-        if i["key"] in filed and all(d in filed for d in i["depends_on"])
-    ]
     with s.tx():
-        link(s, known, filed)
+        link(s, issues, filed)
         for jid in filed.values():
             job = s.job(jid)
             if job and job["state"] not in ("parked", "done"):
