@@ -118,8 +118,9 @@ class Text(unittest.TestCase):
             "Thanks @octocat and @org/team. Fixes #12, closes: me/demo#3, "
             "resolved https://github.com/me/demo/issues/4. mail a@b.com"
         )
-        self.assertIn("`@octocat`", out)
-        self.assertIn("`@org/team`", out)
+        self.assertNotRegex(out, r"(?<![\w.])@[A-Za-z0-9]")
+        self.assertIn("@\u2060octocat", out)
+        self.assertIn("@\u2060org/team", out)
         self.assertNotRegex(out, r"(?i)(fixes|closes|resolved):? +\S*(#|/issues/)\d")
         self.assertIn("a@b.com", out)
 
@@ -322,7 +323,11 @@ class CheckConclusions(unittest.TestCase):
             {"name": f"c{i}", "status": "completed", "conclusion": c}
             for i, c in enumerate(conclusions)
         ]
-        gh.read = lambda path: {"check_runs": runs, "statuses": []}
+        gh.read = lambda path: {
+            "check_runs": runs,
+            "statuses": [],
+            "workflow_runs": [],
+        }
         return gh.ci("me/demo", "abc")[0]
 
     def test_cancelled_and_stale_are_not_failures(self):

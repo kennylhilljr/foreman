@@ -9,7 +9,7 @@ Task: {title}
 
 Question: {question}
 Options: {options}
-The agent recommends: {recommended}
+{recommended}
 
 {guidance}
 

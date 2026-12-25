@@ -61,6 +61,7 @@ def popup(e, did):
         "id": did,
         "question": d["question"],
         "options": [o["label"] for o in json.loads(d["options_json"])],
+        "recommended": d["recommended"],
         "repo": bool(d["repo_id"]),
         "rule": policy.sentence(
             e.s, d["category"], d["repo_id"], "decide", d["facts_json"]

@@ -278,6 +278,13 @@ class Replay(Case):
         self.assertNotEqual(case["head"], first["head"])
         self.assertEqual(case["findings"], [])
 
+    def test_a_case_holds_its_notes_as_one_text(self):
+        n = self.merged_job()
+        jid = self.s.val("SELECT id FROM job WHERE issue_number=?", n)
+        for notes in (["first", "second"], "first\nsecond"):  # now, and in an older database
+            self.s.set_ctx(jid, notes=notes)
+            self.assertEqual(replay.select(self.cfg)[0]["notes"], "first\nsecond")
+
     def test_newest_first_and_at_most_three_from_a_repository(self):
         self.enable()
         db = self.s.db

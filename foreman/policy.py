@@ -44,22 +44,33 @@ ASK = {
 PATHS = [
     (
         "agent_instructions",
-        r"(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|(^|/)\.(claude|codex|cursor)/|(^|/)\.mcp\.json$"
-        r"|(^|/)\.github/copilot-instructions\.md$",
+        r"(^|/)(AGENTS|CLAUDE|GEMINI)(\.(override|local))?\.md$|(^|/)\.(claude|codex|cursor|clinerules)/"
+        r"|(^|/)\.(cursorrules|windsurfrules|clinerules)$|(^|/)\.mcp\.json$"
+        r"|(^|/)\.github/(copilot-instructions\.md$|instructions/)",
     ),
-    ("production_deploy", r"(^|/)scripts/[^/]*deploy[^/]*$"),
+    (
+        "production_deploy",
+        r"(^|/)scripts/[^/]*deploy[^/]*$|(^|/)deploy(ment)?s?/(?!.*\.(md|rst)$)"
+        r"|(^|/)deploy[^/]*\.(sh|py|js|ts|ya?ml|toml)$|(^|/)(k8s|kubernetes|helm)/(?!.*\.(md|rst)$)"
+        r"|(^|/)(fly\.toml|vercel\.json|netlify\.toml|render\.yaml|Procfile|Dockerfile[^/]*"
+        r"|(docker-)?compose(\.[^/]+)?\.ya?ml)$",
+    ),
     ("workflow_change", r"^\.github/(workflows|actions)/|^\.gitlab-ci|^\.circleci/"),
     (
         "secrets_auth",
         r"(^|/)\.env|\.(pem|key|p12)$|(^|/)(secrets?|credentials?)(/|\.|$)|(^|/)(auth|oauth|iam|rbac)(/|\.|_|-)"
-        r"|CODEOWNERS$|(^|/)(login|session|authentication)s?(/|\.|_|-)",
+        r"|CODEOWNERS$|(^|/)(login|session|authentication)s?(/|\.|_|-)"
+        r"|(^|/)(authz|authorization|permissions?)(/|\.|_|-)|(^|/)\.npmrc$",
     ),
     (
         "install_scripts",
         r"^\.gitmodules$|(^|/)\.claude/(settings|hooks)|(^|/)hooks/|\.plist$|(^|/)(install|bootstrap)[^/]*\.sh$"
-        r"|(^|/)(launchd|systemd)/|\.(tf|tfvars)$|(^|/)\.husky/|(^|/)\.pre-commit-config\.yaml$",
+        r"|(^|/)(launchd|systemd)/|\.(tf|tfvars)$|(^|/)\.husky/|(^|/)\.pre-commit-config\.yaml$|(^|/)setup\.py$",
     ),
-    ("migration", r"(^|/)migrations?/"),
+    (
+        "migration",
+        r"(^|/)migrations?/|(^|/)alembic/versions/|(^|/)db/migrate/|(^|/)schema\.(sql|rb)$|\.prisma$",
+    ),
     ("public_release", r"(^|/)LICENSE"),
     (
         "dependency",
@@ -71,7 +82,8 @@ PATHS = [(c, re.compile(p, re.I)) for c, p in PATHS]
 HIGH = ASK
 # Markdown that steers an agent is code, and so is any .txt outside docs, such as requirements.txt.
 DOCS = re.compile(
-    r"^(?!.*(^|/)(prompts?|skills|agents|commands|rules|\.claude)/)(?!.*(^|/)(SKILL|AGENTS|CLAUDE|GEMINI)\.md$)"
+    r"^(?!.*(^|/)(prompts?|skills|agents?|commands|rules|\.claude)/)(?!.*(^|/)(SKILL|AGENTS|CLAUDE|GEMINI)\.md$)"
+    r"(?!.*(^|/)([^/]*prompt[^/]*\.md|(requirements|constraints)[^/]*\.txt|CMakeLists\.txt)$)"
     r"(.*\.(md|rst|png|svg|jpg|gif)$|(.*/)?docs/.*\.txt$)",
     re.I,
 )
@@ -120,7 +132,8 @@ def facts(repo, paths, lines=0, protected=(), planned_risk="normal", claimed=())
     # A worker can add a risky category to its own change, never remove one.
     cats |= {c for c in claimed if c in CATEGORIES}
     risk = "high" if cats & HIGH or planned_risk == "high" else "normal"
-    if risk == "normal" and paths and all(DOCS.search(p) for p in paths):
+    # A change in any category is reviewed, even when every file looks like documentation.
+    if risk == "normal" and not cats and paths and all(DOCS.search(p) for p in paths):
         risk = "low"
     return {
         "repo": repo,
@@ -143,7 +156,7 @@ def is_manifest(path):
 
 
 def neutral(text):
-    """Model text made safe to post: it can mention nobody and close no issue."""
+    """Model or issue text made safe to post: it can mention nobody, close no issue and switch off no CI."""
     text = re.sub(
         r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)"
         r"(?:https?://github\.com/[\w.-]+/[\w.-]+/issues/|(?:[\w.-]+/[\w.-]+)?#|GH-)(\d+)",
@@ -151,9 +164,20 @@ def neutral(text):
         text or "",
         flags=re.I,
     )
-    return re.sub(
-        r"(?<![\w`/.])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9-]+)?)", r"`@\1`", text
+    text = re.sub(
+        r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]",
+        r"(\1)",
+        text,
+        flags=re.I,
     )
+    text = re.sub(r"\b(skip-checks)\s*:(\s*true)", r"\1 =\2", text, flags=re.I)
+    # An invisible word joiner after the @ stops a mention, inside code spans and outside them.
+    return re.sub(r"(?<![\w/.])@(?=[A-Za-z0-9])", "@\u2060", text)
+
+
+def readable(text):
+    """Text read back from GitHub without the word joiners neutral() put in: nobody sees them, and code breaks."""
+    return text and text.replace("@\u2060", "@")
 
 
 def leaked_secret(text):
@@ -198,6 +222,17 @@ def find_rule(store, category, f, repo_id):
             r["id"],
         ),
     )
+
+
+def deciding(store, category, f, repo_id):
+    """The categories that settle who answers a question: its own, and those of the change that are risky or that
+    the owner always wants to be asked about."""
+    also = []
+    for c in f.get("categories", []):
+        rule = find_rule(store, c, f, repo_id)
+        if c in ASK or (rule and rule["action"] == "ask"):
+            also.append(c)
+    return list(dict.fromkeys([category, *also]))
 
 
 def all_decide(store, cats, f, repo_id):

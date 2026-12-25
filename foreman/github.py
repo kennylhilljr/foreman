@@ -135,6 +135,9 @@ class GitHub:
     def pr(self, repo, number):
         return self.read(f"repos/{repo}/pulls/{number}")
 
+    def default_branch(self, repo):
+        return self.read(f"repos/{repo}")["default_branch"]
+
     def find_pr(self, repo, branch):
         owner = repo.split("/")[0]
         found = self.read(
@@ -142,11 +145,21 @@ class GitHub:
         )
         return found[0] if found else None
 
+    def listed(self, path, key):
+        """Every row of a list that GitHub returns in pages under one key."""
+        out = []
+        join = "&" if "?" in path else "?"
+        for page in range(1, 31):
+            rows = self.read(f"{path}{join}per_page=100&page={page}")[key]
+            out += rows
+            if len(rows) < 100:
+                return out
+        raise GitHubError(f"too many {key} to check", 422)
+
     def ci(self, repo, sha):
-        """("none"|"pending"|"success"|"failure"|"cancelled", names of the failed or cancelled checks) for a commit."""
-        runs = self.read(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")[
-            "check_runs"
-        ]
+        """("none"|"pending"|"success"|"skipped"|"failure"|"cancelled", names of the failed or cancelled checks) for a
+        commit. "skipped" means checks exist and none of them ran."""
+        runs = self.listed(f"repos/{repo}/commits/{sha}/check-runs", "check_runs")
         states = [
             (
                 c["name"],
@@ -157,40 +170,75 @@ class GitHub:
         ]
         states += [
             (s["context"], s["state"], s.get("target_url"))
-            for s in self.read(f"repos/{repo}/commits/{sha}/status")["statuses"]
+            for s in self.listed(f"repos/{repo}/commits/{sha}/status", "statuses")
         ]
-        if not states:
-            return "none", []
-        bad = [
-            (n, u)
-            for n, s, u in states
-            if s
-            not in (
-                "success",
-                "neutral",
-                "skipped",
-                "pending",
+        fine = ("success", "neutral", "skipped", "pending", None)
+        cut_short = ("cancelled", "stale")
+        # The workflow runs that already show a failed or cancelled job of their own, by that job's name.
+        shown, going = {"failed": set(), "cut": set()}, set()
+        for _, s, u in states:
+            m = re.search(r"/actions/runs/(\d+)", u or "")
+            if m and s in ("pending", None):
+                going.add(m[1])
+            if m and s not in fine:
+                shown["cut" if s in cut_short else "failed"].add(m[1])
+        # A workflow that is queued or held back has no check run yet, so the runs are read too.
+        for w in self.listed(
+            f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
+        ):
+            # One held for approval says "completed" and has run nothing.
+            if w["status"] != "completed" or w["conclusion"] == "action_required":
+                states.append((w["name"], "pending", w.get("html_url")))
+            elif w["conclusion"] in (
+                "failure",
+                "startup_failure",
+                "timed_out",
                 "cancelled",
                 "stale",
-                None,
-            )
-        ]
+            ):
+                # Its own name would look like one more failing check, and names are compared between commits.
+                told = shown["failed"]
+                if w["conclusion"] in cut_short:
+                    told = told | shown["cut"]
+                if str(w.get("id")) not in told:
+                    # It ended between the two reads, so which of its jobs failed is known at the next one.
+                    late = str(w.get("id")) in going
+                    how = "pending" if late else w["conclusion"]
+                    states.append((w["name"], how, w.get("html_url")))
+        if not states:
+            return "none", []
+        bad = [(n, u) for n, s, u in states if s not in fine + cut_short]
         if bad:
             return "failure", bad
         if any(s in ("pending", None) for _, s, _ in states):
             return "pending", []
         # A run that was cut short says nothing about the code, and is no pass either.
-        cut = [(n, u) for n, s, u in states if s in ("cancelled", "stale")]
-        return ("cancelled", cut) if cut else ("success", [])
+        cut = [(n, u) for n, s, u in states if s in cut_short]
+        if cut:
+            return "cancelled", cut
+        passed = any(s == "success" for _, s, _ in states)
+        return ("success" if passed else "skipped"), []
+
+    def passed(self, repo, sha):
+        """The names of the checks and workflows that passed on a commit."""
+        runs = self.listed(f"repos/{repo}/commits/{sha}/check-runs", "check_runs")
+        said = self.listed(f"repos/{repo}/commits/{sha}/status", "statuses")
+        # ci() names a workflow that failed before it had any job.
+        flows = self.listed(
+            f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"
+        )
+        names = {c["name"] for c in runs + flows if c["conclusion"] == "success"}
+        return names | {s["context"] for s in said if s["state"] == "success"}
 
     def rerun(self, repo, urls):
-        """Run again the Actions jobs that were cut short, given their check URLs. A run that is already going again
-        is left alone, so asking twice is safe. Returns how many runs were asked for."""
+        """Run again the Actions jobs that were cut short, given their check or run URLs. A run that is already going
+        again is left alone, so asking twice is safe. Returns how many runs were asked for."""
         runs = {}
         for url in urls:
-            m = re.search(r"/actions/runs/(\d+)/job/(\d+)", url or "")
+            m = re.search(r"/actions/runs/(\d+)(?:/job/(\d+))?", url or "")
             if m:
-                runs.setdefault(m[1], []).append(m[2])
+                # A run cancelled before it had any job is known by its own URL only.
+                runs.setdefault(m[1], []).extend([m[2]] if m[2] else [])
         asked = 0
         for run_id, jobs in runs.items():
             if (
