@@ -730,7 +730,7 @@ class Requirements(unittest.TestCase):
 
     def test_a_version_that_ends_like_an_archive_is_not_installed_online(self):
         bad = ["foo>=1.tar.gz", "foo==1.whl", "foo<2.ZIP ; python_version > '3'"]
-        bad += ["foo[x]>=1.zip", "foo>=1.tgz --hash=sha256:ab"]
+        bad += ["foo[x]>=1.zip", "foo (>=1.tar.gz)", "foo>=1.tgz --hash=sha256:ab"]
         listed = json.dumps(bad)
         self.write(
             "pyproject.toml",
@@ -756,8 +756,11 @@ class Requirements(unittest.TestCase):
             "rich~=13.0 ; python_version >= '3.8' and (extra == 'a' or os_name != \"nt\")",
             "torch==2.1+cpu",
             "old==1!2.0",
+            "requests[socks] (>=2.32.3,<3.0.0) ; python_version >= '3.8'",
         ]
         rows, said = self.filtered("\n".join([index, *bad, "-e .", *fine]))
+        self.write("pyproject.toml", f"[project]\ndependencies = {json.dumps(fine)}\n")
+        self.assertEqual(self.filtered("-e .\n")[0], fine)
         self.assertEqual(rows, fine)
         self.assertEqual(self.rows("build.txt"), [])
         self.assertIn("line 1: --extra-index-url", said)

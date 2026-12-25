@@ -45,8 +45,10 @@ import codecs, contextlib, io, re, sys
 from pathlib import Path
 
 # Only what a version and a marker are written with. A "$" above all: pip puts a variable's value in place of ${NAME}.
+VERSION = r"(===?|[<>!~]=|[<>])[\w.*+!,<>=~\s-]*"
 PLAIN = re.compile(
-    r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*((===?|[<>!~]=|[<>])[\w.*+!,<>=~\s-]*)?(;[\w.*+!,<>=~\s'\"()-]*)?", re.A
+    r"[A-Za-z0-9][\w.-]*\s*(\[[\w., -]*\])?\s*"
+    rf"({VERSION}|\(\s*{VERSION}\)\s*)?(;[\w.*+!,<>=~\s'\"()-]*)?", re.A
 )
 ARCHIVE = tuple(".zip .whl .tar .tgz .gz .bz2 .tbz .xz .txz .lz .tlz .lzma".split())
 HASH = r"--hash[= ](?:sha256|sha384|sha512):[0-9A-Fa-f]+"
@@ -67,7 +69,7 @@ def named(text):
     # Whether this asks an index for a package and nothing else.
     name = re.match(r"[\w.-]*", text)[0].lower()
     # pip takes everything before the marker, extras aside, for a file name when it ends like one: foo>=1.tar.gz.
-    whole = re.sub(r"\s*\[[^\]]*\]$", "", text.split(";")[0].strip()).lower()
+    whole = re.sub(r"\s*\[[^\]]*\]$", "", text.split(";")[0].strip(" \t)")).lower()
     plain = PLAIN.fullmatch(text) and not re.search(r"\s-", text)
     return bool(plain) and not name.endswith(ARCHIVE) and not whole.endswith(ARCHIVE)
 
