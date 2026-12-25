@@ -2893,6 +2893,8 @@ class Engine:
     def check_merge(self, job):
         """One look at a watched merge commit's CI."""
         s = self.s
+        if s.now() < job["ctx"].get("recheck_at", 0):
+            return  # GitHub may still show the result from before the second run
         state, bad = self.gh.ci(job["full_name"], job["ctx"]["merge_sha"])
         if state == "cancelled":
             state, bad = self.later_run(job)
@@ -2909,6 +2911,8 @@ class Engine:
             if {n for n, _ in bad} <= known:
                 s.set_ctx(job["id"], watch_until=None)
                 return
+            if self.run_twice(job, bad):
+                return
             # Before the next read, which can fail: that this merge broke the branch is certain by now.
             self.blame(job)
             fixed = s.now() >= job["ctx"]["watch_until"] and self.fixed_since(job, bad)
@@ -2919,6 +2923,34 @@ class Engine:
                 s.set_ctx(job["id"], watch_until=None)
             else:
                 self.stop_watching(job)
+
+    def main_rule(self, job):
+        """The owner's rule that lets Foreman deal with this repository's broken default branch, or None."""
+        f = {"repo": job["full_name"], "paths": []}
+        rule = policy.find_rule(self.s, "main_broken", f, job["repo_id"])
+        return rule if rule and rule["action"] == "decide" else None
+
+    def run_twice(self, job, bad):
+        """With no owner to ask, a failed check is run once more, since it may only be flaky. True when it was."""
+        s = self.s
+        if job["ctx"].get("recheck_at") or not self.main_rule(job):
+            return False
+        try:
+            asked = self.gh.rerun(job["full_name"], [url for _, url in bad])
+        except GitHubError as e:
+            if e.retry_at:
+                raise
+            self.gh_error("rerun", e)
+            return False
+        if not asked:
+            return False
+        s.event("main_rerun", job["id"], sha=job["ctx"]["merge_sha"], runs=asked)
+        s.set_ctx(
+            job["id"],
+            recheck_at=s.now() + 180,
+            watch_until=max(job["ctx"]["watch_until"], s.now() + 7200),
+        )
+        return True
 
     def unbreak(self, repo_id):
         """Lift the pause a broken default branch set, leaving any pause the owner had set before it."""
@@ -3033,6 +3065,18 @@ class Engine:
                 {"repo": job["full_name"], "paths": [], "job": job["id"]},
                 repo_id=job["repo_id"],
             )
+            if rule := self.main_rule(job):
+                s.update("decision", did, rule_id=rule["id"])
+                why = (
+                    "The check failed again on a second run, or could not be run again."
+                )
+                self.answer(did, "Revert it", "decider", why)
+                s.send(
+                    f"reverting-{did}",
+                    "notify",
+                    text=f"{broke}. {why} I am reverting it, and merges there wait until it is fixed.",
+                )
+                return
             s.send(f"question-{did}", "question", decision=did)
 
     def watch_reverts(self):
