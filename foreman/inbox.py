@@ -327,6 +327,8 @@ def do_retry(e, m, job, switch=False):
         shadowed=None,
         merge_tries=None,
         conflicts=None,
+        again_at=None,
+        revisits=None,
     )
     said = f"Job {j['id']} will run again."
     if held:

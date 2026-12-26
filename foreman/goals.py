@@ -517,15 +517,22 @@ def finish_check(e, g):
     if not states or set(states) - {"done", "parked"}:
         return
     if states.get("parked"):
-        park(e, g, f"{states['parked']}{JOBS_PARKED}")
+        coming_back = s.val(
+            "SELECT 1 FROM job WHERE goal_id=? AND state='parked' "
+            "AND json_extract(ctx_json,'$.again_at') IS NOT NULL",
+            g["id"],
+        )
+        park(e, g, f"{states['parked']}{JOBS_PARKED}", tell=not coming_back)
         return
     s.update("goal", g["id"], state="testing")
 
 
-def park(e, g, why):
+def park(e, g, why, tell=True):
     stop_filing(e, g["id"], why)
     e.s.update("goal", g["id"], state="parked", result=why)
     e.s.event("goal_parked", goal=g["id"], why=why)
+    if not tell:  # a job in it will be tried again by itself
+        return
     e.s.send(
         f"goal-parked-{g['id']}-{g['rounds']}",
         "notify",
@@ -547,9 +554,7 @@ def stop(e, gid, why="stopped by the owner"):
     s = e.s
     kill_attempts(e, "goal_id", gid, "the goal was stopped")  # its planner or tester
     stop_filing(e, gid, why)  # before the jobs are parked, so their order is recorded
-    for j in s.all(
-        "SELECT id FROM job WHERE goal_id=? AND state NOT IN ('done','parked')", gid
-    ):
+    for j in s.all("SELECT id FROM job WHERE goal_id=? AND state!='done'", gid):
         kill_job(e, j["id"], "the goal was stopped")
     s.update("goal", gid, state="parked", result=why)
 
@@ -584,5 +589,7 @@ def kill_job(e, job_id, why):
     kill_attempts(e, "job_id", job_id, why)
     job = s.job(job_id)
     # None: a part labeled not for Foreman before it started has no job any more.
-    if job and job["state"] not in ("parked", "done"):
-        e.park(job, why)
+    if job and job["state"] == "parked":
+        s.set_ctx(job_id, again_at=None)
+    elif job and job["state"] != "done":
+        e.park(job, why, again=False)

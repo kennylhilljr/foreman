@@ -542,6 +542,12 @@ class Profile(unittest.TestCase):
             self.assertIn('(deny network-outbound (remote ip "localhost:9999"))', text)
             self.assertIn('(deny network-bind (local ip "localhost:9999"))', text)
 
+    def test_node_may_read_the_package_file_above_a_checkout(self):
+        """Vitest stopped before its first test when the home folder had one it could see but not read."""
+        home = Path.home().resolve()
+        allowed = self.text(False).split(f'(deny file-read* (subpath "{home}"))')[1]
+        self.assertIn(f'(allow file-read* (literal "{home}/package.json"))', allowed)
+
     def test_nothing_else_may_be_asked_to_act_for_a_command(self):
         for rule in ("lsopen", "appleevent-send", "job-creation"):
             self.assertIn(f"(deny {rule})", self.text(False))
