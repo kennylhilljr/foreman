@@ -8,7 +8,7 @@ HOME = Path(os.environ.get("FOREMAN_HOME", Path.home() / ".foreman"))
 
 DEFAULTS = {
     "owner": "kennylhilljr",
-    # "Name <email>" added as co-author to every change Foreman merges for a job. Empty adds nobody.
+    # "Name <email>" added as co-author to every commit Foreman makes for a job, and to its merges. Empty adds nobody.
     "co_author": "",
     "trusted_openers": ["openclaw-ops-assist[bot]", "skills-freshness[bot]"],
     "skip_repos": [

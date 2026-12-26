@@ -36,6 +36,20 @@ NETWORK = re.compile(
 )
 
 
+def without_co_author(message, co_author):
+    """The message without the lines that are this person's Co-authored-by trailer."""
+    line = rf"(?m)^(?i:co-authored-by):[ \t]*{re.escape(co_author)}[ \t\r]*(?:\n|$)"
+    return re.sub(line, "", message)
+
+
+def co_authored(message, co_author):
+    """The message ending in one Co-authored-by trailer for this person, or as it is when there is nobody to name."""
+    if not co_author:
+        return message
+    said = without_co_author(message, co_author).rstrip()
+    return f"{said}\n\nCo-authored-by: {co_author}".lstrip()
+
+
 class Repo:
     POLL, LIMIT = (
         30,
@@ -252,6 +266,7 @@ class Repo:
             if date
             else None
         )
+        message = co_authored(message, self.cfg["co_author"])
         return self.m("commit-tree", tree, *args, "-m", message, env=when).strip()
 
     def changed(self, base, head):
@@ -348,7 +363,7 @@ class Repo:
             "-p",
             main,
             "-m",
-            f"Merge {self.default}",
+            co_authored(f"Merge {self.default}", self.cfg["co_author"]),
         ).strip()
 
     def conflicted(self, head, main):

@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from foreman import goals, outbox, workers
-from foreman.git import GitError
+from foreman.git import GitError, co_authored
 from foreman.github import GitHub, GitHubError
 
 from .harness import BUILD, REPO, Case, git
@@ -127,6 +127,110 @@ class Retry(Case):
         self.s.set_ctx(jid, pending="decider")
         self.command("retry", job=jid)
         self.assertIsNone(self.s.val("SELECT 1 FROM decision WHERE answer IS NULL"))
+
+
+OWNER = "Owner [me] <1+owner@users.noreply.github.com>"
+TRAILER = f"Co-authored-by: {OWNER}"
+OTHER = "Co-authored-by: Other <other@example.com>"
+
+
+class CoAuthor(Case):
+    def setUp(self):
+        super().setUp()
+        self.enable()
+        self.e.cfg["co_author"] = OWNER
+        self.repo = self.e.repo({"full_name": REPO, "default_branch": "main"})
+        self.main = self.repo.fetch()
+        self.work = self.tmp / "work"
+        self.repo.checkout(self.work, self.main, "foreman/x")
+
+    def build(self, text, parent=None, message="change", date=1_700_000_000):
+        (self.work / "src" / "a.txt").write_text(text)
+        return self.repo.collect(self.work, [parent or self.main], message, date=date)
+
+    def message(self, sha):
+        return self.repo.m("log", "-1", "--format=%B", sha).strip()
+
+    def merged_main(self, head):
+        self.gh.commit(REPO, {"src/other.txt": "x\n"})
+        self.repo.fetch()
+        # The fetch prunes what was never pushed, but the objects stay.
+        return self.repo.merge_main(head)
+
+    def replaced_try(self):
+        """The commit that goes on top of a push that was never recorded."""
+        self.repo.push(self.build("two\n"), "foreman/x")
+        again = self.build("three\n")
+        return self.e.on_earlier_push(self.repo, "foreman/x", again)
+
+    def assert_one_trailer(self, sha):
+        text = self.message(sha)
+        self.assertEqual(text.count(TRAILER), 1, text)
+        self.assertTrue(text.endswith(f"\n\n{TRAILER}"), text)
+
+    def test_co_author_ends_every_commit(self):
+        built = self.build("two\n")
+        self.assert_one_trailer(built)
+        self.repo.push(built, "foreman/x")
+        self.assert_one_trailer(self.merged_main(built))
+
+    def test_co_author_ends_a_replaced_earlier_try(self):
+        sha = self.replaced_try()
+        self.assertTrue(self.message(sha).startswith("Replace an earlier try"))
+        self.assert_one_trailer(sha)
+
+    def test_co_author_already_in_the_message_appears_once(self):
+        said = f"change\n\nco-AUTHORED-by: {OWNER}\n{OTHER}\n{TRAILER}"
+        sha = self.build("two\n", message=said)
+        self.assert_one_trailer(sha)
+        self.assertIn(OTHER, self.message(sha))
+        self.assertEqual(self.message(sha).lower().count(OWNER.lower()), 1)
+
+    def test_co_author_helper_removes_only_whole_lines_of_this_person(self):
+        quoted = f"The line {TRAILER} is added."
+        longer = f"{TRAILER} and friends"
+        self.assertEqual(
+            co_authored(f"{quoted}\n{longer}", OWNER),
+            f"{quoted}\n{longer}\n\n{TRAILER}",
+        )
+        self.assertEqual(co_authored("", OWNER), TRAILER)
+        self.assertEqual(co_authored(f"a\n\n{TRAILER}\n", ""), f"a\n\n{TRAILER}\n")
+
+    def test_co_author_is_once_at_the_end_of_a_squash_message(self):
+        first = self.build("two\n", message=f"one\n\nFirst body\n\n{OTHER}")
+        head = self.build("three\n", parent=first, message="two\n\nSecond body")
+        said = self.e.merge_message(self.repo, head)
+        for text in ("First body", "Second body", OTHER):
+            self.assertIn(text, said)
+        self.assertEqual(said.count(TRAILER), 1, said)
+        self.assertTrue(said.endswith(f"\n\n{TRAILER}"), said)
+
+    def test_co_author_survives_a_long_squash_message(self):
+        head = self.build("two\n", message="one\n\n" + "x" * 7000)
+        said = self.e.merge_message(self.repo, head)
+        self.assertEqual(said, "x" * 6000 + f"\n\n{TRAILER}")
+
+    def test_no_co_author_leaves_messages_as_they_were(self):
+        self.e.cfg["co_author"] = ""
+        built = self.build("two\n", message="change\n\nBody")
+        self.assertEqual(self.message(built), "change\n\nBody")
+        self.assertIsNone(self.e.merge_message(self.repo, built))
+        self.assertEqual(
+            self.message(self.replaced_try()), "Replace an earlier try"
+        )
+        self.assertEqual(self.message(self.merged_main(built)), "Merge main")
+
+    def test_co_author_keeps_the_same_commit_id_on_a_second_collect(self):
+        self.assertEqual(self.build("two\n"), self.build("two\n"))
+
+    def test_co_author_does_not_change_the_conflicted_commit(self):
+        head = self.build("two\n")
+        self.gh.commit(REPO, {"src/a.txt": "theirs\n"})
+        self.repo.push(head, "foreman/x")
+        main = self.repo.fetch()
+        with_owner = self.repo.conflicted(head, main)[0]
+        self.e.cfg["co_author"] = ""
+        self.assertEqual(self.repo.conflicted(head, main)[0], with_owner)
 
 
 class Commands(Case):
