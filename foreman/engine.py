@@ -4112,8 +4112,9 @@ def short(job):
 
 
 def command_in(text):
-    """An acceptance line is a command, but a model may write a sentence around one: `npm test` passes."""
-    found = re.match(r"`([^`]+)`(?=\s|$)", text.strip())
+    """An acceptance line is a command, but a model may write a sentence around one: `npm test` passes. A line that
+    may hold a second command is left as it is, so it fails and no check is skipped unseen."""
+    found = re.fullmatch(r"`([^`]+)`[.,:]?(?:\s+[A-Za-z][^`&|;]*)?", text.strip())
     return found[1] if found else text
 
 

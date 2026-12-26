@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from foreman import goals, outbox, workers
+from foreman.engine import command_in
 from foreman.git import GitError
 from foreman.github import GitHub, GitHubError
 
@@ -214,6 +215,19 @@ class Revisit(Case):
         self.plan("builder", *bad, {"files": extra}, {"files": extra})
         self.until(self.state_is(n, "done", "parked"))
         self.assertEqual(self.job(n)["state"], "done", self.job(n)["wait_reason"])
+
+    def test_no_second_command_is_lost_from_an_acceptance_line(self):
+        for line in ("`a b`", "`a b`.", "`a b` passes", "`a b`, with the new case."):
+            self.assertEqual(command_in(line), "a b", line)
+        for line in (
+            "a b",
+            "`a` and `b` both pass",
+            "`a` && b",
+            "`a`; b",
+            "`a` | b",
+            "`a` passes && b",
+        ):
+            self.assertEqual(command_in(line), line)
 
     def test_an_acceptance_command_inside_a_sentence_still_runs(self):
         n = self.gh.issue(REPO, "Change one to two")
