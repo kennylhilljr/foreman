@@ -227,7 +227,7 @@ Open pull requests stay ordinary pull requests, so no work is lost.
 
 See [AGENTS.md](AGENTS.md). Run the tests with `python3 -m unittest`.
 
-To be listed as co-author on every change Foreman merges for a job, set `co_author` in `~/.foreman/config.json` to `Name <email>`, with an email linked to your GitHub account, and restart with `sh deploy/install.sh`.
+To be listed as co-author on every commit Foreman makes for a job, and on every change it merges, set `co_author` in `~/.foreman/config.json` to `Name <email>`, with an email linked to your GitHub account, and restart with `sh deploy/install.sh`.
 
 ## License
 

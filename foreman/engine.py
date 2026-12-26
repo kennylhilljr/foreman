@@ -17,7 +17,17 @@ import time
 from pathlib import Path
 
 from . import budgets, goals, marker, policy, prompts, rebuild, workers
-from .git import MAIL, Conflict, GitError, Repo, Unreachable, remove_tree, slug
+from .git import (
+    MAIL,
+    Conflict,
+    GitError,
+    Repo,
+    Unreachable,
+    co_authored,
+    remove_tree,
+    slug,
+    without_co_author,
+)
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
@@ -1836,9 +1846,8 @@ class Engine:
         for base in repo.m("merge-base", "--all", repo.default, tip).split():
             if not repo.contains(base, sha):
                 return None
-        return repo.m(
-            "commit-tree", tree, "-p", sha, "-p", tip, "-m", "Replace an earlier try"
-        ).strip()
+        message = co_authored("Replace an earlier try", self.cfg["co_author"])
+        return repo.m("commit-tree", tree, "-p", sha, "-p", tip, "-m", message).strip()
 
     def redo_on(self, job, tip):
         """Nothing is pushed. The branch's commit becomes the job's, and the builder makes its change again on it."""
@@ -3041,9 +3050,9 @@ class Engine:
             "--format=%b",
             f"{repo.default}..{head}",
         )
-        return (
-            f"{said.strip()[:6000]}\n\nCo-authored-by: {self.cfg['co_author']}".strip()
-        )
+        # Every commit carries the trailer, so take them all out before the cut and add one after it.
+        said = without_co_author(said, self.cfg["co_author"]).strip()[:6000]
+        return co_authored(said, self.cfg["co_author"])
 
     def later_run(self, job):
         """For a merge whose own run was cut short: the first later commit on the default branch with a result."""
