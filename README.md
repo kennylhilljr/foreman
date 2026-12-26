@@ -87,6 +87,8 @@ To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pu
 
 `foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model. A job that only waits on CI looks at CI again without a builder. CI that GitHub cancels is run again with growing waits, and you are told if it keeps happening.
 
+When a job stops and nobody chose that, Foreman tries it again after 1 hour, then 6 hours, then 24 hours. From the second try on, a fresh builder on the other model looks for a different design. You hear about it once the last try has stopped too. A job you stop with `foreman park` stays stopped.
+
 ## See status
 
 ```sh

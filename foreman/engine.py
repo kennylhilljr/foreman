@@ -273,6 +273,7 @@ BINARY_NAMES = tuple(
     ".jar .wasm .mp3 .mp4 .mov .webm .wav .ogg .sqlite .db .bin .npy .npz .parquet .xlsx .docx .pptx".split()
 )
 REOPENED = "the issue was reopened"
+AGAIN = (3600, 21600, 86400)  # waits before a parked job is tried again by itself
 MAX_REDO = 2  # times that work which broke the default branch is built again
 FIRST_REVIEW = "This is the first review. It covers the whole change."
 CAN_READ = "You can read the repository in the current folder at the reviewed commit."
@@ -345,6 +346,7 @@ class Engine:
             self.limits,
             self.tidy,
             self.leftovers,
+            self.revisit,
             self.start_work,
         )
         watching = (self.commands, self.sync)
@@ -2186,9 +2188,21 @@ class Engine:
         )
 
     @atomic
-    def park(self, job, why):
+    def park(self, job, why, again=True):
+        """Stop a job. again: nobody chose this, so revisit tries it later, a few times."""
         s = self.s
-        s.set_ctx(job["id"], pending=None)
+        n = job["ctx"].get("revisits", 0)
+        later = again and n < len(AGAIN)
+        s.set_ctx(
+            job["id"], pending=None, again_at=s.now() + AGAIN[n] if later else None
+        )
+        if again and not later:
+            s.send(
+                f"gave-up-{job['id']}-{job['state_since']}",
+                "notify",
+                text=f"I stopped working on job {job['id']} in {job['full_name']} ({job['title'][:100]}) after "
+                f"{n + 1} tries: {why[:300]}",
+            )
         self.withdraw(job["id"])
         goals.drop_split(self, job["id"], "the job it was split from stopped")
         if job["ctx"].get("revert"):
@@ -2216,7 +2230,8 @@ class Engine:
             keep_files=drop or None,
             open_review=None,
         )
-        if rounds > self.cfg["max_fix_rounds"]:
+        # A round that does not count must not be the one that parks the job.
+        if count and rounds > self.cfg["max_fix_rounds"]:
             if job["ctx"].get("fresh_used"):
                 self.park(job, "still failing after a fresh builder: " + why[:300])
                 return
@@ -2373,7 +2388,7 @@ class Engine:
             job["id"], pending=None, rule_id=d["rule_id"] or job["ctx"].get("rule_id")
         )
         if act == "park":
-            self.park(job, f"{d['question'][:200]} Answer: {label}")
+            self.park(job, f"{d['question'][:200]} Answer: {label}", again=False)
         elif act == "close":
             if job["issue_number"]:
                 self.gh.close_issue(job["full_name"], job["issue_number"])
@@ -2768,17 +2783,21 @@ class Engine:
         if pr.get("merged"):
             self.merged(job, pr.get("merge_commit_sha"))
         elif pr["state"] != "open":
-            self.park(job, "someone closed the pull request")
+            self.park(job, "someone closed the pull request", again=False)
         elif pr["head"]["sha"] == ctx.get("pushing") != ctx["head"]:
             # Foreman pushed this merge of the default branch and stopped before recording it.
             self.brought_in(job, ctx["pushing"])
         elif pr["head"]["sha"] != ctx["head"]:
-            self.park(job, "someone else pushed to the branch")
+            self.park(job, "someone else pushed to the branch", again=False)
         elif (pr.get("base") or {}).get("ref") != job["default_branch"]:
             # A rename retargets open pull requests before the next sync learns the new name. Wait for that sync.
             base = (pr.get("base") or {}).get("ref")
             if base != self.gh.default_branch(job["full_name"]):
-                self.park(job, "the pull request no longer targets the default branch")
+                self.park(
+                    job,
+                    "the pull request no longer targets the default branch",
+                    again=False,
+                )
         else:
             return pr
         return None
@@ -3402,6 +3421,34 @@ class Engine:
 
     # ---------- starting work ----------
 
+    def revisit(self):
+        """Try parked jobs again that no person stopped. From the second time on, a fresh builder rethinks the change."""
+        from . import inbox
+
+        s = self.s
+        for row in s.all(
+            "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
+            "AND json_extract(ctx_json,'$.again_at')<=? ORDER BY job.priority, job.id LIMIT 3",
+            s.now(),
+        ):
+            job = s.job(row["id"])
+            n = job["ctx"].get("revisits", 0) + 1
+            # Set first, so one that raises waits an hour and does not hold up the others.
+            s.set_ctx(job["id"], again_at=s.now() + 3600)
+            with s.tx():
+                if n > 1:
+                    s.set_ctx(
+                        job["id"],
+                        feedback=f"This job has stopped {n} times. Do not repeat the last approach. Find out why it "
+                        "stopped, and choose a different design if the design is at fault.\n"
+                        + prompts.fence("why it stopped", job["wait_reason"] or "")
+                        + "\n"
+                        + (job["ctx"].get("feedback") or ""),
+                    )
+                inbox.do_retry(self, {"by": "foreman"}, job["id"], switch=n > 1)
+                s.set_ctx(job["id"], revisits=n, again_at=None)
+                s.event("revisit", job["id"], n=n, why=job["wait_reason"])
+
     def leftovers(self):
         """Kill what jobs left running in their folders, outside their worker's process group."""
         if not self.due("leftovers", 900):
@@ -3891,7 +3938,9 @@ class Engine:
             spec = {
                 "work": str(work),
                 "setup": setup,
-                "commands": offline + job["acceptance"] + rc.get("checks", []),
+                "commands": offline
+                + [command_in(a) for a in job["acceptance"]]
+                + rc.get("checks", []),
                 "cache": str(cache),
                 "ports": [self.cfg["web_port"]],
                 "sandbox": self.cfg["sandbox"],
@@ -4060,6 +4109,13 @@ def short(job):
         if job["issue_number"]
         else f"{name}: {job['title'][:80]}"
     )
+
+
+def command_in(text):
+    """An acceptance line is a command, but a model may write a sentence around one: `npm test` passes. A line that
+    may hold a second command is left as it is, so it fails and no check is skipped unseen."""
+    found = re.fullmatch(r"`([^`]+)`[.,:]?(?:\s+[A-Za-z][^`&|;]*)?", text.strip())
+    return found[1] if found else text
 
 
 def declared(path, patterns):
