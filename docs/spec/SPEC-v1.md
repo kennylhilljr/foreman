@@ -152,7 +152,7 @@ These are defaults from `config.py`. The settings file can change them.
 | Tokens for a UTC day | Claude 400 million, Codex 60 million, OpenAI 20 million |
 | OpenAI spend | 130 dollars for each period, which starts on the 13th |
 | Fix rounds | 2, then one fresh builder |
-| Questions one job puts to the owner in a day | 3, then the job stops and says so once. Fixed in `engine.py` |
+| Questions one job puts to the owner in a day | 3, then the job stops and says so once. Merge and revert questions are always asked. Fixed in `engine.py` |
 
 ## 6. Workers and providers
 

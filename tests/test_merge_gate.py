@@ -1053,6 +1053,7 @@ class Said(Base):
         for i in range(1, 7):
             self.ask_owner(n, f"Question {i}: " + "q" * 1400, "other")
             self.answer("Go ahead")
+            self.clock.t += 86401  # one job may ask only a few questions a day
         self.plan("builder", BUILD)
         self.command("resume")
         self.until(self.state_is(n, "done"), 90)
