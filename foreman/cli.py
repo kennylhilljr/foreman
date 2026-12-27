@@ -48,6 +48,17 @@ def main(argv=None):
     q.add_argument("repo")
     q.add_argument("text", nargs="?")
     q.add_argument("--file")
+    q = sub.add_parser(
+        "ask",
+        help="for an agent: get a question answered without waiting for the owner",
+    )
+    q.add_argument("question")
+    q.add_argument("--option", action="append", default=[], help="repeat for each")
+    q.add_argument("--recommend", default="", help="one of the options")
+    q.add_argument("--category", choices=sorted(policy.CATEGORIES), default="other")
+    q.add_argument("--repo")
+    q.add_argument("--asker", default="an agent", help="who is asking")
+    q.add_argument("--wait", type=int, default=100, help="seconds, 100 if not given")
     q = sub.add_parser("answer")
     q.add_argument("decision", type=int)
     q.add_argument("choice", help="the option's number or text")
@@ -109,6 +120,8 @@ def main(argv=None):
         return replay_command(cfg, a)
     if a.cmd in ("status", "questions", "rules"):
         return show(cfg, a)
+    if a.cmd == "ask":
+        return ask(cfg, a)
     args = {}
     cmd = a.cmd.replace("-", "_")
     if cmd == "goal":
@@ -177,6 +190,48 @@ def replay_command(cfg, a):
     finally:
         for s, handler in old.items():
             signal.signal(s, handler)
+
+
+def ask(cfg, a):
+    """Exit code 0 with an answer, 2 when the owner has the question, 3 when there is no answer yet."""
+    from . import asked
+    from .web import Reader
+
+    who, via = (a.slack_user, "slack") if a.slack_user else ("owner", "cli")
+    cid = inbox.put(
+        cfg["home"],
+        "ask",
+        who,
+        via,
+        asker=a.asker,
+        question=a.question,
+        options=a.option,
+        recommended=a.recommend,
+        category=a.category,
+        repo=a.repo,
+    )
+    out = inbox.reply(cfg["home"], cid)
+    if not out["ok"]:
+        print(out["text"])
+        return 3 if out.get("late") else 1
+    r, end = Reader(cfg["home"]), time.time() + a.wait
+    again = "Go on with other work, and run the same command later to get the answer."
+    while True:
+        d = r.all("SELECT * FROM decision WHERE id=?", int(out["text"]))[0]
+        if d["answer"] is not None:
+            by = "the owner" if d["decided_by"] == "owner" else "Foreman"
+            print(f"Answer: {d['answer']}")
+            if d["reason"]:
+                print(f"Why: {d['reason']}")
+            print(f"Decided by {by}, question {d['id']}.")
+            return 0
+        if not asked.with_decider(d):
+            print(f"Question {d['id']} is for the owner, who has been told. {again}")
+            return 2
+        if time.time() >= end:
+            print(f"Foreman is still deciding question {d['id']}. {again}")
+            return 3
+        time.sleep(2)
 
 
 def open_page(cfg, a):
