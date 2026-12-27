@@ -25,6 +25,10 @@ pullRequests(first:30,states:OPEN){totalCount nodes{number title headRefName hea
 author{login __typename} labels(first:10){nodes{name}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}}}"""
 
 
+# Colours and other terminal codes in a log.
+ESCAPES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
 class GitHubError(Exception):
     def __init__(self, message, status=0, retry_at=None):
         super().__init__(message)
@@ -157,6 +161,19 @@ class GitHub:
                 return out
         raise GitHubError(f"too many {key} to check", 422)
 
+    def never_started(self, repo, check):
+        """Whether GitHub calls a job failed that it refused to start, as it does while a bill is unpaid. Only a note
+        on the check says so. A job that writes the same note itself gains nothing: cancelled is no pass."""
+        if check["conclusion"] != "failure" or not (check.get("output") or {}).get(
+            "annotations_count"
+        ):
+            return False
+        notes = self.read(f"repos/{repo}/check-runs/{check['id']}/annotations")
+        return any(
+            (n.get("message") or "").startswith("The job was not started because")
+            for n in notes
+        )
+
     def ci(self, repo, sha):
         """("none"|"pending"|"success"|"skipped"|"failure"|"cancelled", names of the failed or cancelled checks) for a
         commit. "skipped" means checks exist and none of them ran."""
@@ -164,7 +181,11 @@ class GitHub:
         states = [
             (
                 c["name"],
-                c["conclusion"] if c["status"] == "completed" else "pending",
+                "pending"
+                if c["status"] != "completed"
+                else "cancelled"
+                if self.never_started(repo, c)
+                else c["conclusion"],
                 c.get("details_url"),
             )
             for c in runs
@@ -269,12 +290,14 @@ class GitHub:
                     "-X",
                     "GET",
                     f"repos/{repo}/actions/jobs/{int(job)}/logs",
+                    # Without it gh fails on any log with colours in it.
+                    "--allow-escape-sequences",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            return r.stdout[-6000:] if r.returncode == 0 else ""
+            return ESCAPES.sub("", r.stdout)[-6000:] if r.returncode == 0 else ""
         except (IndexError, ValueError, subprocess.SubprocessError):
             return ""
 

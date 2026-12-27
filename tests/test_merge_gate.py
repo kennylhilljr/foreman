@@ -1,6 +1,7 @@
 """What may merge without the owner, what counts as reviewed, and what a model or an issue may say."""
 
 import re
+import subprocess
 import unittest
 from unittest import mock
 
@@ -304,6 +305,36 @@ class Checks(unittest.TestCase):
 
     def done(self, conclusion):
         return {"name": "c", "status": "completed", "conclusion": conclusion}
+
+    def test_a_job_github_never_started_says_nothing_about_the_code(self):
+        refused = (
+            "The job was not started because recent account payments have failed or "
+            "your spending limit needs to be increased."
+        )
+        url = "https://github.com/me/demo/actions/runs/5/job/6"
+        job = {**self.done("failure"), "id": 6, "details_url": url}
+        job["output"] = {"annotations_count": 1}
+        run = {**self.done("failure"), "id": 5, "html_url": url.split("/job/")[0]}
+        for message, state in ((refused, "cancelled"), ("exit code 1", "failure")):
+            gh = self.reader([job], workflows=[run])
+            rows = gh.read
+            gh.read = lambda path, rows=rows, message=message: (
+                [{"message": message}] if path.endswith("/annotations") else rows(path)
+            )
+            self.assertEqual(gh.ci("me/demo", "abc"), (state, [("c", url)]))
+
+    def test_the_log_of_a_failed_job_is_read_despite_its_colours(self):
+        gh = github.GitHub({"bin": {"gh": "gh"}})
+
+        def run(cmd, **_):
+            # gh prints no log that holds escape sequences unless it is told to.
+            ok = "--allow-escape-sequences" in cmd
+            text = "\x1b[31mFAIL\x1b[39m a.test.ts\n" if ok else ""
+            return subprocess.CompletedProcess(cmd, 0 if ok else 1, text, "")
+
+        url = "https://github.com/me/demo/actions/runs/5/job/6"
+        with mock.patch("foreman.github.subprocess.run", run):
+            self.assertEqual(gh.failed_log("me/demo", url), "FAIL a.test.ts\n")
 
     def test_every_page_is_read(self):
         runs = [self.done("success")] * 100 + [self.done("failure")]
