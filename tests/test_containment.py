@@ -546,7 +546,8 @@ class Profile(unittest.TestCase):
         """Vitest stopped before its first test when the home folder had one it could see but not read."""
         home = Path.home().resolve()
         allowed = self.text(False).split(f'(deny file-read* (subpath "{home}"))')[1]
-        self.assertIn(f'(allow file-read* (literal "{home}/package.json"))', allowed)
+        node = f'(literal "{home}/package.json") (subpath "{home}/node_modules")'
+        self.assertIn(f"(allow file-read* {node})", allowed)
 
     def test_nothing_else_may_be_asked_to_act_for_a_command(self):
         for rule in ("lsopen", "appleevent-send", "job-creation"):

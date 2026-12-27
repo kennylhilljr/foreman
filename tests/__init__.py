@@ -10,6 +10,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHUNK = 6  # tests in one process
 
+try:
+    subprocess.run(["ps", "-p", "1"], capture_output=True)
+except PermissionError:
+    # Foreman's own check sandbox refuses ps, and the engine needs it before it starts any work.
+    os.environ["PATH"] = f"{HERE / 'bin'}:{os.environ['PATH']}"
+
 
 def load_tests(loader, standard, pattern):
     """Called for the whole suite only, not when a module or a test is named."""
