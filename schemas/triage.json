@@ -21,7 +21,8 @@
         "build",
         "close",
         "split",
-        "ask"
+        "ask",
+        "leave"
       ]
     },
     "reason": {

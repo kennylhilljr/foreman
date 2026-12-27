@@ -32,6 +32,7 @@ from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
 
 BACKOFF = (60, 300, 900)
+OWNER_A_DAY = 3  # questions one job may put to the owner in a day
 # Waits before asking GitHub to run cut-short CI again; the last one repeats, and reaching it tells the owner.
 CI_WAITS = (60, 300, 900, 1800, 3600, 7200)
 # Fetches Node's headers while the network is on, so native parts can be built with it off. npm's own node-gyp,
@@ -1649,6 +1650,15 @@ class Engine:
                 "ambiguous",
                 {"decider_ok": True},
             )
+        elif r["action"] == "leave":
+            self.ask(
+                job,
+                f"Leave {short(job)} open without a code change? {r['reason'][:300]}",
+                [("Leave it open", "park"), ("Build it anyway", "force")],
+                "Leave it open",
+                "ambiguous",
+                {"decider_ok": True},
+            )
         else:
             opts = [(o, "answer") for o in r["options"][:4]] or [
                 ("Go ahead", "answer"),
@@ -2295,6 +2305,32 @@ class Engine:
     def to_owner(self, job, did, question):
         s = self.s
         s.set_ctx(job["id"], pending=None)
+        # Triage and builders can go round in circles, each answer leading to the next question. A question about a merge
+        # or a revert is Foreman's own, and is always asked.
+        opts = json.loads(s.val("SELECT options_json FROM decision WHERE id=?", did))
+        circles = {o["action"] for o in opts} <= {"answer", "park", "close", "force"}
+        since = s.val(
+            "SELECT max(at) FROM event WHERE job_id=? AND kind='state' "
+            "AND (json_extract(data_json,'$.reason')=? OR json_extract(data_json,'$.reason') LIKE 'retried by %') "
+            "AND json_extract(data_json,'$.reason')!='retried by foreman'",
+            job["id"],
+            REOPENED,
+        )
+        answered = s.val(
+            "SELECT count(*) FROM decision WHERE job_id=? AND decided_by='owner' AND answered_at>=?",
+            job["id"],
+            max(s.now() - 86400, since or 0),
+        )
+        if circles and answered >= OWNER_A_DAY:
+            s.send(
+                f"asks-too-much-{did}",
+                "notify",
+                text=f"I stopped job {job['id']} in {job['full_name']} ({job['title'][:100]}), because it wanted to ask "
+                f"you a question again after {answered} answers in a day. It does nothing more until you retry it. "
+                f"Its last question was: {question[:300]}",
+            )
+            self.park(job, f"asked the owner {answered} times in a day", again=False)
+            return
         # The owner's answer is not a rule's, even if a rule had this question with the decider.
         s.update("decision", did, rule_id=None)
         s.move(job["id"], "needs_decision", question[:300])
@@ -4159,7 +4195,7 @@ def reviewer_text(fields, diff, folder=prompts.DIR):
 
 def usable_triage(r):
     needs = {"build": "acceptance", "split": "split", "ask": "question"}
-    return r["action"] == "close" or bool(r.get(needs.get(r["action"], "")))
+    return r["action"] in ("close", "leave") or bool(r.get(needs.get(r["action"], "")))
 
 
 def blocking(review):

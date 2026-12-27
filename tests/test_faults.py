@@ -607,6 +607,43 @@ class Questions(Fault):
         ]
         self.assertEqual(who, ["owner", "decider"])
 
+    def test_a_job_cannot_keep_asking_the_owner(self):
+        """One job asked 75 times in one day whether its issue should stay open."""
+        n = self.issue()
+        asks = [
+            {"action": "ask", "question": f"What about {i}?", "options": [f"Do {i}"]}
+            for i in range(9)
+        ]
+        self.plan("triage", *[{"result": a} for a in asks])
+        for i in range(3):
+            self.asked(n)
+            self.answer(f"Do {i}")
+        self.until(self.state_is(n, "parked"))
+        self.assertIsNone(self.question())
+        told = "SELECT count(*) FROM outbox WHERE idem_key LIKE 'asks-too-much-%'"
+        self.assertEqual(self.s.val(told), 1)
+        # A person who retries it wants to hear from it again.
+        self.command("retry", job=self.job(n)["id"])
+        self.asked(n)
+
+    def test_a_merge_question_is_asked_after_many_others(self):
+        n = self.issue()
+        ask = {"action": "ask", "question": "Which?", "options": ["This"]}
+        self.plan("triage", *[{"result": ask}] * 3)
+        self.plan("builder", self.migration())
+        for _ in range(3):
+            self.asked(n)
+            self.answer("This")
+        self.asked(n)
+        self.assertIn("Merge it", self.question()["options_json"])
+
+    def test_an_issue_that_needs_no_code_can_stay_open(self):
+        n = self.issue()
+        self.plan("triage", {"result": {"action": "leave", "reason": "It waits."}})
+        self.asked(n)
+        self.answer("Leave it open")
+        self.until(self.state_is(n, "parked"))
+
     def test_a_decider_that_makes_no_sense_never_merges(self):
         n = self.issue()
         self.command("teach", category="migration", repo="demo")

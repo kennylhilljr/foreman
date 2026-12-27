@@ -14,7 +14,8 @@ Decide one action:
 - build: the issue is one reviewable change, ideally under 400 changed lines.
 - split: it needs several changes. List each as its own issue with a short key, dependencies by key, files, risk and acceptance commands.
 - close: the work is already done, or the issue is wrong. Prove it from the code in reason.
-- ask: only when the owner must choose something breaking, security related, paid, destructive, or outside the issue's goal. Resolve every other doubt yourself with the smallest reversible choice and say so in plan.
+- leave: the issue should stay open, but needs no code from you now, for example because it waits for a step by the owner or closes by itself. Say in reason what it waits for. Use this, not ask, when an answer above already settled that.
+- ask: only when the owner must choose something breaking, security related, paid, destructive, or outside the issue's goal. Never ask again what an answer above already settled. Resolve every other doubt yourself with the smallest reversible choice and say so in plan.
 
 For build, give:
 - files: every path you expect to change, including tests. Globs such as src/reports/** are allowed.
