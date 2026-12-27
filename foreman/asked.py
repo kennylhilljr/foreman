@@ -3,12 +3,15 @@
 The owner's rules say who answers, exactly as for a job's question. What Foreman may decide goes to the decider."""
 
 import json
+import sqlite3
 
 from . import budgets, goals, policy, prompts
 
 OWNER = "Ask the owner"  # offered to the decider only
 TRIES = 3
 AT_ONCE = 2
+A_DAY = 100  # an agent that asks in a loop is refused after this many
+TOO_LONG = 1800  # an answer this late helps nobody, so the owner gets the question
 
 
 def put(e, asker, question, options, recommended="", category="other", repo=None):
@@ -27,27 +30,43 @@ def put(e, asker, question, options, recommended="", category="other", repo=None
         raise ValueError(f"the question holds {found}. Take it out and ask again")
     repo = goals.find_repo(s, repo) if repo else None
     repo_id = repo["id"] if repo else None
+    asker = str(asker)[:80]
+    # Only the very same question counts as asked before, and Foreman's own answer to it only for an hour: the words
+    # may fit another change by then.
     for d in s.all(
-        "SELECT * FROM decision WHERE job_id IS NULL AND goal_id IS NULL AND question=? "
-        "AND (answer IS NULL OR answered_at>=?) ORDER BY id DESC",
+        "SELECT * FROM decision WHERE job_id IS NULL AND goal_id IS NULL AND question=? AND category=? "
+        "AND recommended=? AND (answer IS NULL OR answered_at>=?) ORDER BY id DESC",
         question,
+        category,
+        recommended,
         s.now() - 86400,
     ):
         if (
-            "asked_by" in json.loads(d["facts_json"])
+            json.loads(d["facts_json"]).get("asked_by") == asker
             and d["repo_id"] == repo_id
             and set(labels(d)) == set(options)
+            and (d["decided_by"] != "decider" or d["answered_at"] >= s.now() - 3600)
         ):
             return str(d["id"])
+    asked_today = s.val(
+        "SELECT count(*) FROM decision WHERE asked_at>=? AND json_extract(facts_json,'$.asked_by') IS NOT NULL",
+        s.now() - 86400,
+    )
+    if asked_today >= A_DAY:
+        raise ValueError(
+            f"agents have asked {A_DAY} questions in a day, so this one is not taken"
+        )
     did = s.ask(
         question,
         [{"label": o, "action": "answer"} for o in options],
         recommended,
         category,
         {
-            "asked_by": str(asker)[:80],
+            "asked_by": asker,
             "repo": repo["full_name"] if repo else "",
             "paths": [],
+            # The paths are not known, so a rule about paths can only send this to the owner.
+            "cut": True,
         },
         repo_id=repo_id,
     )
@@ -78,36 +97,57 @@ def with_decider(d):
     return "asked_by" in f and not f.get("owner_only")
 
 
+def busy(s, d):
+    return s.val(
+        "SELECT 1 FROM attempt a WHERE id=? AND (state IN ('starting','running') "
+        "OR EXISTS (SELECT 1 FROM meta WHERE k='apply:'||a.id))",
+        int(s.meta(f"asked:{d['id']}") or 0),
+    )
+
+
 def start(e):
-    s, running = e.s, 0
-    for d in s.all(
-        "SELECT * FROM decision WHERE answer IS NULL AND job_id IS NULL AND goal_id IS NULL ORDER BY id"
-    ):
-        if not with_decider(d):
-            continue
-        if s.val(
-            "SELECT 1 FROM attempt a WHERE id=? AND (state IN ('starting','running') "
-            "OR EXISTS (SELECT 1 FROM meta WHERE k='apply:'||a.id))",
-            int(s.meta(f"asked:{d['id']}") or 0),
-        ):
-            running += 1
-            continue
+    s = e.s
+    waiting = [
+        d
+        for d in s.all(
+            "SELECT * FROM decision WHERE answer IS NULL AND job_id IS NULL AND goal_id IS NULL ORDER BY id"
+        )
+        if with_decider(d)
+    ]
+    running = sum(bool(busy(s, d)) for d in waiting)
+    for d in waiting:
         if running >= AT_ONCE:
             return
-        repo = s.one("SELECT * FROM repo WHERE id=?", d["repo_id"] or 0)
-        if repo and not repo["enabled"]:
-            # A repository Foreman does not run may be one that must stay with Claude.
-            provider = None if budgets.available(s, "claude", "decider") else "claude"
-        else:
-            provider, _ = budgets.pick(s, e.cfg, "decider")
-        if not provider:
+        if busy(s, d) or int(s.meta(f"askwait:{d['id']}") or 0) > s.now():
             continue
-        cwd = e.home / "work" / "asked"
-        cwd.mkdir(parents=True, exist_ok=True)
-        aid = e.launch("decider", provider, text(s, d), cwd)
-        if aid:
-            s.meta(f"asked:{d['id']}", aid)
-            running += 1
+        try:
+            running += start_one(e, d)
+        except sqlite3.OperationalError:
+            raise  # the database is the problem, not this question
+        except Exception as x:  # one question must not stop the jobs
+            s.event("step_error", step="asked", error=f"{type(x).__name__}: {x}"[:400])
+            count(s, d)
+
+
+def start_one(e, d):
+    """Whether a decider was started."""
+    s = e.s
+    repo = s.one("SELECT * FROM repo WHERE id=?", d["repo_id"] or 0)
+    if repo and not repo["enabled"]:
+        # A repository Foreman does not run may be one that must stay with Claude.
+        provider = None if budgets.available(s, "claude", "decider") else "claude"
+    else:
+        provider, _ = budgets.pick(s, e.cfg, "decider")
+    if not provider:
+        return False
+    cwd = e.home / "work" / "asked"
+    cwd.mkdir(parents=True, exist_ok=True)
+    aid = e.launch("decider", provider, text(s, d), cwd)
+    if not aid:
+        count(s, d)
+        return False
+    s.meta(f"asked:{d['id']}", aid)
+    return True
 
 
 def text(s, d):
@@ -170,7 +210,20 @@ def failure(e, a, cls):
     s, d = e.s, of(e.s, a)
     if not d or cls in ("quota", "auth"):
         return
+    if cls == "provider":  # an outage, which is waited out until too_late
+        s.meta(f"askwait:{d['id']}", s.now() + 60)
+        return
+    count(s, d)
+
+
+def count(s, d):
     n = int(s.meta(f"asktries:{d['id']}") or 0) + 1
     s.meta(f"asktries:{d['id']}", n)
     if n >= TRIES:
+        to_owner(s, d)
+
+
+def too_late(s, d):
+    """Hand the owner a question Foreman could not answer in time, as while it is paused or a provider is down."""
+    if with_decider(d) and s.now() - d["asked_at"] >= TOO_LONG:
         to_owner(s, d)

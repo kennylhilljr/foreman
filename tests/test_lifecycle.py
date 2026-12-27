@@ -210,6 +210,12 @@ class Revisit(Case):
         self.assertEqual(len(self.calls("builder")), built)
         self.assertEqual(self.errors(), [])
 
+    def test_a_job_stopped_for_good_is_finished_by_a_merge_too(self):
+        n = self.merged_while_parked()
+        self.command("park", job=self.job(n)["id"])
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"), 5)
+
     def test_a_retry_of_a_job_merged_by_hand_finishes_it(self):
         n = self.merged_while_parked()
         out = self.command("retry", job=self.job(n)["id"])

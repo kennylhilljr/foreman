@@ -5,7 +5,7 @@ import io
 import json
 from unittest import mock
 
-from foreman import asked, cli
+from foreman import asked, cli, policy
 from foreman.web import state
 
 from .harness import REPO, Case
@@ -87,6 +87,48 @@ class Asked(Case):
         self.until(self.told, 12)
         self.assertEqual(len(self.calls("decider")), asked.TRIES)
 
+    def test_a_decider_that_cannot_start_leaves_it_to_the_owner(self):
+        self.ask()
+        with mock.patch("foreman.workers.spawn", side_effect=OSError("no such file")):
+            for _ in range(asked.TRIES):
+                self.e.start_work()
+                self.s.db.execute("UPDATE provider SET breaker='closed'")
+        self.step()
+        self.assertEqual(len(self.told()), 1)
+
+    def test_the_owner_gets_a_question_foreman_could_not_answer_in_time(self):
+        self.command("pause")
+        self.ask(repo=None, asker="the build session")
+        self.step()
+        self.assertEqual(self.told(), [])
+        self.clock.t += asked.TOO_LONG
+        self.until(self.told, 3)
+        self.assertIn("Asked by the build session", self.told()[0])
+        self.assertEqual(len(state(self.cfg)["questions"]), 1)
+
+    def test_a_broken_question_does_not_stop_the_jobs(self):
+        self.ask()
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        with mock.patch.object(asked, "text", side_effect=KeyError("x")):
+            self.until(lambda: self.job(n)["state"] != "ready", 9)
+        self.assertEqual(len(self.told()), 1)
+
+    def test_a_rule_about_paths_only_ever_asks(self):
+        policy.teach(
+            self.s, "dependency", "ask", "owner", "x", match={"paths": ["uv.lock"]}
+        )
+        self.ask(category="dependency")
+        self.step()
+        self.assertEqual(len(self.told()), 1)
+
+    def test_an_agent_that_asks_in_a_loop_is_refused(self):
+        with mock.patch.object(asked, "A_DAY", 2):
+            self.ask(question="1?")
+            self.ask(question="2?")
+            out = self.command("ask", asker="x", question="3?", options=["A", "B"])
+        self.assertFalse(out["ok"])
+
     def test_the_same_question_is_asked_once(self):
         self.plan("decider", {"result": {"answer": "Yes"}})
         did = self.ask()
@@ -94,7 +136,9 @@ class Asked(Case):
         self.until(self.answered(did), 5)
         self.assertEqual(self.ask(), did)
         self.assertNotEqual(self.ask(options=["Yes", "Later"]), did)
-        self.clock.t += 2 * 86400
+        self.assertNotEqual(self.ask(asker="another session"), did)
+        self.assertNotEqual(self.ask(category="spend"), did)
+        self.clock.t += 3700
         self.assertNotEqual(self.ask(), did)
 
     def test_a_repository_foreman_does_not_run_stays_with_claude(self):

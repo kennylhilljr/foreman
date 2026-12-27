@@ -35,6 +35,7 @@ def reply(home, cid, wait=20):
         time.sleep(0.2)
     return {
         "ok": False,
+        "late": True,
         "text": "Foreman has not answered yet. The command is saved, and it runs or goes on when Foreman does.",
     }
 
@@ -303,8 +304,13 @@ def do_retry(e, m, job, switch=False):
     j = s.job(find(s, "job", "job", job)["id"])
     if j["state"] == "done":
         raise ValueError("that job is finished")
-    if m["by"] != "foreman" and j["state"] == "parked" and e.merged_by_hand(j):
-        return f"Job {j['id']} is finished: its pull request was already merged."
+    if m["by"] != "foreman" and j["state"] == "parked":
+        try:
+            merged = e.merged_by_hand(j)
+        except GitHubError:
+            merged = False  # the job itself will find out
+        if merged:
+            return f"Job {j['id']} is finished: its pull request was already merged."
     # A worker or result that belongs to what is being replaced must not act after this.
     if (
         switch

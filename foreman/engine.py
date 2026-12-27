@@ -3407,6 +3407,9 @@ class Engine:
             job = s.job(d["job_id"]) if d["job_id"] else None
             if job and job["state"] != "needs_decision":
                 continue
+            if not job and asked.with_decider(d):
+                asked.too_late(s, d)
+                continue
             age = now - d["asked_at"]
             n = 0 if age < 14400 else 1 + (age - 14400) // 86400
             if n:
@@ -3436,6 +3439,13 @@ class Engine:
         from . import inbox
 
         s = self.s
+        if self.due("merged_by_hand", 3600):
+            # Those that are not tried again. Their pull request can still be merged.
+            for row in s.all(
+                "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
+                "AND pr_number IS NOT NULL AND json_extract(ctx_json,'$.again_at') IS NULL"
+            ):
+                self.merged_by_hand(s.job(row["id"]))
         for row in s.all(
             "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
             "AND json_extract(ctx_json,'$.again_at')<=? ORDER BY job.priority, job.id LIMIT 3",

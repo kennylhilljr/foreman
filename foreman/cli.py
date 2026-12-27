@@ -58,7 +58,7 @@ def main(argv=None):
     q.add_argument("--category", choices=sorted(policy.CATEGORIES), default="other")
     q.add_argument("--repo")
     q.add_argument("--asker", default="an agent", help="who is asking")
-    q.add_argument("--wait", type=int, default=600, help="seconds, 600 if not given")
+    q.add_argument("--wait", type=int, default=100, help="seconds, 100 if not given")
     q = sub.add_parser("answer")
     q.add_argument("decision", type=int)
     q.add_argument("choice", help="the option's number or text")
@@ -213,7 +213,7 @@ def ask(cfg, a):
     out = inbox.reply(cfg["home"], cid)
     if not out["ok"]:
         print(out["text"])
-        return 1
+        return 3 if out.get("late") else 1
     r, end = Reader(cfg["home"]), time.time() + a.wait
     again = "Go on with other work, and run the same command later to get the answer."
     while True:
