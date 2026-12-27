@@ -2700,7 +2700,8 @@ class Engine:
                 f"cut-{name}-{sha}",
                 "notify",
                 text=f"CI in {name} keeps being cancelled before it finishes, on commit {sha[:10]}. GitHub may have "
-                "no free runner. I will keep asking it to run again, less often.",
+                "no free runner, or refuse to start jobs until a bill is paid or the spending limit is raised. "
+                "I will keep asking it to run again, less often.",
             )
 
     def check_review(self, job):
@@ -3958,6 +3959,22 @@ class Engine:
         )
         s.set_ctx(job["id"], keep_files=None)
 
+    def fill_submodules(self, repo, work, job):
+        """Put the submodules of a test clone in place, as CI does. Only from repositories Foreman runs: a change must
+        not get its tests to show what is in another one. The folder of any other stays empty."""
+        for path, name, sha in repo.submodules(job["ctx"]["head"]):
+            rows = self.s.all(
+                "SELECT full_name, default_branch FROM repo WHERE full_name=? AND enabled=1",
+                name,
+            )
+            inner = self.repo(rows[0]) if rows else None
+            if inner and not inner.has(sha):
+                inner.fetch()
+            if inner and inner.has(sha):
+                inner.checkout(work / path, sha, inner.default)
+            else:
+                self.s.event("submodule_skipped", job["id"], path=path, repo=name)
+
     def start_verify(self, job):
         if self.live(verify=True) >= self.cfg["max_verify"]:
             return "waiting for a test slot"
@@ -3978,6 +3995,8 @@ class Engine:
         setup, offline = rc.get("setup"), []
         if setup is None:
             setup, offline = setup_steps(work)
+        # After the setup steps were chosen: CI does not install what a submodule's own lock files name.
+        self.fill_submodules(repo, work, job)
         cache = self.verify_cache(job["id"])
 
         def cmd(rd):
