@@ -64,7 +64,8 @@ def profile(work, own, cache, network, ports=PRIVATE_PORTS):
         f'(deny file-write-create file-write-unlink (literal "{work}") (literal "{cache}"))'
         # Ways to have another, unsandboxed process act for this one.
         "(deny lsopen)(deny appleevent-send)(deny job-creation)(deny user-preference-write)"
-        "(deny process-info*)(allow process-info* (target same-sandbox))"
+        # lsof first asks for every process id. It still learns nothing about those outside the sandbox.
+        "(deny process-info*)(allow process-info-listpids)(allow process-info* (target same-sandbox))"
         '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
         "(deny signal)(allow signal (target same-sandbox))"
         f"(deny process-exec {' '.join(f'(literal {json.dumps(p)})' for p in NO_EXEC)})"

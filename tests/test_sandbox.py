@@ -78,6 +78,7 @@ class Commands(unittest.TestCase):
             'touch "$HOME/x"',
             'python3 -c \'import os, pty; a, b = pty.openpty(); os.write(b, b"x"); assert os.read(a, 1) == b"x"\'',
             "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); socket.create_connection(s.getsockname())'",
+            "/usr/sbin/lsof -w -a -d cwd -p $$ | grep -q cwd",
         ):
             self.assertTrue(self.ok(c), c)
 
@@ -111,6 +112,7 @@ class Commands(unittest.TestCase):
             f"echo 0 > {self.run_dir}/exit",
             f"kill -0 {other.pid}",
             f"ps eww -p {other.pid} | grep leaked",
+            f"/usr/sbin/lsof -w -p {other.pid} | grep .",
             "launchctl list",
             "osascript -e 'return 1'",
             "security list-keychains",
