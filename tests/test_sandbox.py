@@ -106,6 +106,7 @@ class Commands(unittest.TestCase):
         self.addCleanup(other.kill)
         for c in (
             f"cat {self.base}/private.txt",
+            f"cat {Path.home()}/node_modules/.package-lock.json",
             f"echo x > {self.base}/new.txt",
             "echo x > .git/config",
             f"echo x >> {self.run_dir}/events.jsonl",

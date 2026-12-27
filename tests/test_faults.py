@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -554,13 +555,18 @@ class Safety(Fault):
 
     def test_node_packages_in_folders_below_are_fetched_too(self):
         work = self.tmp / "node"
-        for where in ("web", "node_modules/x"):
+        for where in ("web", "node_modules/x", "../private/x", "apps/a;b"):
             (work / where).mkdir(parents=True)
             (work / where / "package-lock.json").write_text("{}")
+        # A command that named the folders behind a link would tell a test what the owner keeps there.
+        (work / "link").symlink_to("../private")
         online, offline = setup_steps(work)
-        install = "npm --prefix ./web ci --ignore-scripts --no-audit --no-fund || true"
-        self.assertEqual(online, [install, NODE_HEADERS])
-        self.assertEqual(offline, ["npm --prefix ./web rebuild || true"])
+        self.assertEqual(online.count(NODE_HEADERS), 1)
+        npm = [shlex.split(c)[:4] for c in online if c != NODE_HEADERS]
+        prefixes = ["./web", "./apps/a;b"]
+        self.assertEqual(npm, [["npm", "--prefix", p, "ci"] for p in prefixes])
+        npm = [shlex.split(c)[:4] for c in offline]
+        self.assertEqual(npm, [["npm", "--prefix", p, "rebuild"] for p in prefixes])
 
     def test_rust_packages_are_fetched_for_each_lock_file(self):
         work = self.tmp / "rust"

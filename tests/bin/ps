@@ -37,7 +37,7 @@ if args[:3] == ["-o", "command=", "-p"] and len(args) == 4:
     path = ctypes.create_string_buffer(4096)
     libc.proc_pidpath(int(args[3]), path, 4096)
     program = path.value.decode()
-    if not os.path.basename(program).lower().startswith(("sh", "bash", "python")):
+    if program and not os.path.basename(program).lower().startswith(("sh", "bash", "python")):
         print(program)
 elif args == ["-axo", "pid=,ppid=,pgid=,rss="]:
     for pid, parent, group, _, memory in processes():

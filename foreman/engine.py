@@ -4033,30 +4033,39 @@ def setup_steps(work):
         online += ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS]
         offline += ["npm rebuild || true"]
     # Packages in folders below, as in web/. An acceptance command that installs them itself then finds each one in the
-    # cache. A lock file that does not install must not stop the commands that never need it.
-    for depth in ("*/", "*/*/"):
-        for lock in sorted(work.glob(f"{depth}package-lock.json")):
-            where = lock.parent.relative_to(work)
-            if "node_modules" in where.parts or (lock.parent / "node_modules").exists():
-                continue
-            npm = f"npm --prefix {shlex.quote(f'./{where}')}"
-            online += [f"{npm} ci --ignore-scripts --no-audit --no-fund || true"]
-            if NODE_HEADERS not in online:
-                online += [NODE_HEADERS]
-            offline += [f"{npm} rebuild || true"]
+    # cache. A lock file that fails to install must not stop the commands that never need it.
+    for where in folders_with(work, "package-lock.json"):
+        if where == Path() or (work / where / "node_modules").exists():
+            continue
+        npm = f"npm --prefix {shlex.quote(f'./{where}')}"
+        failed = shlex.quote(f"foreman setup: npm ci failed in {where}")
+        online += [f"{npm} ci --ignore-scripts --no-audit --no-fund || echo {failed}"]
+        if NODE_HEADERS not in online:
+            online += [NODE_HEADERS]
+        offline += [f"{npm} rebuild || true"]
     if (work / "uv.lock").exists():
         online += UV_ONLINE
         offline += UV_OFFLINE
     elif list(work.glob("requirements*.txt")):
         online += [PIP_ONLINE]
         offline += [PIP_OFFLINE]
-    for depth in ("", "*/", "*/*/"):
-        for lock in sorted(work.glob(f"{depth}Cargo.lock")):
-            where = lock.parent.relative_to(work)
-            if "node_modules" not in where.parts:
-                manifest = shlex.quote(str(where / "Cargo.toml"))
-                online += [CARGO_ONLINE.format(manifest=manifest)]
+    for where in folders_with(work, "Cargo.lock"):
+        manifest = shlex.quote(str(where / "Cargo.toml"))
+        online += [CARGO_ONLINE.format(manifest=manifest)]
     return online, offline
+
+
+def folders_with(work, name):
+    """The folders of a checkout, down to two levels, that hold a file of this name. A link is not followed: it could
+    lead out of the checkout, and the commands would then name folders of the owner's."""
+    found = []
+    for depth in ("", "*/", "*/*/"):
+        for path in sorted(work.glob(depth + name)):
+            where = path.parent.relative_to(work)
+            inside = path.parent.resolve() == work.resolve() / where
+            if inside and "node_modules" not in where.parts:
+                found.append(where)
+    return found
 
 
 def saved_pid(run_dir):
