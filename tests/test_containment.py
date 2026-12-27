@@ -431,9 +431,7 @@ class Jobs(Case):
             mock.patch.object(self.e, "launch") as launched,
         ):
             goals.start(self.e, False)
-        self.assertEqual(
-            [c.kwargs["goal"]["id"] for c in launched.mock_calls], [second]
-        )
+        self.assertEqual([c.kwargs["goal"]["id"] for c in launched.mock_calls], [second])
         self.assertEqual([e["goal"] for e in self.events("step_error")], [first])
 
     def test_a_rebuild_removes_a_cache_with_a_locked_folder(self):
@@ -780,15 +778,10 @@ class Requirements(unittest.TestCase):
 
     def test_the_build_tools_of_a_local_project_are_installed_apart(self):
         tools = '[build-system]\nrequires = ["poetry-core>=1", "x @ https://host/x"]\n'
-        for rest, wheels in (
-            ("", []),
-            ('[project]\ndependencies = ["six"]\n', ["six"]),
-        ):
+        for rest, wheels in (("", []), ('[project]\ndependencies = ["six"]\n', ["six"])):
             self.write("pyproject.toml", tools + rest)
             rows, said = self.filtered("-e .\n")
-            self.assertEqual(
-                (rows, self.rows("build.txt")), (wheels, ["poetry-core>=1"])
-            )
+            self.assertEqual((rows, self.rows("build.txt")), (wheels, ["poetry-core>=1"]))
             self.assertIn("a build tool that is not a plain package", said)
         self.assertIn('-r "$TMPDIR/build.txt"', PIP_ONLINE)
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stands in for ps in Foreman's check sandbox, where macOS refuses the real one because it is setuid.
 
-It knows only the three forms foreman/workers.py uses, and fails on any other. It reads the same process list as ps.
-Memory is 0 for processes the sandbox hides. It cannot read a command line, so for that it prints nothing, which
-workers.py takes as a process that still runs."""
+It knows only the three forms foreman/workers.py uses, and fails on any other. It leaves out processes outside the
+sandbox, because lsof cannot look into those either. It cannot read a command line, so for that it prints nothing,
+which workers.py takes as a process that still runs."""
 
 import ctypes
 import os
@@ -15,7 +15,7 @@ libc = ctypes.CDLL(None, use_errno=True)
 
 
 def processes():
-    """(pid, parent, group, user) of every process."""
+    """(pid, parent, group, user, memory in KB) of every process in the sandbox."""
     name = (ctypes.c_int * 3)(1, 14, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
     size = ctypes.c_size_t(0)
     libc.sysctl(name, 3, None, ctypes.byref(size), None, 0)
@@ -26,24 +26,20 @@ def processes():
     for at in range(0, size.value, ENTRY):
         pid = struct.unpack_from("i", buf, at + 40)[0]
         user = struct.unpack_from("I", buf, at + 420)[0]
-        yield pid, *struct.unpack_from("ii", buf, at + 560), user
-
-
-def kilobytes(pid):
-    info = ctypes.create_string_buffer(96)  # struct proc_taskinfo
-    if libc.proc_pidinfo(pid, 4, ctypes.c_uint64(0), info, 96) != 96:
-        return 0
-    return struct.unpack_from("Q", info, 8)[0] // 1024
+        info = ctypes.create_string_buffer(96)  # struct proc_taskinfo
+        if libc.proc_pidinfo(pid, 4, ctypes.c_uint64(0), info, 96) == 96:
+            memory = struct.unpack_from("Q", info, 8)[0] // 1024
+            yield pid, *struct.unpack_from("ii", buf, at + 560), user, memory
 
 
 args = sys.argv[1:]
 if args[:3] == ["-o", "command=", "-p"] and len(args) == 4:
     pass
 elif args == ["-axo", "pid=,ppid=,pgid=,rss="]:
-    for pid, parent, group, _ in processes():
-        print(pid, parent, group, kilobytes(pid))
+    for pid, parent, group, _, memory in processes():
+        print(pid, parent, group, memory)
 elif args == ["-xo", "pid=,ppid="]:
-    for pid, parent, _, user in processes():
+    for pid, parent, _, user, _ in processes():
         if user == os.getuid():
             print(pid, parent)
 else:
