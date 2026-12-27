@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import budgets, goals, marker, policy, rebuild
+from . import asked, budgets, goals, marker, policy, rebuild
 from .engine import ASKED, BUSY
 from .github import GitHubError
 
@@ -35,6 +35,7 @@ def reply(home, cid, wait=20):
         time.sleep(0.2)
     return {
         "ok": False,
+        "late": True,
         "text": "Foreman has not answered yet. The command is saved, and it runs or goes on when Foreman does.",
     }
 
@@ -303,6 +304,13 @@ def do_retry(e, m, job, switch=False):
     j = s.job(find(s, "job", "job", job)["id"])
     if j["state"] == "done":
         raise ValueError("that job is finished")
+    if m["by"] != "foreman" and j["state"] == "parked":
+        try:
+            merged = e.merged_by_hand(j)
+        except GitHubError:
+            merged = False  # the job itself will find out
+        if merged:
+            return f"Job {j['id']} is finished: its pull request was already merged."
     # A worker or result that belongs to what is being replaced must not act after this.
     if (
         switch
@@ -327,6 +335,8 @@ def do_retry(e, m, job, switch=False):
         shadowed=None,
         merge_tries=None,
         conflicts=None,
+        again_at=None,
+        revisits=None,
     )
     said = f"Job {j['id']} will run again."
     if held:
@@ -459,6 +469,10 @@ def do_cap(e, m, provider, tokens):
     return f"{provider} may use {int(tokens):,} tokens a day."
 
 
+def do_ask(e, m, **args):
+    return asked.put(e, **args)
+
+
 def do_seen(e, m, decision):
     d = find(e.s, "decision", "question", decision)
     e.s.update("decision", d["id"], delivered_at=e.s.now())
@@ -478,6 +492,7 @@ def repo_id(s, name):
 
 HANDLERS = {
     "answer": do_answer,
+    "ask": do_ask,
     "teach": do_teach,
     "rule": do_rule,
     "goal": do_goal,

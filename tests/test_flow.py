@@ -356,6 +356,39 @@ class Goals(Case):
         self.until(lambda: self.s.val("SELECT state FROM goal") == "done", 120)
         self.assertEqual(self.gh.show(REPO, "src/y.txt"), "y")
 
+    def blocked_goal(self):
+        self.enable()
+        self.command("goal", repo="demo", text="Add x and y")
+        self.plan("planner", {"result": {"issues": self.ISSUES}})
+        self.plan("builder", *[{"result": {"status": "blocked", "summary": "no"}}] * 9)
+        self.plan("doctor", *[{"result": {"action": "park"}}] * 9)
+        self.until(lambda: self.s.val("SELECT state FROM goal") == "parked", 80)
+
+    def test_a_goal_stopped_while_a_job_waits_for_its_next_try_stays_stopped(self):
+        self.blocked_goal()
+        built = len(self.calls("builder"))
+        self.command("stop_goal", goal=1)
+        self.clock.t += 90 * 86400
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.s.val("SELECT state FROM goal"), "parked")
+        self.assertEqual(len(self.calls("builder")), built)
+
+    def test_the_owner_hears_of_a_stopped_goal_after_the_last_try(self):
+        self.blocked_goal()
+
+        def told():
+            return len([t for t in self.sent if "I stopped a goal" in t])
+
+        for hours in (1, 6, 24):
+            self.step()
+            self.assertEqual(told(), 0)
+            self.clock.t += hours * 3600
+            self.until(lambda: self.s.val("SELECT state FROM goal") != "parked", 80)
+            self.until(lambda: self.s.val("SELECT state FROM goal") == "parked", 80)
+        self.step()
+        self.assertEqual(told(), 1)
+
     def test_a_goal_the_owner_stopped_stays_stopped(self):
         self.enable()
         self.command("goal", repo="demo", text="Add x and y")

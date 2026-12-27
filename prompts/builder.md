@@ -23,6 +23,7 @@ Rules:
 - Write a test that fails before your change when you fix a bug or add behavior.
 - Change only what the job needs. Update docs the repository's rules require.
 - Never delete, skip or weaken a test to get a pass.
+- If the work is finished and one of the commands listed above fails only because your sandbox forbids something it needs, such as a local port, the job is not blocked. Return done, and name that command and the refusal in summary. The controller runs those commands itself, under other limits than yours. Return blocked when the refusal keeps you from finishing the work, or from a step the repository requires that is not in that list.
 - Do not commit, push, or use git to change history. The controller commits your files.
 - You have no GitHub access and need none.
 - Do the work yourself in this session.

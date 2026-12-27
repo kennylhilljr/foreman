@@ -47,6 +47,16 @@ foreman answer 3 1
 
 The first number is the question and the second is the option. The option text works too.
 
+## Let other agents ask Foreman
+
+A terminal session or chat agent can get a decision without waiting for you:
+
+```sh
+foreman ask "The tests and review passed. Merge pull request 12?" --option "Merge it" --option "Leave it open" --recommend "Merge it" --repo ctxd --asker "a Claude session"
+```
+
+Your rules apply as they do to a job's question. Foreman answers what they let it decide, usually within a minute, and the rest comes to you like any other question. Name the kind of question with `--category`; `foreman teach --help` lists them. The exit code is 0 with an answer, 2 when the question went to you, and 3 when there is no answer yet. Running the same command again returns the answer to the same question, so name what it is about, such as the pull request number. Foreman cannot check what the agent says, so an answer holds only if that is true. An answer does not lift a permission check in the agent's own tools.
+
 ## Teach a rule, and undo it
 
 Answer and ask not to be asked again, either for that repository or everywhere:
@@ -86,6 +96,8 @@ foreman resume ctxd
 To turn Foreman off completely, run `sh deploy/install.sh remove`; nothing is pushed while the daemon is down.
 
 `foreman park 12` stops one job and its worker. `foreman retry 12` runs it again, and `--switch` hands it to the other model. A job that only waits on CI looks at CI again without a builder. CI that GitHub cancels is run again with growing waits, and you are told if it keeps happening.
+
+When a job stops and nobody chose that, Foreman tries it again after 1 hour, then 6 hours, then 24 hours. From the second try on, a fresh builder on the other model looks for a different design. You hear about it once the last try has stopped too. A job you stop with `foreman park` stays stopped.
 
 ## See status
 

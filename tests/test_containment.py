@@ -211,6 +211,38 @@ class Jobs(Case):
         self.e.drop_folders(job["id"])
         self.assertFalse(work.exists())
 
+    def with_shared(self):
+        """main holds the first commit of another repository as a submodule at lib."""
+        shared = "me/shared"
+        self.gh.add_repo(shared, {"tool.txt": "first\n"})
+        first = self.gh.sha(shared)
+        self.gh.commit(shared, {"tool.txt": "second\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            git("clone", "-q", self.gh.repos[REPO], tmp)
+            Path(tmp, ".gitmodules").write_text(
+                '[submodule "lib"]\n\tpath = lib\n'
+                f"\turl = https://github.com/{shared}.git\n"
+            )
+            git("add", ".gitmodules", cwd=tmp)
+            git("update-index", "--add", "--cacheinfo", f"160000,{first},lib", cwd=tmp)
+            git("commit", "-q", "-m", "submodule", cwd=tmp)
+            git("push", "-q", "origin", "main", cwd=tmp)
+        return shared
+
+    def test_tests_find_the_submodules_in_place(self):
+        self.enable(self.with_shared())
+        job, spec = self.built()
+        tool = Path(spec["work"]) / "lib" / "tool.txt"
+        self.assertEqual(tool.read_text(), "first\n")
+        # The builder's own folder stays empty, since nothing in there can be committed.
+        self.assertEqual(os.listdir(self.e.work_dir(job["id"]) / "lib"), [])
+
+    def test_a_submodule_from_a_repository_foreman_does_not_run_stays_empty(self):
+        self.with_shared()
+        _, spec = self.built()
+        self.assertEqual(os.listdir(Path(spec["work"]) / "lib"), [])
+        self.assertEqual(self.events("submodule_skipped")[0]["path"], "lib")
+
     def test_clones_and_caches_go_when_a_job_ends_without_a_merge(self):
         number = self.gh.issue(REPO, "A")
         self.enable()
@@ -431,7 +463,9 @@ class Jobs(Case):
             mock.patch.object(self.e, "launch") as launched,
         ):
             goals.start(self.e, False)
-        self.assertEqual([c.kwargs["goal"]["id"] for c in launched.mock_calls], [second])
+        self.assertEqual(
+            [c.kwargs["goal"]["id"] for c in launched.mock_calls], [second]
+        )
         self.assertEqual([e["goal"] for e in self.events("step_error")], [first])
 
     def test_a_rebuild_removes_a_cache_with_a_locked_folder(self):
@@ -541,6 +575,13 @@ class Profile(unittest.TestCase):
         for text in (online, self.text(False)):
             self.assertIn('(deny network-outbound (remote ip "localhost:9999"))', text)
             self.assertIn('(deny network-bind (local ip "localhost:9999"))', text)
+
+    def test_node_may_read_the_package_file_above_a_checkout(self):
+        """Vitest stopped before its first test when the home folder had one it could see but not read."""
+        home = Path.home().resolve()
+        allowed = self.text(False).split(f'(deny file-read* (subpath "{home}"))')[1]
+        node = f'(literal "{home}/package.json") (subpath "{home}/node_modules")'
+        self.assertIn(f"(allow file-read* {node})", allowed)
 
     def test_nothing_else_may_be_asked_to_act_for_a_command(self):
         for rule in ("lsopen", "appleevent-send", "job-creation"):
@@ -771,10 +812,15 @@ class Requirements(unittest.TestCase):
 
     def test_the_build_tools_of_a_local_project_are_installed_apart(self):
         tools = '[build-system]\nrequires = ["poetry-core>=1", "x @ https://host/x"]\n'
-        for rest, wheels in (("", []), ('[project]\ndependencies = ["six"]\n', ["six"])):
+        for rest, wheels in (
+            ("", []),
+            ('[project]\ndependencies = ["six"]\n', ["six"]),
+        ):
             self.write("pyproject.toml", tools + rest)
             rows, said = self.filtered("-e .\n")
-            self.assertEqual((rows, self.rows("build.txt")), (wheels, ["poetry-core>=1"]))
+            self.assertEqual(
+                (rows, self.rows("build.txt")), (wheels, ["poetry-core>=1"])
+            )
             self.assertIn("a build tool that is not a plain package", said)
         self.assertIn('-r "$TMPDIR/build.txt"', PIP_ONLINE)
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -77,6 +78,7 @@ class Commands(unittest.TestCase):
             'touch "$HOME/x"',
             'python3 -c \'import os, pty; a, b = pty.openpty(); os.write(b, b"x"); assert os.read(a, 1) == b"x"\'',
             "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); socket.create_connection(s.getsockname())'",
+            "/usr/sbin/lsof -w -a -d cwd -p $$ | grep -q cwd",
         ):
             self.assertTrue(self.ok(c), c)
 
@@ -104,12 +106,14 @@ class Commands(unittest.TestCase):
         self.addCleanup(other.kill)
         for c in (
             f"cat {self.base}/private.txt",
+            f"cat {Path.home()}/node_modules/.package-lock.json",
             f"echo x > {self.base}/new.txt",
             "echo x > .git/config",
             f"echo x >> {self.run_dir}/events.jsonl",
             f"echo 0 > {self.run_dir}/exit",
             f"kill -0 {other.pid}",
             f"ps eww -p {other.pid} | grep leaked",
+            f"/usr/sbin/lsof -w -p {other.pid} | grep .",
             "launchctl list",
             "osascript -e 'return 1'",
             "security list-keychains",
@@ -190,6 +194,17 @@ class VerifyRun(unittest.TestCase):
         r = self.verify("printf 'a\\377b'")
         self.assertTrue(r["ok"])
         self.assertEqual(r["results"][0]["tail"], "a\N{REPLACEMENT CHARACTER}b")
+
+    def test_commands_may_open_more_files_than_launchd_allows(self):
+        cmd = shlex.join(self.cmd("ulimit -n"))
+        r = subprocess.run(
+            ["/bin/bash", "-c", f"ulimit -Sn 256; {cmd}"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        tail = json.loads(r.stdout.splitlines()[-1])["results"][0]["tail"]
+        self.assertGreater(int(tail), 256)
 
     def test_no_commands_is_a_failure(self):
         r = self.verify()

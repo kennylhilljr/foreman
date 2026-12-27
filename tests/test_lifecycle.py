@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from foreman import goals, outbox, workers
+from foreman.engine import command_in
 from foreman.git import GitError, co_authored
 from foreman.github import GitHub, GitHubError
 
@@ -231,6 +232,152 @@ class CoAuthor(Case):
         with_owner = self.repo.conflicted(head, main)[0]
         self.e.cfg["co_author"] = ""
         self.assertEqual(self.repo.conflicted(head, main)[0], with_owner)
+
+
+class Revisit(Case):
+    """A parked job used to wait for the owner to notice it."""
+
+    BLOCKED = {"result": {"status": "blocked", "summary": "no"}}
+
+    def parked(self, *builder):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", *builder)
+        self.plan("doctor", *[{"result": {"action": "park"}}] * 9)
+        self.until(self.state_is(n, "parked"))
+        return n
+
+    def test_a_parked_job_is_tried_again_without_the_owner(self):
+        n = self.parked(self.BLOCKED, BUILD)
+        self.step()
+        self.assertEqual(self.job(n)["state"], "parked")
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(self.gh.show(REPO, "src/a.txt"), "two")
+        self.assertEqual(self.errors(), [])
+
+    def test_a_job_that_keeps_stopping_is_redesigned_and_then_told_once(self):
+        n = self.parked(*[self.BLOCKED] * 9)
+        for hours in (1, 6, 24):
+            self.assertEqual(self.sent, [])
+            self.clock.t += hours * 3600
+            self.until(lambda: self.job(n)["state"] != "parked")
+            self.until(self.state_is(n, "parked"))
+        self.step()
+        self.assertEqual(len(self.calls("builder")), 4)
+        self.assertIn("different design", self.calls("builder")[-1]["prompt"])
+        self.assertEqual(len([t for t in self.sent if "stopped working on" in t]), 1)
+        self.clock.t += 90 * 86400
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.job(n)["state"], "parked")
+        self.assertEqual(len(self.calls("builder")), 4)
+
+    def test_what_the_owner_stopped_stays_stopped(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.command("park", job=self.job(n)["id"])
+        self.clock.t += 90 * 86400
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.job(n)["state"], "parked")
+
+    def test_the_owner_can_stop_a_job_that_is_already_parked(self):
+        n = self.parked(self.BLOCKED, BUILD)
+        self.command("park", job=self.job(n)["id"])
+        self.clock.t += 90 * 86400
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.job(n)["state"], "parked")
+
+    def merged_while_parked(self):
+        """A stopped job whose pull request a person merged. Its issue stays open, as a revert has none to close."""
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD, *[self.BLOCKED] * 9)
+        self.plan("doctor", *[{"result": {"action": "park"}}] * 9)
+        self.until(lambda: self.job(n)["pr_number"])
+        job = self.job(n)
+        self.e.park(job, "it stopped")
+        sha = self.gh.sha(REPO, job["branch"])
+        issue = self.gh.issues[(REPO, n)]
+        self.gh.merge(REPO, job["pr_number"], sha, "By hand")
+        self.gh.issues[(REPO, n)] = issue
+        return n
+
+    def test_a_pull_request_merged_by_hand_is_not_built_again(self):
+        n = self.merged_while_parked()
+        built = len(self.calls("builder"))
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"), 5)
+        self.assertEqual(len(self.events("merged")), 1)
+        self.assertEqual(len(self.calls("builder")), built)
+        self.assertEqual(self.errors(), [])
+
+    def test_a_job_stopped_for_good_is_finished_by_a_merge_too(self):
+        n = self.merged_while_parked()
+        self.command("park", job=self.job(n)["id"])
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"), 5)
+
+    def test_a_retry_of_a_job_merged_by_hand_finishes_it(self):
+        n = self.merged_while_parked()
+        out = self.command("retry", job=self.job(n)["id"])
+        self.assertIn("already merged", out["text"])
+        self.assertEqual(self.job(n)["state"], "done")
+
+    def test_a_pull_request_somebody_closed_is_left_alone(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD)
+        self.until(lambda: self.job(n)["pr_number"])
+        self.gh.prs[(REPO, self.job(n)["pr_number"])]["state"] = "closed"
+        self.until(self.state_is(n, "parked"))
+        self.clock.t += 90 * 86400
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.job(n)["state"], "parked")
+
+    def test_the_first_warning_about_extra_files_never_parks_a_job(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan(
+            "triage",
+            {
+                "result": {
+                    "acceptance": ["grep -q two src/a.txt"],
+                    "files": ["src/a.txt"],
+                }
+            },
+        )
+        bad = [{"files": {"src/a.txt": f"{i}\n"}} for i in range(3)]
+        extra = {"src/a.txt": "two\n", "docs/decisions/issue.md": "Why.\n"}
+        self.plan("builder", *bad, {"files": extra}, {"files": extra})
+        self.until(self.state_is(n, "done", "parked"))
+        self.assertEqual(self.job(n)["state"], "done", self.job(n)["wait_reason"])
+
+    def test_no_second_command_is_lost_from_an_acceptance_line(self):
+        for line in ("`a b`", "`a b`.", "`a b` passes", "`a b`, with the new case."):
+            self.assertEqual(command_in(line), "a b", line)
+        for line in (
+            "a b",
+            "`a` and `b` both pass",
+            "`a` && b",
+            "`a`; b",
+            "`a` | b",
+            "`a` passes && b",
+        ):
+            self.assertEqual(command_in(line), line)
+
+    def test_an_acceptance_command_inside_a_sentence_still_runs(self):
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        said = "`grep -q two src/a.txt` passes, including the new case."
+        self.plan("triage", {"result": {"acceptance": [said]}})
+        self.plan("builder", BUILD)
+        self.until(self.state_is(n, "done", "parked"))
+        self.assertEqual(self.job(n)["state"], "done", self.job(n)["wait_reason"])
+        self.assertEqual(len(self.calls("builder")), 1)
 
 
 class Commands(Case):

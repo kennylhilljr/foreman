@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -15,6 +17,7 @@ from foreman.workers import TOOLCHAINS, cache_env, own_folder  # noqa: E402
 
 # Local services of the owner that a test has no business reaching: Foreman's page and the OpenClaw gateway.
 PRIVATE_PORTS = (8790, 18789)
+FILES = 10240
 NO_EXEC = (
     "/bin/launchctl",
     "/usr/bin/osascript",
@@ -54,12 +57,17 @@ def profile(work, own, cache, network, ports=PRIVATE_PORTS):
         ' (literal "/dev/null") (literal "/dev/ptmx") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/ttys"))'
         f'(deny file-read* (subpath "{home}"))(allow file-read* (literal "{home}") {reads} {mine})'
         f'(allow file-read-metadata (subpath "{home}"))'
+        # Node looks at the package.json and node_modules of every folder above a checkout, and stops at one it can see but
+        # not read. Refusing to show them gives the same error. The caches and records in there stay unreadable.
+        f'(allow file-read* (literal "{home}/package.json") (subpath "{home}/node_modules"))'
+        f'(deny file-read-data (regex #"^{re.escape(str(home))}/node_modules/\\."))'
         f'(deny file-write* (subpath "{work}/.git"))'
         # The folders stay what they are: a run cannot move one away and leave a link in its place.
         f'(deny file-write-create file-write-unlink (literal "{work}") (literal "{cache}"))'
         # Ways to have another, unsandboxed process act for this one.
         "(deny lsopen)(deny appleevent-send)(deny job-creation)(deny user-preference-write)"
-        "(deny process-info*)(allow process-info* (target same-sandbox))"
+        # lsof first asks for every process id. It still learns nothing about those outside the sandbox.
+        "(deny process-info*)(allow process-info-listpids)(allow process-info* (target same-sandbox))"
         '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
         "(deny signal)(allow signal (target same-sandbox))"
         f"(deny process-exec {' '.join(f'(literal {json.dumps(p)})' for p in NO_EXEC)})"
@@ -103,6 +111,11 @@ def tail(log, chars=6000):
 def main():
     # Foreman stops a run with SIGTERM; leaving through run() also ends the command's own group.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # launchd gives Foreman 256 open files, which a test suite can use up. A terminal and CI give far more.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < FILES:
+        most = FILES if hard == resource.RLIM_INFINITY else min(FILES, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, hard))
     spec = json.loads(Path(sys.argv[1]).read_text())
     work, run_dir = Path(spec["work"]), Path(sys.argv[1]).resolve().parent
     work = work.parent.resolve() / work.name  # never where a link in its place points
