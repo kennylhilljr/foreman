@@ -4032,6 +4032,18 @@ def setup_steps(work):
         # Install with no package scripts while online; build native parts with the network off.
         online += ["npm ci --ignore-scripts --no-audit --no-fund", NODE_HEADERS]
         offline += ["npm rebuild || true"]
+    # Packages in folders below, as in web/. An acceptance command that installs them itself then finds each one in the
+    # cache. A lock file that does not install must not stop the commands that never need it.
+    for depth in ("*/", "*/*/"):
+        for lock in sorted(work.glob(f"{depth}package-lock.json")):
+            where = lock.parent.relative_to(work)
+            if "node_modules" in where.parts or (lock.parent / "node_modules").exists():
+                continue
+            npm = f"npm --prefix {shlex.quote(f'./{where}')}"
+            online += [f"{npm} ci --ignore-scripts --no-audit --no-fund || true"]
+            if NODE_HEADERS not in online:
+                online += [NODE_HEADERS]
+            offline += [f"{npm} rebuild || true"]
     if (work / "uv.lock").exists():
         online += UV_ONLINE
         offline += UV_OFFLINE

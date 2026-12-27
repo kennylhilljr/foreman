@@ -2,6 +2,7 @@
 
 import json
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,7 @@ from foreman.workers import TOOLCHAINS, cache_env, own_folder  # noqa: E402
 
 # Local services of the owner that a test has no business reaching: Foreman's page and the OpenClaw gateway.
 PRIVATE_PORTS = (8790, 18789)
+FILES = 10240
 NO_EXEC = (
     "/bin/launchctl",
     "/usr/bin/osascript",
@@ -105,6 +107,11 @@ def tail(log, chars=6000):
 def main():
     # Foreman stops a run with SIGTERM; leaving through run() also ends the command's own group.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # launchd gives Foreman 256 open files, which a test suite can use up. A terminal and CI give far more.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < FILES:
+        most = FILES if hard == resource.RLIM_INFINITY else min(FILES, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, hard))
     spec = json.loads(Path(sys.argv[1]).read_text())
     work, run_dir = Path(spec["work"]), Path(sys.argv[1]).resolve().parent
     work = work.parent.resolve() / work.name  # never where a link in its place points

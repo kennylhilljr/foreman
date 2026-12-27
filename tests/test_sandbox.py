@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -190,6 +191,17 @@ class VerifyRun(unittest.TestCase):
         r = self.verify("printf 'a\\377b'")
         self.assertTrue(r["ok"])
         self.assertEqual(r["results"][0]["tail"], "a\N{REPLACEMENT CHARACTER}b")
+
+    def test_commands_may_open_more_files_than_launchd_allows(self):
+        cmd = shlex.join(self.cmd("ulimit -n"))
+        r = subprocess.run(
+            ["/bin/bash", "-c", f"ulimit -Sn 256; {cmd}"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        tail = json.loads(r.stdout.splitlines()[-1])["results"][0]["tail"]
+        self.assertGreater(int(tail), 256)
 
     def test_no_commands_is_a_failure(self):
         r = self.verify()

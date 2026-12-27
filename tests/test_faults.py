@@ -552,6 +552,16 @@ class Safety(Fault):
             self.assertIn("--only-binary :all:", step)
         self.assertIn("--offline", UV_OFFLINE[0])
 
+    def test_node_packages_in_folders_below_are_fetched_too(self):
+        work = self.tmp / "node"
+        for where in ("web", "node_modules/x"):
+            (work / where).mkdir(parents=True)
+            (work / where / "package-lock.json").write_text("{}")
+        online, offline = setup_steps(work)
+        install = "npm --prefix ./web ci --ignore-scripts --no-audit --no-fund || true"
+        self.assertEqual(online, [install, NODE_HEADERS])
+        self.assertEqual(offline, ["npm --prefix ./web rebuild || true"])
+
     def test_rust_packages_are_fetched_for_each_lock_file(self):
         work = self.tmp / "rust"
         for where in ("src-tauri", "node_modules/x"):
