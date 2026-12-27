@@ -315,12 +315,19 @@ class Checks(unittest.TestCase):
         job = {**self.done("failure"), "id": 6, "details_url": url}
         job["output"] = {"annotations_count": 1}
         run = {**self.done("failure"), "id": 5, "html_url": url.split("/job/")[0]}
-        for message, state in ((refused, "cancelled"), ("exit code 1", "failure")):
+        for message, steps, state in (
+            (refused, [], "cancelled"),
+            # A step can print the same words, but then a step ran.
+            (refused, [{"name": "test"}], "failure"),
+            ("exit code 1", [], "failure"),
+        ):
             gh = self.reader([job], workflows=[run])
+            said = {
+                "repos/me/demo/check-runs/6/annotations": [{"message": message}],
+                "repos/me/demo/actions/jobs/6": {"steps": steps},
+            }
             rows = gh.read
-            gh.read = lambda path, rows=rows, message=message: (
-                [{"message": message}] if path.endswith("/annotations") else rows(path)
-            )
+            gh.read = lambda path, rows=rows, said=said: said.get(path) or rows(path)
             self.assertEqual(gh.ci("me/demo", "abc"), (state, [("c", url)]))
 
     def test_the_log_of_a_failed_job_is_read_despite_its_colours(self):

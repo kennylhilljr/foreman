@@ -162,16 +162,20 @@ class GitHub:
         raise GitHubError(f"too many {key} to check", 422)
 
     def never_started(self, repo, check):
-        """Whether GitHub calls a job failed that it refused to start, as it does while a bill is unpaid. Only a note
-        on the check says so. A job that writes the same note itself gains nothing: cancelled is no pass."""
+        """Whether GitHub calls a job failed that it refused to start, as it does while a bill is unpaid. A note on
+        the check says so, but a step can print the same words, so the job must have run no step either."""
         if check["conclusion"] != "failure" or not (check.get("output") or {}).get(
             "annotations_count"
         ):
             return False
         notes = self.read(f"repos/{repo}/check-runs/{check['id']}/annotations")
-        return any(
+        told = any(
             (n.get("message") or "").startswith("The job was not started because")
             for n in notes
+        )
+        # A check that Actions made has the id of its job.
+        return (
+            told and not self.read(f"repos/{repo}/actions/jobs/{check['id']}")["steps"]
         )
 
     def ci(self, repo, sha):
