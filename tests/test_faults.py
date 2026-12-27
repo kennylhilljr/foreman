@@ -607,23 +607,8 @@ class Questions(Fault):
         ]
         self.assertEqual(who, ["owner", "decider"])
 
-    def test_a_triage_that_repeats_its_question_stops_after_two_answers(self):
-        """One job asked the owner the same thing 75 times."""
-        n = self.issue()
-        ask = {
-            "action": "ask",
-            "question": "Still parked?",
-            "options": ["Keep it", "Close"],
-        }
-        self.plan("triage", *[{"result": ask}] * 9)
-        for _ in range(2):
-            self.asked(n)
-            self.answer("Keep it")
-        self.until(self.state_is(n, "parked"))
-        self.assertEqual(len(self.calls("triage")), 3)
-        self.assertIsNone(self.job(n)["ctx"].get("again_at"))
-
     def test_a_job_cannot_keep_asking_the_owner(self):
+        """One job asked 75 times in one day whether its issue should stay open."""
         n = self.issue()
         asks = [
             {"action": "ask", "question": f"What about {i}?", "options": [f"Do {i}"]}
@@ -641,17 +626,18 @@ class Questions(Fault):
         self.command("retry", job=self.job(n)["id"])
         self.asked(n)
 
-    def test_an_issue_that_needs_no_code_is_left_open_after_one_answer(self):
+    def test_a_merge_question_is_asked_after_many_others(self):
         n = self.issue()
-        ask = {"action": "ask", "question": "Who does it?", "options": ["I will"]}
-        leave = {"action": "leave", "reason": "It waits for the owner."}
-        self.plan("triage", {"result": ask}, {"result": leave})
+        ask = {"action": "ask", "question": "Which?", "options": ["This"]}
+        self.plan("triage", *[{"result": ask}] * 3)
+        self.plan("builder", self.migration())
+        for _ in range(3):
+            self.asked(n)
+            self.answer("This")
         self.asked(n)
-        self.answer("I will")
-        self.until(self.state_is(n, "parked"))
-        self.assertIsNone(self.question())
+        self.assertIn("Merge it", self.question()["options_json"])
 
-    def test_leaving_an_issue_nobody_was_asked_about_is_a_question(self):
+    def test_an_issue_that_needs_no_code_can_stay_open(self):
         n = self.issue()
         self.plan("triage", {"result": {"action": "leave", "reason": "It waits."}})
         self.asked(n)

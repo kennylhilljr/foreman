@@ -1640,7 +1640,7 @@ class Engine:
                 "ambiguous",
                 {"decider_ok": True},
             )
-        elif r["action"] == "leave" and not self.last_answers(job, 1):
+        elif r["action"] == "leave":
             self.ask(
                 job,
                 f"Leave {short(job)} open without a code change? {r['reason'][:300]}",
@@ -1649,14 +1649,6 @@ class Engine:
                 "ambiguous",
                 {"decider_ok": True},
             )
-        elif r["action"] == "leave":
-            self.park(
-                job, f"Left open, no code needed: {r['reason'][:300]}", again=False
-            )
-        elif self.last_answers(job, 2) in [[o, o] for o in r["options"]]:
-            # The same answer twice, and triage offers it once more: asking again would go on forever.
-            said = self.last_answers(job, 1)[0]
-            self.park(job, f"Already answered twice: {said[:300]}", again=False)
         else:
             opts = [(o, "answer") for o in r["options"][:4]] or [
                 ("Go ahead", "answer"),
@@ -1670,16 +1662,6 @@ class Engine:
                 r["category"] or "ambiguous",
                 {},
             )
-
-    def last_answers(self, job, n):
-        """The newest answers people or the decider gave to this job's questions, newest first."""
-        rows = self.s.all(
-            "SELECT answer FROM decision WHERE job_id=? AND answer IS NOT NULL AND decided_by!='foreman' "
-            "ORDER BY id DESC LIMIT ?",
-            job["id"],
-            n,
-        )
-        return [r["answer"] for r in rows]
 
     def on_builder(self, job, a, r):
         s = self.s
@@ -2314,19 +2296,23 @@ class Engine:
     def to_owner(self, job, did, question):
         s = self.s
         s.set_ctx(job["id"], pending=None)
-        # The last guard against a job that goes round in circles, whichever step it asks from.
-        retried = s.val(
+        # Triage and builders can go round in circles, each answer leading to the next question. A question about a merge
+        # or a revert is Foreman's own, and is always asked.
+        opts = json.loads(s.val("SELECT options_json FROM decision WHERE id=?", did))
+        circles = {o["action"] for o in opts} <= {"answer", "park", "close", "force"}
+        since = s.val(
             "SELECT max(at) FROM event WHERE job_id=? AND kind='state' "
-            "AND json_extract(data_json,'$.reason') LIKE 'retried by %' "
+            "AND (json_extract(data_json,'$.reason')=? OR json_extract(data_json,'$.reason') LIKE 'retried by %') "
             "AND json_extract(data_json,'$.reason')!='retried by foreman'",
             job["id"],
+            REOPENED,
         )
         answered = s.val(
-            "SELECT count(*) FROM decision WHERE job_id=? AND decided_by='owner' AND asked_at>=?",
+            "SELECT count(*) FROM decision WHERE job_id=? AND decided_by='owner' AND answered_at>=?",
             job["id"],
-            max(s.now() - 86400, retried or 0),
+            max(s.now() - 86400, since or 0),
         )
-        if answered >= OWNER_A_DAY:
+        if circles and answered >= OWNER_A_DAY:
             s.send(
                 f"asks-too-much-{did}",
                 "notify",
