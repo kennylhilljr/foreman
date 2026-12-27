@@ -15,6 +15,7 @@ from pathlib import Path
 NAME = "openclaw-ops-assist[bot]"
 MAIL = "openclaw-ops-assist[bot]@users.noreply.github.com"
 BRANCH = re.compile(r"^foreman/[a-z0-9][a-z0-9-]{0,80}$")
+ON_GITHUB = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?")
 
 
 class GitError(Exception):
@@ -199,6 +200,27 @@ class Repo:
             if dest.is_symlink() or dest.exists():
                 os.rename(dest, old)  # a link moves as itself
             os.rename(new, dest)
+
+    def submodules(self, commit):
+        """[(folder, "owner/name" or None when it is not on GitHub, commit)] for what a commit holds as submodules."""
+        links = {
+            row.split("\t", 1)[1]: row.split()[2]
+            for row in self.m("ls-tree", "-r", "-z", commit).split("\0")
+            if row.startswith("160000 ")
+        }
+        if not links:
+            return []
+        said = self.m(
+            "config", "--blob", f"{commit}:.gitmodules", "-z", "--list", check=False
+        ).stdout
+        modules = {}
+        for entry in said.split("\0"):
+            key, _, value = entry.partition("\n")
+            name, _, field = key.rpartition(".")
+            modules.setdefault(name, {})[field] = value
+        urls = {m.get("path"): m.get("url", "") for m in modules.values()}
+        found = {path: ON_GITHUB.fullmatch(urls.get(path, "")) for path in links}
+        return [(p, found[p] and found[p][1], sha) for p, sha in links.items()]
 
     def collect(self, checkout, parents, message, date=None, base=None):
         """Commit the worker's files from outside its .git. Returns None when nothing changed. base is the commit the

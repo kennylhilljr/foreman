@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -551,6 +552,23 @@ class Safety(Fault):
         for step in (UV_ONLINE[1], PIP_ONLINE):
             self.assertIn("--only-binary :all:", step)
         self.assertIn("--offline", UV_OFFLINE[0])
+
+    def test_node_packages_in_folders_below_are_fetched_too(self):
+        work = self.tmp / "node"
+        for where in ("web", "node_modules/x", "../private/x", "apps/a;b"):
+            (work / where).mkdir(parents=True)
+            (work / where / "package-lock.json").write_text("{}")
+        # A command that named the folders behind a link would tell a test what the owner keeps there.
+        (work / "link").symlink_to("../private")
+        online, offline = setup_steps(work)
+        self.assertEqual(online.count(NODE_HEADERS), 1)
+        npm = [shlex.split(c)[:4] for c in online if c != NODE_HEADERS]
+        prefixes = ["./web", "./apps/a;b"]
+        self.assertEqual(npm, [["npm", "--prefix", p, "ci"] for p in prefixes])
+        for c in online:
+            self.assertTrue(c == NODE_HEADERS or " --ignore-scripts " in c, c)
+        npm = [shlex.split(c)[:4] for c in offline]
+        self.assertEqual(npm, [["npm", "--prefix", p, "rebuild"] for p in prefixes])
 
     def test_rust_packages_are_fetched_for_each_lock_file(self):
         work = self.tmp / "rust"
