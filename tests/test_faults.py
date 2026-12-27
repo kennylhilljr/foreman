@@ -565,6 +565,8 @@ class Safety(Fault):
         npm = [shlex.split(c)[:4] for c in online if c != NODE_HEADERS]
         prefixes = ["./web", "./apps/a;b"]
         self.assertEqual(npm, [["npm", "--prefix", p, "ci"] for p in prefixes])
+        for c in online:
+            self.assertTrue(c == NODE_HEADERS or " --ignore-scripts " in c, c)
         npm = [shlex.split(c)[:4] for c in offline]
         self.assertEqual(npm, [["npm", "--prefix", p, "rebuild"] for p in prefixes])
 
