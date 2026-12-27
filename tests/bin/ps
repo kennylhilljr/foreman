@@ -2,8 +2,8 @@
 """Stands in for ps in Foreman's check sandbox, where macOS refuses the real one because it is setuid.
 
 It knows only the three forms foreman/workers.py uses, and fails on any other. It leaves out processes outside the
-sandbox, because lsof cannot look into those either. It cannot read a command line, so for that it prints nothing,
-which workers.py takes as a process that still runs."""
+sandbox, because lsof cannot look into those either. It can read a program's path but not its arguments, so for a shell
+or Python, which may run anything, it prints nothing. workers.py takes that as a worker that still runs."""
 
 import ctypes
 import os
@@ -34,7 +34,11 @@ def processes():
 
 args = sys.argv[1:]
 if args[:3] == ["-o", "command=", "-p"] and len(args) == 4:
-    pass
+    path = ctypes.create_string_buffer(4096)
+    libc.proc_pidpath(int(args[3]), path, 4096)
+    program = path.value.decode()
+    if not os.path.basename(program).lower().startswith(("sh", "bash", "python")):
+        print(program)
 elif args == ["-axo", "pid=,ppid=,pgid=,rss="]:
     for pid, parent, group, _, memory in processes():
         print(pid, parent, group, memory)
