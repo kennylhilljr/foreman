@@ -589,6 +589,57 @@ class Questions(Fault):
         ]
         self.assertEqual(who, ["owner", "decider"])
 
+    def test_a_triage_that_repeats_its_question_stops_after_two_answers(self):
+        """One job asked the owner the same thing 75 times."""
+        n = self.issue()
+        ask = {
+            "action": "ask",
+            "question": "Still parked?",
+            "options": ["Keep it", "Close"],
+        }
+        self.plan("triage", *[{"result": ask}] * 9)
+        for _ in range(2):
+            self.asked(n)
+            self.answer("Keep it")
+        self.until(self.state_is(n, "parked"))
+        self.assertEqual(len(self.calls("triage")), 3)
+        self.assertIsNone(self.job(n)["ctx"].get("again_at"))
+
+    def test_a_job_cannot_keep_asking_the_owner(self):
+        n = self.issue()
+        asks = [
+            {"action": "ask", "question": f"What about {i}?", "options": [f"Do {i}"]}
+            for i in range(9)
+        ]
+        self.plan("triage", *[{"result": a} for a in asks])
+        for i in range(3):
+            self.asked(n)
+            self.answer(f"Do {i}")
+        self.until(self.state_is(n, "parked"))
+        self.assertIsNone(self.question())
+        told = "SELECT count(*) FROM outbox WHERE idem_key LIKE 'asks-too-much-%'"
+        self.assertEqual(self.s.val(told), 1)
+        # A person who retries it wants to hear from it again.
+        self.command("retry", job=self.job(n)["id"])
+        self.asked(n)
+
+    def test_an_issue_that_needs_no_code_is_left_open_after_one_answer(self):
+        n = self.issue()
+        ask = {"action": "ask", "question": "Who does it?", "options": ["I will"]}
+        leave = {"action": "leave", "reason": "It waits for the owner."}
+        self.plan("triage", {"result": ask}, {"result": leave})
+        self.asked(n)
+        self.answer("I will")
+        self.until(self.state_is(n, "parked"))
+        self.assertIsNone(self.question())
+
+    def test_leaving_an_issue_nobody_was_asked_about_is_a_question(self):
+        n = self.issue()
+        self.plan("triage", {"result": {"action": "leave", "reason": "It waits."}})
+        self.asked(n)
+        self.answer("Leave it open")
+        self.until(self.state_is(n, "parked"))
+
     def test_a_decider_that_makes_no_sense_never_merges(self):
         n = self.issue()
         self.command("teach", category="migration", repo="demo")
