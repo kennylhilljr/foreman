@@ -343,6 +343,20 @@ class Checks(unittest.TestCase):
         with mock.patch("foreman.github.subprocess.run", run):
             self.assertEqual(gh.failed_log("me/demo", url), "FAIL a.test.ts\n")
 
+    def test_a_ci_log_with_a_secret_in_it_is_left_out(self):
+        gh = github.GitHub({"bin": {"gh": "gh"}})
+        token = "ghp_" + "a1B2" * 9
+        url = "https://github.com/me/demo/actions/runs/5/job/6"
+        # The second log is long enough that only the end of the token is in the part that is kept.
+        for after in ("\n", "\n" + "x" * 5970):
+            said = subprocess.CompletedProcess(
+                [], 0, f"\x1b[31m{token}\x1b[0m{after}", ""
+            )
+            with mock.patch("foreman.github.subprocess.run", return_value=said):
+                log = gh.failed_log("me/demo", url)
+            self.assertIn("left out", log)
+            self.assertNotIn(token[-8:], log)
+
     def test_every_page_is_read(self):
         runs = [self.done("success")] * 100 + [self.done("failure")]
         self.assertEqual(self.ci(runs), "failure")

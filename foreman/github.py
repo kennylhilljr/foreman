@@ -301,7 +301,13 @@ class GitHub:
                 text=True,
                 timeout=60,
             )
-            return ESCAPES.sub("", r.stdout)[-6000:] if r.returncode == 0 else ""
+            if r.returncode:
+                return ""
+            log = ESCAPES.sub("", r.stdout)
+            # It goes to a model. Looked for before the cut, since a pattern needs the start of the secret.
+            if policy.leaked_secret(log[-12000:]):
+                return "(left out: it held what looks like a secret)"
+            return log[-6000:]
         except (IndexError, ValueError, subprocess.SubprocessError):
             return ""
 
