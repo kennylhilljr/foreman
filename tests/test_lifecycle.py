@@ -186,6 +186,42 @@ class Revisit(Case):
             self.step()
         self.assertEqual(self.job(n)["state"], "parked")
 
+    def merged_while_parked(self):
+        """A stopped job whose pull request a person merged. Its issue stays open, as a revert has none to close."""
+        n = self.gh.issue(REPO, "Change one to two")
+        self.enable()
+        self.plan("builder", BUILD, *[self.BLOCKED] * 9)
+        self.plan("doctor", *[{"result": {"action": "park"}}] * 9)
+        self.until(lambda: self.job(n)["pr_number"])
+        job = self.job(n)
+        self.e.park(job, "it stopped")
+        sha = self.gh.sha(REPO, job["branch"])
+        issue = self.gh.issues[(REPO, n)]
+        self.gh.merge(REPO, job["pr_number"], sha, "By hand")
+        self.gh.issues[(REPO, n)] = issue
+        return n
+
+    def test_a_pull_request_merged_by_hand_is_not_built_again(self):
+        n = self.merged_while_parked()
+        built = len(self.calls("builder"))
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"), 5)
+        self.assertEqual(len(self.events("merged")), 1)
+        self.assertEqual(len(self.calls("builder")), built)
+        self.assertEqual(self.errors(), [])
+
+    def test_a_job_stopped_for_good_is_finished_by_a_merge_too(self):
+        n = self.merged_while_parked()
+        self.command("park", job=self.job(n)["id"])
+        self.clock.t += 3600
+        self.until(self.state_is(n, "done"), 5)
+
+    def test_a_retry_of_a_job_merged_by_hand_finishes_it(self):
+        n = self.merged_while_parked()
+        out = self.command("retry", job=self.job(n)["id"])
+        self.assertIn("already merged", out["text"])
+        self.assertEqual(self.job(n)["state"], "done")
+
     def test_a_pull_request_somebody_closed_is_left_alone(self):
         n = self.gh.issue(REPO, "Change one to two")
         self.enable()

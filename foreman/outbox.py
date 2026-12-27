@@ -104,7 +104,11 @@ def notice(text):
 
 def question_text(e, d):
     opts = json.loads(d["options_json"])
+    f = json.loads(d["facts_json"])
     lines = [f"Question {d['id']}: {d['question']}"]
+    if "asked_by" in f:
+        where = f" about {f['repo']}" if f["repo"] else ""
+        lines.append(f"Asked by {f['asked_by']}{where}.")
     lines += [
         f"{i}. {o['label']}{' (recommended)' if o['label'] == d['recommended'] else ''}"
         for i, o in enumerate(opts, 1)

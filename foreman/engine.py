@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import budgets, goals, marker, policy, prompts, rebuild, workers
+from . import asked, budgets, goals, marker, policy, prompts, rebuild, workers
 from .git import MAIL, Conflict, GitError, Repo, Unreachable, remove_tree, slug
 from .github import GitHubError
 from .store import ACTIVE, WORK, BadMove
@@ -1430,6 +1430,8 @@ class Engine:
                 job = s.job(a["job_id"])
                 if job["state"] not in ("done", "parked"):
                     self.park(job, why)
+            else:
+                asked.failure(self, a, "unknown")
 
     def too_big(self, a):
         """(why, process ids) if a worker has to stop for the memory it and its children hold, or None."""
@@ -1567,6 +1569,8 @@ class Engine:
                 why = f"the {a['role']} result could not be used: {e}"[:500]
                 if a["goal_id"]:
                     goals.park(self, goals.goal_row(s, a["goal_id"]), why)
+                elif not a["job_id"]:
+                    asked.failure(self, a, "unknown")
                 elif s.job(a["job_id"])["state"] not in ("done", "parked"):
                     self.park(s.job(a["job_id"]), why)
 
@@ -1590,6 +1594,9 @@ class Engine:
             return
         if a["goal_id"]:
             goals.result(self, a, result)
+            return
+        if not a["job_id"]:
+            asked.result(self, a, result)
             return
         job = self.s.job(a["job_id"])
         if job["state"] in ("done", "parked"):
@@ -2111,6 +2118,9 @@ class Engine:
             return
         if a["goal_id"]:
             goals.failure(self, a, cls, why)
+            return
+        if not a["job_id"]:
+            asked.failure(self, a, cls)
             return
         job = s.job(a["job_id"])
         if job["state"] in ("done", "parked", "needs_decision", "waiting") or cls in (
@@ -3398,6 +3408,9 @@ class Engine:
             job = s.job(d["job_id"]) if d["job_id"] else None
             if job and job["state"] != "needs_decision":
                 continue
+            if not job and asked.with_decider(d):
+                asked.too_late(s, d)
+                continue
             age = now - d["asked_at"]
             n = 0 if age < 14400 else 1 + (age - 14400) // 86400
             if n:
@@ -3427,6 +3440,19 @@ class Engine:
         from . import inbox
 
         s = self.s
+        if self.due("merged_by_hand", 3600):
+            # Those that are not tried again. Their pull request can still be merged.
+            for row in s.all(
+                "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
+                "AND pr_number IS NOT NULL AND json_extract(ctx_json,'$.again_at') IS NULL"
+            ):
+                self.beat()
+                try:
+                    self.merged_by_hand(s.job(row["id"]))
+                except GitHubError as x:
+                    if x.retry_at:
+                        raise  # GitHub asked everyone to pause
+                    self.gh_error("merged_by_hand", x)
         for row in s.all(
             "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
             "AND json_extract(ctx_json,'$.again_at')<=? ORDER BY job.priority, job.id LIMIT 3",
@@ -3436,6 +3462,8 @@ class Engine:
             n = job["ctx"].get("revisits", 0) + 1
             # Set first, so one that raises waits an hour and does not hold up the others.
             s.set_ctx(job["id"], again_at=s.now() + 3600)
+            if self.merged_by_hand(job):
+                continue
             with s.tx():
                 if n > 1:
                     s.set_ctx(
@@ -3449,6 +3477,24 @@ class Engine:
                 inbox.do_retry(self, {"by": "foreman"}, job["id"], switch=n > 1)
                 s.set_ctx(job["id"], revisits=n, again_at=None)
                 s.event("revisit", job["id"], n=n, why=job["wait_reason"])
+
+    def merged_by_hand(self, job):
+        """Whether a person merged this stopped job's pull request, which finishes it. The sync sees that only when
+        the issue closes, and a revert has no issue."""
+        if not job["pr_number"]:
+            return False
+        try:
+            pr = self.gh.pr(job["full_name"], job["pr_number"])
+        except GitHubError as x:
+            if x.status != 404:
+                raise
+            return False
+        if not pr.get("merged"):
+            return False
+        goals.kill_attempts(self, "job_id", job["id"], "its pull request was merged")
+        self.withdraw(job["id"])
+        self.merged(job, pr.get("merge_commit_sha"))
+        return True
 
     def leftovers(self):
         """Kill what jobs left running in their folders, outside their worker's process group."""
@@ -3510,6 +3556,7 @@ class Engine:
                 )
             return
         self.canaries()
+        asked.start(self)
         self.check_spike()
         busy = self.host_busy()
         order = {
