@@ -6,6 +6,7 @@ import json
 import sqlite3
 
 from . import budgets, goals, policy, prompts
+from .github import GitHubError
 
 OWNER = "Ask the owner"  # offered to the decider only
 TRIES = 3
@@ -26,7 +27,7 @@ def put(e, asker, question, options, recommended="", category="other", repo=None
     if category not in policy.CATEGORIES:
         raise ValueError(f"unknown category {category}")
     # It goes to a model and maybe to Slack.
-    if found := policy.leaked_secret("\n".join([question, *options])):
+    if found := policy.leaked_secret("\n".join([question, *options, str(asker)])):
         raise ValueError(f"the question holds {found}. Take it out and ask again")
     repo = goals.find_repo(s, repo) if repo else None
     repo_id = repo["id"] if repo else None
@@ -122,8 +123,8 @@ def start(e):
             continue
         try:
             running += start_one(e, d)
-        except sqlite3.OperationalError:
-            raise  # the database is the problem, not this question
+        except (sqlite3.OperationalError, GitHubError):
+            raise  # the database or the owner marker is the problem, not this question
         except Exception as x:  # one question must not stop the jobs
             s.event("step_error", step="asked", error=f"{type(x).__name__}: {x}"[:400])
             count(s, d)

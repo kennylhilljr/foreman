@@ -3445,7 +3445,13 @@ class Engine:
                 "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
                 "AND pr_number IS NOT NULL AND json_extract(ctx_json,'$.again_at') IS NULL"
             ):
-                self.merged_by_hand(s.job(row["id"]))
+                self.beat()
+                try:
+                    self.merged_by_hand(s.job(row["id"]))
+                except GitHubError as x:
+                    if x.retry_at:
+                        raise  # GitHub asked everyone to pause
+                    self.gh_error("merged_by_hand", x)
         for row in s.all(
             "SELECT job.id FROM job JOIN repo ON repo.id=repo_id WHERE state='parked' AND enabled=1 "
             "AND json_extract(ctx_json,'$.again_at')<=? ORDER BY job.priority, job.id LIMIT 3",
