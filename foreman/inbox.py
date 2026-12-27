@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import budgets, goals, marker, policy, rebuild
+from . import asked, budgets, goals, marker, policy, rebuild
 from .engine import ASKED, BUSY
 from .github import GitHubError
 
@@ -303,6 +303,8 @@ def do_retry(e, m, job, switch=False):
     j = s.job(find(s, "job", "job", job)["id"])
     if j["state"] == "done":
         raise ValueError("that job is finished")
+    if m["by"] != "foreman" and j["state"] == "parked" and e.merged_by_hand(j):
+        return f"Job {j['id']} is finished: its pull request was already merged."
     # A worker or result that belongs to what is being replaced must not act after this.
     if (
         switch
@@ -461,6 +463,10 @@ def do_cap(e, m, provider, tokens):
     return f"{provider} may use {int(tokens):,} tokens a day."
 
 
+def do_ask(e, m, **args):
+    return asked.put(e, **args)
+
+
 def do_seen(e, m, decision):
     d = find(e.s, "decision", "question", decision)
     e.s.update("decision", d["id"], delivered_at=e.s.now())
@@ -480,6 +486,7 @@ def repo_id(s, name):
 
 HANDLERS = {
     "answer": do_answer,
+    "ask": do_ask,
     "teach": do_teach,
     "rule": do_rule,
     "goal": do_goal,

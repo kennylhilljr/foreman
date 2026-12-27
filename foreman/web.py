@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import budgets, config, inbox, policy, rollout
+from . import asked, budgets, config, inbox, policy, rollout
 from .store import connect
 
 UI = Path(__file__).resolve().parent.parent / "ui"
@@ -238,7 +238,8 @@ def state(cfg):
                 "delivered": bool(q["delivered_at"]),
             }
             for q in qs
-            if not q["job_id"] or q["job_state"] == "needs_decision"
+            if (not q["job_id"] and not asked.with_decider(q))
+            or q["job_state"] == "needs_decision"
         ]
         decided = r.all(
             "SELECT decision.id, question, answer, decided_by, reason, answered_at, rule_id, category, facts_json, repo_id, "
