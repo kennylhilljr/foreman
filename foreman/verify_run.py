@@ -56,8 +56,9 @@ def profile(work, own, cache, network, ports=PRIVATE_PORTS):
         ' (literal "/dev/null") (literal "/dev/ptmx") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/ttys"))'
         f'(deny file-read* (subpath "{home}"))(allow file-read* (literal "{home}") {reads} {mine})'
         f'(allow file-read-metadata (subpath "{home}"))'
-        # Node reads the package.json of every folder above a checkout, and stops at one it can see but not read.
-        f'(allow file-read* (literal "{home}/package.json"))'
+        # Node looks at the package.json and node_modules of every folder above a checkout, and stops at one it can see but
+        # not read. Refusing to show them gives the same error.
+        f'(allow file-read* (literal "{home}/package.json") (subpath "{home}/node_modules"))'
         f'(deny file-write* (subpath "{work}/.git"))'
         # The folders stay what they are: a run cannot move one away and leave a link in its place.
         f'(deny file-write-create file-write-unlink (literal "{work}") (literal "{cache}"))'
