@@ -61,7 +61,9 @@ def run(e, m):
         return
     if m["cmd"] == "own":
         e.poll_at.pop("marker", None)  # who holds it now, not a minute ago
-    mine = marker.owns(e)  # before the transaction, so a refused command undoes none of it
+    mine = marker.owns(
+        e
+    )  # before the transaction, so a refused command undoes none of it
     try:
         with s.tx():
             if not is_owner(e, m):
@@ -407,12 +409,17 @@ def checks_were_the_problem(j):
     """Whether a command failed and the builder then found nothing in the change to fix. Running it again is the only
     way to learn whether the fault outside the change is gone."""
     ctx = j["ctx"]
+    # A builder that says the work is done leaves only the tests to ask. One that is blocked may need something else.
+    # The feedback need not start with the failed command: revisit puts why the job stopped in front of it.
     return bool(
         j["pr_number"]
         and ctx.get("head")
         and ctx.get("verified") != ctx["head"]
-        and ctx.get("failure") in ("blocked", "no_change")
-        and (ctx.get("feedback") or "").startswith("A command failed")
+        and (
+            ctx.get("failure") == "no_change"
+            or ctx.get("failure") == "blocked"
+            and "A command failed with exit code" in (ctx.get("feedback") or "")
+        )
     )
 
 

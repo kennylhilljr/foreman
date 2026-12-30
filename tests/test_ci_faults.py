@@ -112,6 +112,47 @@ class CutShort(Case):
         self.until(self.state_is(n, "done"))
         self.assertEqual(len(self.calls("builder")), 1)
 
+    def test_retry_runs_the_checks_again_after_foreman_tried_by_itself(self):
+        n = self.verifying("success")
+        self.s.set_ctx(
+            self.job(n)["id"],
+            verified=None,
+            failure="blocked",
+            feedback="This job has stopped 2 times. Do not repeat the last approach.\n"
+            "A command failed with exit code 1 when the controller ran it.",
+        )
+        self.e.park(self.job(n), "the submodule was not checked out")
+        said = self.command("retry", job=self.job(n)["id"])
+        self.assertIn("run its checks again", said["text"])
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(len(self.calls("builder")), 1)
+
+    def test_retry_tests_a_commit_its_builder_calls_finished(self):
+        n = self.verifying("success")
+        self.s.set_ctx(
+            self.job(n)["id"],
+            verified=None,
+            failure="no_change",
+            feedback="Decision: accept this one failure.",
+        )
+        self.e.park(self.job(n), "the work is already committed")
+        said = self.command("retry", job=self.job(n)["id"])
+        self.assertIn("run its checks again", said["text"])
+        self.until(self.state_is(n, "done"))
+        self.assertEqual(len(self.calls("builder")), 1)
+
+    def test_retry_of_a_builder_blocked_on_something_else_needs_a_builder(self):
+        n = self.verifying("success")
+        self.s.set_ctx(
+            self.job(n)["id"],
+            verified=None,
+            failure="blocked",
+            feedback="Decision: use the second design.",
+        )
+        self.e.park(self.job(n), "the design was not chosen")
+        self.command("retry", job=self.job(n)["id"])
+        self.assertEqual(self.job(n)["state"], "fixing")
+
 
 class Rerun(Case):
     def test_only_a_finished_run_is_asked_for_again(self):
